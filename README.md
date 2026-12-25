@@ -26,17 +26,17 @@ blitz init --shell    # Zero-fork Bash builtins (~/.bashrc + BASH_ENV)
 | Cmd | Purpose | High-Leverage Flags |
 |-----|---------|---------------------|
 | `w` | IDF-weighted PageRank repo map | `-d` 1-call workspace diag (perms/CRLF/shebangs), `-m N`, `-T tok` |
-| `q` | Indexed AVX2 / Teddy / Lazy-DFA search | `-i`, `-w`, `-l`, `-c`, `-R` (BM25F NL), `-K` (secret/entropy scan), `-T tok` |
+| `q` | Indexed AVX2 / Teddy / Lazy-DFA / 8-thread parallel search | `-i`, `-w`, `-l`, `-c`, `-R` (BM25F NL), `-K` (2-tier confirmed+entropy secret scan), `-T tok` |
 | `f` | Fast file finder (smart dir auto-detect) | `-d N` (dir collapse), `-T tok`, `-e ext`, auto-capped flat dirs |
-| `v` | Range & direct symbol viewer (`v :Sym`) | `-s` (AST skeleton), `-c` (compact code), `-D` (`@seen` repeat-read delta) |
+| `v` | Range & direct symbol viewer (`v :Sym`) | `-s` (AST skeleton), `-c` (compact code), `-T tok` (token budget), `-D` (`@seen` delta) |
 | `o` | Symbol outline | `-k kind` |
 | `k` | Symbol definitions (`D`) + references (`R`) | `-b` (brief) |
-| `g` | Call graph & impact analysis | `-c SYM` (causal blast-radius: def + callers + tests), `-i FILE` (reverse imports) |
+| `g` | Call graph & impact analysis | `-c SYM` (causal blast-radius: def + source callers + tests), `-i FILE` (reverse imports) |
 | `n` | Multi-literal AVX2 counter | Works on indexed repos OR direct log files (`n ERR,WARN,INFO *.log`) |
-| `j` | Structured data explorer (JSON/JSONL/CSV/TSV) | `-t key` (value tally), `-s c1,c2` (TOON table), `-d N` |
-| `e` | Surgical atomic in-place edit | `-c` (syntax guard), `-t CMD` (verify immediately), `-r` (auto-rollback on fail) |
+| `j` | Structured data explorer (JSON/JSONL/CSV/TSV) | `-t key` (value tally + min/max/avg/sum), `-w col=val` (filter), `-s c1,c2` (TOON table) |
+| `e` | Surgical atomic in-place edit | `-s`, `-L A-B` (line-range), `-n` (dry-run), `-c` (syntax guard), `-t CMD`, `-r` (auto-rollback) |
 | `t` | Token-compressed test & build runner | Strips ANSI/progress noise, surfaces failures + summary |
-| `u` | Native `.git/index` binary `mmap` status | Zero-`lstat` clean cache (~46 µs vs ~10.5 ms `git status`), `-L`, `-p` |
+| `u` | Native `.git/index` binary `mmap` status | Zero-`lstat` clean cache (~46 µs), `-l N` (compact log), `-d` (compact diff), `-L`, `-p` |
 | `b` | Batch multiple commands in 1 tool call | `-e` (stop on error), forgiving quoted segments + glob expansion |
 | `z` | Index status, rebuild (`-r`), agent prompt (`-p`) | `-b PAT` (built-in benchmark), `-k` (stop daemon) |
 

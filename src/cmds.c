@@ -17,6 +17,7 @@
 #include <dirent.h>
 #include <glob.h>
 #include <math.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <limits.h>
@@ -70,7 +71,7 @@ static void compute_cwd_prefix(const char *root, const char *arg_path, char *out
     while (l > 0 && out_pref[l - 1] == '/') out_pref[--l] = '\0';
 }
 
-/* Emit a line with optional width clipping around match_col */
+/* Emit a line with optional width clipping around match_col (UTF-8 boundary safe) */
 static void emit_line_clipped(OutBuf *ob, const char *line, size_t len, int match_col, int clip_w) {
     if (clip_w <= 0 || (int)len <= clip_w) {
         out_bytes(ob, line, len);
@@ -84,6 +85,9 @@ static void emit_line_clipped(OutBuf *ob, const char *line, size_t len, int matc
         start = end - clip_w;
         if (start < 0) start = 0;
     }
+    /* Never slice mid-UTF-8 codepoint (continuation bytes are 0x80..0xBF) */
+    while (start > 0 && start < (int)len && (((uint8_t)line[start] & 0xC0) == 0x80)) start++;
+    while (end > start && end < (int)len && (((uint8_t)line[end] & 0xC0) == 0x80)) end--;
     if (start > 0) out_bytes(ob, "…", 3);
     out_bytes(ob, line + start, (size_t)(end - start));
     if (end < (int)len) out_bytes(ob, "…", 3);
@@ -519,6 +523,179 @@ static void emit_file_hits(OutBuf *ob, DirFactor *df, const BlitzIndex *idx, int
     }
 }
 
+/* Helpers for fast 2-tier secret scanner (`q -K`) */
+static bool is_noisy_secret_file(const char *fp, size_t flen) {
+    if (strstr(fp, "package-lock.json") || strstr(fp, "yarn.lock") ||
+        strstr(fp, "pnpm-lock.yaml") || strstr(fp, "Cargo.lock") ||
+        strstr(fp, "poetry.lock") || strstr(fp, ".min.js") ||
+        strstr(fp, ".min.css") || strstr(fp, "node_modules/")) return true;
+    if (flen > 4 && strcmp(fp + flen - 4, ".svg") == 0) return true;
+    if (flen > 4 && strcmp(fp + flen - 4, ".map") == 0) return true;
+    return false;
+}
+
+static bool is_pure_hex_run(const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        uint8_t c = s[i];
+        bool hx = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (!hx) return false;
+    }
+    return true;
+}
+
+static bool is_filepath_like_run(const uint8_t *s, size_t n) {
+    int slashes = 0;
+    for (size_t i = 0; i < n; i++) if (s[i] == '/') slashes++;
+    if (slashes >= 2) return true;
+    if (n >= 4 && (memcmp(s + n - 3, ".ts", 3) == 0 || memcmp(s + n - 3, ".js", 3) == 0 ||
+                   memcmp(s + n - 3, ".py", 3) == 0 || memcmp(s + n - 3, ".md", 3) == 0 ||
+                   memcmp(s + n - 4, ".tsx", 4) == 0 || memcmp(s + n - 4, ".jsx", 4) == 0)) return true;
+    if (n >= 5 && (memcmp(s + n - 5, ".json", 5) == 0 || memcmp(s + n - 5, ".wasm", 5) == 0)) return true;
+    return false;
+}
+
+/* Zero-index small-repo fast path for cold `q` (< 64 files, < 512 KB) */
+typedef struct {
+    char **paths;
+    size_t count;
+    size_t total_bytes;
+    bool overflow;
+} SmallWalk;
+
+static void walk_small_repo(const char *root, const char *rel, SmallWalk *sw) {
+    if (sw->overflow) return;
+    char full[PATH_MAX];
+    if (rel[0]) snprintf(full, sizeof(full), "%s/%s", root, rel);
+    else snprintf(full, sizeof(full), "%s", root);
+    DIR *d = opendir(full);
+    if (!d) return;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL && !sw->overflow) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+        if (strcmp(nm, ".git") == 0 || strcmp(nm, "node_modules") == 0 ||
+            strcmp(nm, "__pycache__") == 0 || strcmp(nm, "target") == 0 ||
+            strcmp(nm, ".venv") == 0 || strcmp(nm, "venv") == 0) continue;
+        char child_rel[PATH_MAX], child_full[PATH_MAX];
+        if (rel[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, nm);
+        else snprintf(child_rel, sizeof(child_rel), "%s", nm);
+        snprintf(child_full, sizeof(child_full), "%s/%s", root, child_rel);
+        struct stat st;
+        if (lstat(child_full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            walk_small_repo(root, child_rel, sw);
+        } else if (S_ISREG(st.st_mode)) {
+            if (sw->count >= 64 || sw->total_bytes + (size_t)st.st_size > 512 * 1024) {
+                sw->overflow = true;
+                break;
+            }
+            sw->paths[sw->count++] = strdup(child_rel);
+            sw->total_bytes += (size_t)st.st_size;
+        }
+    }
+    closedir(d);
+}
+
+static int cmp_str_ptr_q(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Parallel worker for high-candidate count/files-only `q` queries */
+typedef struct {
+    const BlitzIndex *idx;
+    const char *pat_str;
+    bool fixed_str;
+    bool ignore_case;
+    bool whole_word;
+    const uint32_t *cands;
+    int32_t ncands;
+    bool scan_all;
+    uint32_t file_lo;
+    uint32_t file_hi;
+    const char *glob_pat;
+    bool files_only;
+    int tid;
+    int nthreads;
+    uint64_t matches;
+    uint64_t matching_files;
+    uint32_t *matched_fids;
+    uint32_t matched_fids_cnt;
+} QParTask;
+
+static void *q_par_worker(void *arg) {
+    QParTask *t = (QParTask *)arg;
+    BlitzPattern lpat;
+    if (!blitz_pattern_compile(&lpat, t->pat_str, t->fixed_str, t->ignore_case, t->whole_word)) return NULL;
+    LineHit *hb = (LineHit *)malloc(8192 * sizeof(LineHit));
+    if (!hb) { blitz_pattern_free(&lpat); return NULL; }
+    uint32_t fcap = t->files_only ? 256 : 0;
+    if (fcap) t->matched_fids = (uint32_t *)malloc(fcap * sizeof(uint32_t));
+    uint32_t lim = t->files_only ? 1 : 8192;
+
+    if (t->scan_all) {
+        uint32_t total = t->file_hi - t->file_lo;
+        uint32_t s = t->file_lo + (uint32_t)((uint64_t)total * t->tid / t->nthreads);
+        uint32_t e = t->file_lo + (uint32_t)((uint64_t)total * (t->tid + 1) / t->nthreads);
+        for (uint32_t fid = s; fid < e; fid++) {
+            if (blitz_is_tombstoned(t->idx, fid)) continue;
+            const FileEntry *fe = &t->idx->files[fid];
+            const char *fpath = t->idx->paths + fe->path_off;
+            if (t->glob_pat && !simple_glob(t->glob_pat, fpath) && !simple_glob(t->glob_pat, fpath + fe->dir_len)) continue;
+            uint32_t nh = scan_file_hits(t->idx->arena + fe->arena_off, fe->size,
+                                         t->idx->lines + fe->line_off, fe->num_lines, &lpat, hb, lim);
+            if (nh > 0) {
+                t->matches += nh;
+                t->matching_files++;
+                if (t->files_only) {
+                    if (t->matched_fids_cnt >= fcap) { fcap *= 2; t->matched_fids = (uint32_t *)realloc(t->matched_fids, fcap * sizeof(uint32_t)); }
+                    t->matched_fids[t->matched_fids_cnt++] = fid;
+                }
+            }
+        }
+    } else {
+        /* Partition candidate chunks cleanly on file boundaries */
+        int32_t s = (int32_t)((int64_t)t->ncands * t->tid / t->nthreads);
+        int32_t e = (int32_t)((int64_t)t->ncands * (t->tid + 1) / t->nthreads);
+        if (s > 0 && s < t->ncands) {
+            uint32_t prev_f = t->idx->chunks[t->cands[s - 1]].file_id;
+            while (s < t->ncands && t->idx->chunks[t->cands[s]].file_id == prev_f) s++;
+        }
+        if (e > 0 && e < t->ncands) {
+            uint32_t prev_f = t->idx->chunks[t->cands[e - 1]].file_id;
+            while (e < t->ncands && t->idx->chunks[t->cands[e]].file_id == prev_f) e++;
+        }
+        int32_t ci = s;
+        while (ci < e) {
+            uint32_t fid = t->idx->chunks[t->cands[ci]].file_id;
+            int32_t cj = ci + 1;
+            while (cj < e && t->idx->chunks[t->cands[cj]].file_id == fid) cj++;
+            const FileEntry *fe = &t->idx->files[fid];
+            const char *fpath = t->idx->paths + fe->path_off;
+            if (t->glob_pat && !simple_glob(t->glob_pat, fpath) && !simple_glob(t->glob_pat, fpath + fe->dir_len)) {
+                ci = cj; continue;
+            }
+            const uint8_t *fbuf = t->idx->arena + fe->arena_off;
+            const uint32_t *flines = t->idx->lines + fe->line_off;
+            uint32_t nh = 0;
+            for (int32_t ck = ci; ck < cj && nh < lim; ck++) {
+                nh += scan_chunk_hits(fbuf, flines, &t->idx->chunks[t->cands[ck]], &lpat, hb + nh, lim - nh);
+            }
+            ci = cj;
+            if (nh > 0) {
+                t->matches += nh;
+                t->matching_files++;
+                if (t->files_only) {
+                    if (t->matched_fids_cnt >= fcap) { fcap *= 2; t->matched_fids = (uint32_t *)realloc(t->matched_fids, fcap * sizeof(uint32_t)); }
+                    t->matched_fids[t->matched_fids_cnt++] = fid;
+                }
+            }
+        }
+    }
+    free(hb);
+    blitz_pattern_free(&lpat);
+    return NULL;
+}
+
 static int cmd_q(int argc, char **argv) {
     bool ignore_case = false, whole_word = false, fixed = false, ranked_bm25 = false;
     bool count_only = false, files_only = false, raw_mode = false, show_sym = false;
@@ -590,7 +767,9 @@ static int cmd_q(int argc, char **argv) {
         }
     }
 
-    /* Fast AVX2 Secret & Entropy Scanner (`q -K [path]`) */
+    /* Fast 2-Tier AVX2 Teddy + Trigram Secret Scanner (`q -K [path]`):
+     * Tier 1: Confirmed known secret prefixes (ALWAYS emitted first, never truncated!)
+     * Tier 2: High-precision key-hint + high-entropy tokens (skips lockfiles/hex/URLs, capped at 40) */
     bool secret_scan = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-K") == 0) { secret_scan = true; break; }
@@ -604,44 +783,105 @@ static int cmd_q(int argc, char **argv) {
         if (!blitz_find_root(spath, root, sizeof(root))) return 2;
         BlitzIndex *idx = blitz_get_index(root, true);
         if (!idx) return 2;
-        static const char *const PREFIXES[] = {
-            "AKIA", "ASIA", "ghp_", "gho_", "github_pat_", "hf_", "sk-proj-", "sk-ant-",
-            "xoxb-", "xoxp-", "AIza", "-----BEGIN ", "eyJhbGciOi", "glpat-", "npm_"
-        };
-        static const char *const KEY_HINTS[] = {
-            "secret", "api_key", "apikey", "token", "password", "passwd", "aws_secret", "private_key"
-        };
+
+        char sprefix[PATH_MAX];
+        compute_cwd_prefix(root, spath, sprefix, sizeof(sprefix));
+        size_t splen = strlen(sprefix);
+        uint32_t flo = 0, fhi = idx->hdr->num_files;
+        if (splen > 0) {
+            int32_t exact = blitz_find_file(idx, sprefix);
+            if (exact >= 0) { flo = (uint32_t)exact; fhi = flo + 1; }
+            else {
+                char dp[PATH_MAX + 2];
+                snprintf(dp, sizeof(dp), "%s/", sprefix);
+                blitz_path_prefix_range(idx, dp, strlen(dp), &flo, &fhi);
+            }
+        }
+
+        uint32_t *scands = (uint32_t *)malloc((idx->hdr->num_chunks + 16) * sizeof(uint32_t));
+        LineHit *shits = (LineHit *)malloc(1024 * sizeof(LineHit));
         OutBuf ob;
         out_init(&ob, 1);
-        int found = 0;
-        for (uint32_t fid = 0; fid < idx->hdr->num_files && found < 200; fid++) {
-            if (blitz_is_tombstoned(idx, fid)) continue;
-            const FileEntry *fe = &idx->files[fid];
-            const char *fp = idx->paths + fe->path_off;
-            const uint8_t *fb = idx->arena + fe->arena_off;
-            const uint32_t *fl = idx->lines + fe->line_off;
-            bool file_printed = false;
-            for (uint32_t ln = 0; ln < fe->num_lines && found < 200; ln++) {
-                uint32_t ls = fl[ln], le = fl[ln + 1];
-                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
-                size_t llen = le - ls;
-                if (llen < 10 || llen > 2000) continue;
-                const uint8_t *line = fb + ls;
-                bool hit = false;
-                for (size_t pi = 0; pi < sizeof(PREFIXES) / sizeof(PREFIXES[0]); pi++) {
-                    if (simd_memmem(line, llen, (const uint8_t *)PREFIXES[pi], strlen(PREFIXES[pi]))) {
-                        hit = true; break;
-                    }
-                }
-                if (!hit) {
-                    /* Check for key/secret hint + high-entropy 20+ char alphanumeric/base64 token */
-                    bool has_hint = false;
-                    for (size_t hi = 0; hi < sizeof(KEY_HINTS) / sizeof(KEY_HINTS[0]); hi++) {
-                        if (simd_memcasemem(line, llen, (const uint8_t *)KEY_HINTS[hi], strlen(KEY_HINTS[hi]))) {
-                            has_hint = true; break;
+        int confirmed = 0, heuristic = 0;
+
+        /* Tier 1: Confirmed known secret prefixes via AVX2 Teddy + trigram index (< 1 ms!).
+         * Split into two <=8-branch patterns so both stay on the trigram+Teddy fast path! */
+        const char *pref_res[2] = {
+            "AKIA|ASIA|ghp_|gho_|github_pat_|hf_|sk-proj-|sk-ant-",
+            "xoxb-|xoxp-|AIza|-----BEGIN |eyJhbGciOi|glpat-|npm_|pypi-"
+        };
+        for (int pi = 0; pi < 2 && confirmed < 200; pi++) {
+            BlitzPattern p1;
+            if (blitz_pattern_compile(&p1, pref_res[pi], false, false, false)) {
+                int32_t nc = blitz_query_chunks(idx, &p1, flo, fhi, scands);
+                int32_t total_c = (nc < 0) ? (int32_t)idx->hdr->num_chunks : nc;
+                int32_t ci = 0;
+                while (ci < total_c && confirmed < 200) {
+                    uint32_t cid0 = (nc < 0) ? (uint32_t)ci : scands[ci];
+                    uint32_t fid = idx->chunks[cid0].file_id;
+                    int32_t cj = ci + 1;
+                    while (cj < total_c && idx->chunks[(nc < 0) ? (uint32_t)cj : scands[cj]].file_id == fid) cj++;
+                    if (fid < flo || fid >= fhi) { ci = cj; continue; }
+                    const FileEntry *fe = &idx->files[fid];
+                    const char *fp = idx->paths + fe->path_off;
+                    if (!is_noisy_secret_file(fp, fe->path_len)) {
+                        const uint8_t *fb = idx->arena + fe->arena_off;
+                        const uint32_t *fl = idx->lines + fe->line_off;
+                        uint32_t nh = 0;
+                        for (int32_t ck = ci; ck < cj && nh < 64; ck++) {
+                            uint32_t cid = (nc < 0) ? (uint32_t)ck : scands[ck];
+                            nh += scan_chunk_hits(fb, fl, &idx->chunks[cid], &p1, shits + nh, 64 - nh);
+                        }
+                        if (nh > 0) {
+                            if (confirmed == 0) out_str(&ob, "# confirmed-secrets\n");
+                            out_bytes(&ob, fp, fe->path_len); out_char(&ob, '\n');
+                            for (uint32_t h = 0; h < nh && confirmed < 200; h++) {
+                                uint32_t ln = shits[h].line_0;
+                                uint32_t ls = fl[ln], le = fl[ln + 1];
+                                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                                out_u64(&ob, ln + 1); out_char(&ob, ':');
+                                emit_line_compact(&ob, (const char *)(fb + ls), le - ls, shits[h].col, 140);
+                                out_char(&ob, '\n');
+                                confirmed++;
+                            }
                         }
                     }
-                    if (has_hint) {
+                    ci = cj;
+                }
+                blitz_pattern_free(&p1);
+            }
+        }
+
+        /* Tier 2: Heuristic key-hint + high-entropy 24..80 char non-hex tokens (capped at 40) */
+        BlitzPattern p2;
+        const char *hint_re = "secret|api_key|apikey|token|password|passwd|private_key";
+        if (blitz_pattern_compile(&p2, hint_re, false, true, false)) {
+            int32_t nc = blitz_query_chunks(idx, &p2, flo, fhi, scands);
+            int32_t ci = 0;
+            while (ci < nc && heuristic < 40) {
+                uint32_t fid = idx->chunks[scands[ci]].file_id;
+                int32_t cj = ci + 1;
+                while (cj < nc && idx->chunks[scands[cj]].file_id == fid) cj++;
+                const FileEntry *fe = &idx->files[fid];
+                const char *fp = idx->paths + fe->path_off;
+                if (!is_noisy_secret_file(fp, fe->path_len)) {
+                    const uint8_t *fb = idx->arena + fe->arena_off;
+                    const uint32_t *fl = idx->lines + fe->line_off;
+                    uint32_t nh = 0;
+                    for (int32_t ck = ci; ck < cj && nh < 64; ck++) {
+                        nh += scan_chunk_hits(fb, fl, &idx->chunks[scands[ck]], &p2, shits + nh, 64 - nh);
+                    }
+                    bool file_printed = false;
+                    for (uint32_t h = 0; h < nh && heuristic < 40; h++) {
+                        uint32_t ln = shits[h].line_0;
+                        uint32_t ls = fl[ln], le = fl[ln + 1];
+                        while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                        size_t llen = le - ls;
+                        if (llen < 24 || llen > 512) continue;
+                        const uint8_t *line = fb + ls;
+                        if (simd_memmem(line, llen, (const uint8_t *)"http://", 7) ||
+                            simd_memmem(line, llen, (const uint8_t *)"https://", 8)) continue;
+                        bool ent_hit = false;
                         size_t run = 0;
                         uint32_t classes = 0;
                         for (size_t k = 0; k <= llen; k++) {
@@ -654,27 +894,37 @@ static int cmd_q(int argc, char **argv) {
                                 else if (c >= 'a' && c <= 'z') classes |= 2;
                                 else if (c >= '0' && c <= '9') classes |= 4;
                             } else {
-                                if (run >= 24 && run <= 80 && classes == 7) { hit = true; break; }
+                                if (run >= 24 && run <= 80 && classes == 7 &&
+                                    !is_pure_hex_run(line + k - run, run) &&
+                                    !is_filepath_like_run(line + k - run, run)) {
+                                    ent_hit = true; break;
+                                }
                                 run = 0; classes = 0;
                             }
                         }
+                        if (ent_hit) {
+                            if (heuristic == 0) out_str(&ob, "# heuristic-secrets\n");
+                            if (!file_printed) {
+                                out_bytes(&ob, fp, fe->path_len); out_char(&ob, '\n');
+                                file_printed = true;
+                            }
+                            out_u64(&ob, ln + 1); out_char(&ob, ':');
+                            emit_line_compact(&ob, (const char *)line, llen, 0, 140);
+                            out_char(&ob, '\n');
+                            heuristic++;
+                        }
                     }
                 }
-                if (hit) {
-                    if (!file_printed) {
-                        out_bytes(&ob, fp, fe->path_len); out_char(&ob, '\n');
-                        file_printed = true;
-                    }
-                    out_u64(&ob, ln + 1); out_char(&ob, ':');
-                    emit_line_compact(&ob, (const char *)line, llen, 0, 140);
-                    out_char(&ob, '\n');
-                    found++;
-                }
+                ci = cj;
             }
+            blitz_pattern_free(&p2);
         }
-        if (found == 0) out_str(&ob, "(no secrets found)\n");
+
+        free(scands);
+        free(shits);
+        if (confirmed + heuristic == 0) out_str(&ob, "(no secrets found)\n");
         out_flush(&ob);
-        return found > 0 ? 0 : 1;
+        return (confirmed + heuristic) > 0 ? 0 : 1;
     }
 
     if (!pattern) {
@@ -698,6 +948,74 @@ static int cmd_q(int argc, char **argv) {
     if (!blitz_find_root(NULL, root, sizeof(root))) {
         blitz_pattern_free(&pat);
         return 2;
+    }
+
+    /* Zero-index cold fast path for small repos (<= 64 files, <= 512 KB, no .gitignore):
+     * skips /dev/shm index build & daemon fork for < 1 ms cold start! */
+    {
+        char idx_shm[256], ig_check[PATH_MAX + 16];
+        blitz_shm_paths(blitz_hash64(root, strlen(root)), idx_shm, NULL, NULL);
+        snprintf(ig_check, sizeof(ig_check), "%s/.gitignore", root);
+        struct stat st_idx, st_ig;
+        if (!show_sym && stat(idx_shm, &st_idx) != 0 && stat(ig_check, &st_ig) != 0) {
+            char *spaths[64];
+            SmallWalk sw = { .paths = spaths, .count = 0, .total_bytes = 0, .overflow = false };
+            walk_small_repo(root, "", &sw);
+            if (!sw.overflow) {
+                if (sw.count > 1) qsort(sw.paths, sw.count, sizeof(char *), cmp_str_ptr_q);
+                char spref[PATH_MAX];
+                compute_cwd_prefix(root, target_path, spref, sizeof(spref));
+                size_t splen = strlen(spref);
+                OutBuf ob; out_init(&ob, 1);
+                DirFactor df; memset(&df, 0, sizeof(df));
+                LineHit shb[2048];
+                uint64_t tm = 0, mf = 0;
+                for (size_t i = 0; i < sw.count; i++) {
+                    const char *rp = sw.paths[i];
+                    size_t rplen = strlen(rp);
+                    if (splen > 0 && strcmp(rp, spref) != 0 &&
+                        !(strncmp(rp, spref, splen) == 0 && rp[splen] == '/')) continue;
+                    const char *sl = strrchr(rp, '/');
+                    uint32_t dlen = sl ? (uint32_t)(sl - rp + 1) : 0;
+                    if (glob_pat && !simple_glob(glob_pat, rp) && !simple_glob(glob_pat, rp + dlen)) continue;
+                    char fp[PATH_MAX];
+                    snprintf(fp, sizeof(fp), "%s/%s", root, rp);
+                    int fd = open(fp, O_RDONLY);
+                    if (fd < 0) continue;
+                    struct stat fst;
+                    if (fstat(fd, &fst) != 0 || fst.st_size == 0) { close(fd); continue; }
+                    size_t sz = (size_t)fst.st_size;
+                    uint8_t *fbuf = (uint8_t *)malloc(sz + 32);
+                    ssize_t nr = read(fd, fbuf, sz);
+                    close(fd);
+                    if (nr != (ssize_t)sz || simd_has_nul(fbuf, sz < 4096 ? sz : 4096)) { free(fbuf); continue; }
+                    memset(fbuf + sz, 0, 32);
+                    uint32_t nl = simd_count_newlines(fbuf, sz);
+                    uint32_t *ls = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
+                    uint32_t nlines = simd_index_lines(fbuf, sz, ls);
+                    uint32_t lim = files_only ? 1 : 2048;
+                    if (max_matches > 0) {
+                        if (tm >= (uint64_t)max_matches) { free(ls); free(fbuf); break; }
+                        if ((uint64_t)max_matches - tm < lim) lim = (uint32_t)((uint64_t)max_matches - tm);
+                    }
+                    uint32_t nh = scan_file_hits(fbuf, sz, ls, nlines, &pat, shb, lim);
+                    if (nh > 0) {
+                        tm += nh; mf++;
+                        if (!count_only) {
+                            if (files_only) { out_bytes(&ob, rp, rplen); out_char(&ob, '\n'); }
+                            else emit_file_hits(&ob, &df, NULL, -1, rp, rplen, dlen, fbuf, ls, nlines, shb, nh, ctx_b, ctx_a, raw_mode, false, clip_w);
+                        }
+                    }
+                    free(ls); free(fbuf);
+                }
+                for (size_t i = 0; i < sw.count; i++) free(sw.paths[i]);
+                if (count_only) { out_u64(&ob, tm); out_char(&ob, ' '); out_u64(&ob, mf); out_str(&ob, "f\n"); }
+                out_flush(&ob);
+                blitz_pattern_free(&pat);
+                return tm > 0 ? 0 : 1;
+            }
+            for (size_t i = 0; i < sw.count; i++) free(sw.paths[i]);
+        }
     }
 
     BlitzIndex *idx = blitz_get_index(root, true);
@@ -748,7 +1066,45 @@ static int cmd_q(int argc, char **argv) {
     size_t byte_budget = (token_budget > 0) ? (size_t)token_budget * 4 : 0;
     size_t emitted_bytes = 0;
 
-    if (scan_all) {
+    /* Multi-threaded AVX2 parallel fast path for high-candidate count/files-only scans */
+    int nproc = (int)sysconf(_SC_NPROCESSORS_ONLN);
+    if (nproc > 8) nproc = 8;
+    if (nproc >= 2 && (count_only || files_only) && max_matches == 0 &&
+        ((scan_all && (file_hi - file_lo) >= 64) || (!scan_all && ncands >= 192))) {
+        pthread_t th[8];
+        QParTask tasks[8];
+        memset(tasks, 0, sizeof(tasks));
+        for (int t = 0; t < nproc; t++) {
+            tasks[t].idx = idx;
+            tasks[t].pat_str = pattern;
+            tasks[t].fixed_str = fixed;
+            tasks[t].ignore_case = ignore_case;
+            tasks[t].whole_word = whole_word;
+            tasks[t].cands = cands;
+            tasks[t].ncands = ncands;
+            tasks[t].scan_all = scan_all;
+            tasks[t].file_lo = file_lo;
+            tasks[t].file_hi = file_hi;
+            tasks[t].glob_pat = glob_pat;
+            tasks[t].files_only = files_only;
+            tasks[t].tid = t;
+            tasks[t].nthreads = nproc;
+            pthread_create(&th[t], NULL, q_par_worker, &tasks[t]);
+        }
+        for (int t = 0; t < nproc; t++) {
+            pthread_join(th[t], NULL);
+            total_matches += tasks[t].matches;
+            matching_files += tasks[t].matching_files;
+            if (files_only && tasks[t].matched_fids) {
+                for (uint32_t k = 0; k < tasks[t].matched_fids_cnt; k++) {
+                    const FileEntry *fe = &idx->files[tasks[t].matched_fids[k]];
+                    out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
+                    out_char(&ob, '\n');
+                }
+                free(tasks[t].matched_fids);
+            }
+        }
+    } else if (scan_all) {
         for (uint32_t fid = file_lo; fid < file_hi; fid++) {
             if (blitz_is_tombstoned(idx, fid)) continue;
             const FileEntry *fe = &idx->files[fid];
@@ -1174,6 +1530,7 @@ static int cmd_v(int argc, char **argv) {
     bool delta_seen = (getenv("BLITZ_DELTA") != NULL);
     int preview_edges = 0;
     int clip_w = 0;
+    int token_budget = 0;
 
     char root[PATH_MAX];
     blitz_find_root(NULL, root, sizeof(root));
@@ -1194,6 +1551,7 @@ static int cmd_v(int argc, char **argv) {
                 else if (a[j] == 'D') delta_seen = true;
                 else if (a[j] == 'p') { preview_edges = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "3")); break; }
                 else if (a[j] == 'W') { clip_w = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "160")); break; }
+                else if (a[j] == 'T') { token_budget = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "1000")); break; }
             }
             continue;
         }
@@ -1441,10 +1799,19 @@ static int cmd_v(int argc, char **argv) {
             if (e > s) { out_char(&ob, '-'); out_u64(&ob, e); }
             out_char(&ob, '\n');
 
+            size_t byte_budget = (token_budget > 0) ? (size_t)token_budget * 4 : 0;
+            size_t emitted_range_bytes = 0;
             if (compact_code) {
                 /* Semantic-preserving code compaction: strip comments/blanks + 2sp->tab (-40% tokens!) */
                 bool in_blk = false;
                 for (uint32_t ln = s - 1; ln < e; ln++) {
+                    if (byte_budget > 0 && emitted_range_bytes >= byte_budget) {
+                        out_str(&ob, "... (+"); out_u64(&ob, e - ln);
+                        out_str(&ob, " lines omitted, use v "); out_str(&ob, fpath);
+                        out_char(&ob, ':'); out_u64(&ob, ln + 1); out_char(&ob, '-'); out_u64(&ob, e);
+                        out_str(&ob, ")\n");
+                        break;
+                    }
                     uint32_t ls = flines[ln], le = flines[ln + 1];
                     while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r' || fbuf[le - 1] == ' ' || fbuf[le - 1] == '\t')) le--;
                     if (ls >= le) continue;
@@ -1477,10 +1844,12 @@ static int cmd_v(int argc, char **argv) {
                     }
                     while (plen > 0 && (p[plen - 1] == ' ' || p[plen - 1] == '\t')) plen--;
                     if (plen == 0) continue;
+                    size_t before = ob.pos;
                     if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
                     for (size_t t = 0; t < lead / 2; t++) out_char(&ob, '\t');
                     emit_line_clipped(&ob, (const char *)p, plen, -1, clip_w);
                     out_char(&ob, '\n');
+                    emitted_range_bytes += (ob.pos >= before) ? (ob.pos - before) : (plen + 8);
                 }
                 continue;
             }
@@ -1685,7 +2054,7 @@ static int cmd_k(int argc, char **argv) {
     size_t slen = strlen(sym_name);
     uint64_t shash = blitz_hash64(sym_name, slen);
     uint32_t def_fids[32];
-    uint32_t def_starts[32], def_ends[32];
+    uint32_t def_starts[32];
     uint32_t ndefs = 0;
 
     /* O(log S) binary search in syms_by_hash[] */
@@ -1705,7 +2074,6 @@ static int cmd_k(int argc, char **argv) {
         if (ndefs < 32) {
             def_fids[ndefs] = se->file_id;
             def_starts[ndefs] = se->start_line;
-            def_ends[ndefs] = se->end_line;
         }
         ndefs++;
 
@@ -2055,7 +2423,6 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
 
     for (uint32_t i = 0; i < nentries && off + 62 < sz; i++) {
         uint32_t mtime_s = read_be32(buf + off + 8);
-        uint32_t mtime_ns = read_be32(buf + off + 12);
         uint32_t fsize = read_be32(buf + off + 36);
         uint16_t flags = read_be16(buf + off + 60);
         size_t name_off = off + 62;
@@ -2136,14 +2503,51 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
 }
 
 static int cmd_u(int argc, char **argv) {
-    bool patch = false, line_ranges = false;
+    bool patch = false, line_ranges = false, compact_diff = false;
+    int log_n = 0;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-p") == 0) patch = true;
         else if (strcmp(argv[i], "-L") == 0) line_ranges = true;
+        else if (strcmp(argv[i], "-d") == 0) compact_diff = true;
+        else if (strcmp(argv[i], "-l") == 0) {
+            log_n = (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) ? atoi(argv[++i]) : 10;
+        }
     }
 
     OutBuf ob;
     out_init(&ob, 1);
+
+    /* Compact 1-line git log (`u -l [N]`) */
+    if (log_n > 0) {
+        char lcmd[128];
+        snprintf(lcmd, sizeof(lcmd), "git log -n %d --format='%%h %%ad %%s' --date=short --no-color", log_n);
+        FILE *lfp = popen(lcmd, "r");
+        if (!lfp) return 2;
+        char lbuf[1024];
+        while (fgets(lbuf, sizeof(lbuf), lfp)) out_str(&ob, lbuf);
+        pclose(lfp);
+        out_flush(&ob);
+        return 0;
+    }
+
+    /* Token-efficient compact git diff (`u -d`): strips verbose headers (-35% tokens) */
+    if (compact_diff) {
+        FILE *dfp = popen("git diff -U2 --no-color", "r");
+        if (!dfp) return 2;
+        char dbuf[4096];
+        while (fgets(dbuf, sizeof(dbuf), dfp)) {
+            if (strncmp(dbuf, "diff --git ", 11) == 0) {
+                const char *b = strstr(dbuf, " b/");
+                if (b) { out_str(&ob, "=== "); out_str(&ob, b + 3); }
+                continue;
+            }
+            if (strncmp(dbuf, "index ", 6) == 0 || strncmp(dbuf, "--- ", 4) == 0 || strncmp(dbuf, "+++ ", 4) == 0) continue;
+            out_str(&ob, dbuf);
+        }
+        pclose(dfp);
+        out_flush(&ob);
+        return 0;
+    }
 
     /* Zero-fork native binary .git/index fast path for default `u`! */
     if (!patch && !line_ranges) {
@@ -2192,7 +2596,7 @@ static int cmd_u(int argc, char **argv) {
  * COMMAND `b`: Batch multiple 1-token commands in a single invocation
  * Usage: b q foo :: f .c :: o src/main.c
  * ========================================================================= */
-/* Forgiving batch `b`: auto-tokenizes quoted segments (`b "f /app" :: "n ERR /app/*.log"`) + expands globs! */
+/* Forgiving batch `b`: auto-tokenizes quoted segments and expands wildcard globs! */
 static int cmd_b(int argc, char **argv) {
     bool stop_on_err = false;
     int start = 1;

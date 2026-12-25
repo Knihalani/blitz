@@ -449,8 +449,11 @@ static void *build_worker(void *arg) {
                     }
                 }
 
-                /* Extract unique exact identifiers [A-Za-z_][A-Za-z0-9_]{2,63} in this chunk */
+                /* Extract unique exact identifiers [A-Za-z_][A-Za-z0-9_]{2,63} in this chunk (O(1) hash dedup) */
                 uint64_t id_buf[512];
+                uint64_t id_htbl[1024];
+                uint16_t id_hgen[1024];
+                memset(id_hgen, 0, sizeof(id_hgen));
                 uint32_t nid = 0;
                 uint32_t p = bc->byte_off;
                 uint32_t p_end = bc->byte_off + bc->byte_len;
@@ -463,12 +466,17 @@ static void *build_worker(void *arg) {
                         if (ilen >= 3 && ilen <= 64) {
                             uint64_t ih = blitz_hash64(buf + st, ilen);
                             if (ih == 0) ih = 1;
-                            /* Quick dedup in chunk */
+                            uint32_t slot = (uint32_t)(ih & 1023U);
                             bool dup = false;
-                            for (uint32_t k = 0; k < nid; k++) {
-                                if (id_buf[k] == ih) { dup = true; break; }
+                            while (id_hgen[slot] != 0) {
+                                if (id_htbl[slot] == ih) { dup = true; break; }
+                                slot = (slot + 1) & 1023U;
                             }
-                            if (!dup) id_buf[nid++] = ih;
+                            if (!dup) {
+                                id_hgen[slot] = 1;
+                                id_htbl[slot] = ih;
+                                id_buf[nid++] = ih;
+                            }
                         }
                     } else {
                         p++;
@@ -523,7 +531,7 @@ static void radix_sort_tri_pairs(TriPair *a, size_t n) {
     if (n <= 64) { qsort(a, n, sizeof(TriPair), cmp_tri_pair); return; }
     TriPair *tmp = (TriPair *)malloc(n * sizeof(TriPair));
     if (!tmp) { qsort(a, n, sizeof(TriPair), cmp_tri_pair); return; }
-    static uint32_t cnt[4096];
+    uint32_t cnt[4096];
     /* Pass 0: bits 0..11 */
     memset(cnt, 0, sizeof(cnt));
     for (size_t i = 0; i < n; i++) cnt[a[i].tri & 0xFFFU]++;
@@ -557,6 +565,17 @@ static void radix_sort_ident_pairs(IdentPair *a, size_t n) {
     }
     /* 6 passes (even) -> result is already back in `a`! */
     free(tmp);
+}
+
+typedef struct {
+    IdentPair *ipairs;
+    size_t ipi;
+} IdentSortArg;
+
+static void *ident_sort_thread(void *arg) {
+    IdentSortArg *ia = (IdentSortArg *)arg;
+    radix_sort_ident_pairs(ia->ipairs, ia->ipi);
+    return NULL;
 }
 
 static int cmp_sym_by_hash(const void *a, const void *b) {
@@ -666,8 +685,16 @@ bool blitz_build_index(const char *root, bool quiet) {
         free(bf->chunks);
         bf->chunks = NULL;
     }
-    if (pi > 1) radix_sort_tri_pairs(pairs, pi);
-    if (ipi > 1) radix_sort_ident_pairs(ipairs, ipi);
+    if (pi > 1 && ipi > 65536) {
+        pthread_t sth;
+        IdentSortArg ia = { .ipairs = ipairs, .ipi = ipi };
+        pthread_create(&sth, NULL, ident_sort_thread, &ia);
+        radix_sort_tri_pairs(pairs, pi);
+        pthread_join(sth, NULL);
+    } else {
+        if (pi > 1) radix_sort_tri_pairs(pairs, pi);
+        if (ipi > 1) radix_sort_ident_pairs(ipairs, ipi);
+    }
 
     /* Build O(1) IdentSlot hash table + delta-varint chunk postings + file_df */
     uint32_t distinct_idents = 0;

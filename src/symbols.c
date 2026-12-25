@@ -262,6 +262,56 @@ uint32_t blitz_extract_symbols(const uint8_t *buf, size_t len, uint8_t lang,
                         kind = SYM_FN;
                     }
                 }
+            } else if (indent > 0) {
+                /* Class method: `[public|private|protected|static|async|override|readonly|get|set] name[<...>](...)` */
+                const uint8_t *mq = p;
+                for (int miter = 0; miter < 5; miter++) {
+                    if (kw_match(mq, end, "public", 6)) mq = skip_ws(mq + 6, end);
+                    else if (kw_match(mq, end, "private", 7)) mq = skip_ws(mq + 7, end);
+                    else if (kw_match(mq, end, "protected", 9)) mq = skip_ws(mq + 9, end);
+                    else if (kw_match(mq, end, "static", 6)) mq = skip_ws(mq + 6, end);
+                    else if (kw_match(mq, end, "async", 5)) mq = skip_ws(mq + 5, end);
+                    else if (kw_match(mq, end, "override", 8)) mq = skip_ws(mq + 8, end);
+                    else if (kw_match(mq, end, "readonly", 8)) mq = skip_ws(mq + 8, end);
+                    else if (kw_match(mq, end, "abstract", 8)) mq = skip_ws(mq + 8, end);
+                    else if (kw_match(mq, end, "get", 3)) mq = skip_ws(mq + 3, end);
+                    else if (kw_match(mq, end, "set", 3)) mq = skip_ws(mq + 3, end);
+                    else break;
+                }
+                char tmp[96];
+                uint16_t tl = read_ident(mq, end, tmp, sizeof(tmp));
+                if (tl >= 2) {
+                    const uint8_t *after = mq + tl;
+                    /* Skip optional generic params `<T>` */
+                    if (after < end && *after == '<') {
+                        int gdepth = 0;
+                        while (after < end) {
+                            if (*after == '<') gdepth++;
+                            else if (*after == '>') { gdepth--; if (gdepth == 0) { after++; break; } }
+                            after++;
+                        }
+                    }
+                    if (after < end && *after == '(') {
+                        /* Exclude control-flow keywords and require method body/signature marker */
+                        bool is_kw = (tl == 2 && memcmp(tmp, "if", 2) == 0) ||
+                                     (tl == 3 && (memcmp(tmp, "for", 3) == 0 || memcmp(tmp, "new", 3) == 0)) ||
+                                     (tl == 4 && memcmp(tmp, "else", 4) == 0) ||
+                                     (tl == 5 && (memcmp(tmp, "while", 5) == 0 || memcmp(tmp, "catch", 5) == 0 ||
+                                                  memcmp(tmp, "super", 5) == 0 || memcmp(tmp, "await", 5) == 0 ||
+                                                  memcmp(tmp, "throw", 5) == 0)) ||
+                                     (tl == 6 && (memcmp(tmp, "switch", 6) == 0 || memcmp(tmp, "return", 6) == 0 ||
+                                                  memcmp(tmp, "typeof", 6) == 0 || memcmp(tmp, "delete", 6) == 0));
+                        uint8_t last_ch = end[-1];
+                        if (!is_kw && (memchr(after, '{', (size_t)(end - after)) != NULL ||
+                                       last_ch == ')' || last_ch == '{')) {
+                            if (last_ch != ';' && last_ch != ',') {
+                                memcpy(name, tmp, tl + 1);
+                                nlen = tl;
+                                kind = SYM_METHOD;
+                            }
+                        }
+                    }
+                }
             }
         } else if (lang == LANG_GO) {
             const uint8_t *q = p;

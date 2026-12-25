@@ -349,8 +349,8 @@ int cmd_g(int argc, char **argv) {
             if (blitz_is_tombstoned(idx, se->file_id)) continue;
             const FileEntry *fe = &idx->files[se->file_id];
             const char *fp = idx->paths + fe->path_off;
-            uint32_t s_ln = se->start_line;
-            uint32_t e_ln = se->end_line > s_ln ? se->end_line : s_ln + 25;
+            uint32_t s_ln = se->start_line > 0 ? se->start_line - 1 : 0;
+            uint32_t e_ln = se->end_line > s_ln ? se->end_line - 1 : s_ln + 25;
             if (e_ln > s_ln + 35) e_ln = s_ln + 35;
             if (e_ln >= fe->num_lines) e_ln = fe->num_lines ? fe->num_lines - 1 : 0;
             out_str(&ob, "# def "); out_bytes(&ob, fp, fe->path_len);
@@ -362,7 +362,9 @@ int cmd_g(int argc, char **argv) {
                 while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
                 if (le == ls) continue;
                 out_u64(&ob, ln + 1); out_char(&ob, ':');
-                out_bytes(&ob, (const char *)(fb + ls), (le - ls) > 140 ? 140 : (le - ls));
+                size_t clen = (le - ls) > 140 ? 140 : (le - ls);
+                while (clen > 0 && clen < (le - ls) && ((fb[ls + clen] & 0xC0) == 0x80)) clen--;
+                out_bytes(&ob, (const char *)(fb + ls), clen);
                 out_char(&ob, '\n');
             }
             defs++;
@@ -373,32 +375,41 @@ int cmd_g(int argc, char **argv) {
         int32_t nc = blitz_query_chunks(idx, &pat, 0, idx->hdr->num_files, cands);
         out_str(&ob, "# callers & tests\n");
         int callers = 0, tests = 0;
-        uint32_t last_fid = UINT32_MAX;
-        for (int32_t i = 0; i < nc && (callers < 12 || tests < 8); i++) {
-            const ChunkEntry *ch = &idx->chunks[cands[i]];
-            if (ch->file_id == last_fid) continue;
-            last_fid = ch->file_id;
-            const FileEntry *fe = &idx->files[ch->file_id];
-            const char *fp = idx->paths + fe->path_off;
-            bool is_t = is_test_or_doc_path(fp, fe->path_len);
-            if (is_t && tests >= 8) continue;
-            if (!is_t && callers >= 12) continue;
-            const uint8_t *fb = idx->arena + fe->arena_off;
-            const uint32_t *fl = idx->lines + fe->line_off;
-            for (uint32_t ln = ch->first_line; ln < ch->first_line + ch->num_lines; ln++) {
-                uint32_t ls = fl[ln], le = fl[ln + 1];
-                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
-                if (simd_memmem(fb + ls, le - ls, (const uint8_t *)target, strlen(target))) {
-                    out_str(&ob, is_t ? "T " : "<= ");
-                    out_bytes(&ob, fp, fe->path_len); out_char(&ob, ':'); out_u64(&ob, ln + 1);
-                    out_str(&ob, "  ");
-                    size_t lead = 0;
-                    while (lead < le - ls && (fb[ls + lead] == ' ' || fb[ls + lead] == '\t')) lead++;
-                    size_t rem = (le - ls) - lead;
-                    out_bytes(&ob, (const char *)(fb + ls + lead), rem > 100 ? 100 : rem);
-                    out_char(&ob, '\n');
-                    if (is_t) tests++; else callers++;
-                    break;
+        /* Pass 0: real source code callers (`<=`, skipping docs/); Pass 1: real test files (`T`, skipping docs/) */
+        for (int pass = 0; pass < 2; pass++) {
+            uint32_t last_fid = UINT32_MAX;
+            for (int32_t i = 0; i < nc; i++) {
+                if (pass == 0 && callers >= 12) break;
+                if (pass == 1 && tests >= 8) break;
+                const ChunkEntry *ch = &idx->chunks[cands[i]];
+                if (ch->file_id == last_fid) continue;
+                last_fid = ch->file_id;
+                const FileEntry *fe = &idx->files[ch->file_id];
+                const char *fp = idx->paths + fe->path_off;
+                bool is_doc = (fe->path_len >= 5 && strncmp(fp, "docs/", 5) == 0) ||
+                              (fe->path_len >= 3 && strcmp(fp + fe->path_len - 3, ".md") == 0);
+                if (is_doc) continue;
+                bool is_t = is_test_or_doc_path(fp, fe->path_len);
+                if ((pass == 0 && is_t) || (pass == 1 && !is_t)) continue;
+                const uint8_t *fb = idx->arena + fe->arena_off;
+                const uint32_t *fl = idx->lines + fe->line_off;
+                for (uint32_t ln = ch->first_line; ln < ch->first_line + ch->num_lines; ln++) {
+                    uint32_t ls = fl[ln], le = fl[ln + 1];
+                    while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                    if (simd_memmem(fb + ls, le - ls, (const uint8_t *)target, strlen(target))) {
+                        out_str(&ob, is_t ? "T " : "<= ");
+                        out_bytes(&ob, fp, fe->path_len); out_char(&ob, ':'); out_u64(&ob, ln + 1);
+                        out_str(&ob, "  ");
+                        size_t lead = 0;
+                        while (lead < le - ls && (fb[ls + lead] == ' ' || fb[ls + lead] == '\t')) lead++;
+                        size_t rem = (le - ls) - lead;
+                        size_t clen = rem > 100 ? 100 : rem;
+                        while (clen > 0 && clen < rem && ((fb[ls + lead + clen] & 0xC0) == 0x80)) clen--;
+                        out_bytes(&ob, (const char *)(fb + ls + lead), clen);
+                        out_char(&ob, '\n');
+                        if (is_t) tests++; else callers++;
+                        break;
+                    }
                 }
             }
         }
@@ -789,6 +800,7 @@ int cmd_j(int argc, char **argv) {
     int max_depth = 2, max_rows = 5;
     const char *tally_key = NULL;
     const char *cols_arg = NULL;
+    const char *where_arg = NULL;
     const char *fpath = NULL;
     const char *qpath = NULL;
     for (int i = 1; i < argc; i++) {
@@ -797,11 +809,12 @@ int cmd_j(int argc, char **argv) {
         else if (a[0] == '-' && a[1] == 'm') max_rows = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "5"));
         else if (a[0] == '-' && a[1] == 't') tally_key = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
         else if (a[0] == '-' && a[1] == 's') cols_arg = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
+        else if (a[0] == '-' && a[1] == 'w') where_arg = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
         else if (!fpath) fpath = a;
         else if (!qpath) qpath = a;
     }
     if (!fpath) {
-        const char *u = "usage: j [-d N] [-t key] [-s k1,k2] [-m N] <file.json|jsonl> [dot.path]\n";
+        const char *u = "usage: j [-d N] [-t key] [-w col=val] [-s k1,k2] [-m N] <file.json|jsonl|csv|tsv> [dot.path]\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -841,11 +854,54 @@ int cmd_j(int argc, char **argv) {
         }
         OutBuf ob;
         out_init(&ob, 1);
+        if (where_arg) {
+            const char *eq = strchr(where_arg, '=');
+            if (!eq) { out_str(&ob, "usage: -w col=val\n"); out_flush(&ob); free(hdr); free(buf); return 2; }
+            char wkey[64]; size_t wkl = (size_t)(eq - where_arg); if (wkl > 63) wkl = 63;
+            memcpy(wkey, where_arg, wkl); wkey[wkl] = '\0';
+            const char *wval = eq + 1;
+            int wcol = -1;
+            for (int c = 0; c < nh; c++) if (strcmp(hcols[c], wkey) == 0) { wcol = c; break; }
+            if (wcol < 0) { out_str(&ob, "column not found\n"); out_flush(&ob); free(hdr); free(buf); return 1; }
+            for (int c = 0; c < nh; c++) { if (c > 0) out_char(&ob, ','); out_str(&ob, hcols[c]); }
+            out_char(&ob, '\n');
+            uint64_t matched = 0;
+            const char *p = nl ? nl + 1 : buf + got;
+            while (p < buf + got) {
+                const char *eol = strchr(p, '\n');
+                size_t llen = eol ? (size_t)(eol - p) : (size_t)(buf + got - p);
+                while (llen > 0 && p[llen - 1] == '\r') llen--;
+                if (llen > 0) {
+                    int col = 0; size_t cs = 0;
+                    for (size_t k = 0; k <= llen; k++) {
+                        if (k == llen || p[k] == delim) {
+                            if (col == wcol) {
+                                size_t vl = k - cs;
+                                if (vl == strlen(wval) && memcmp(p + cs, wval, vl) == 0) {
+                                    matched++;
+                                    if ((int)matched <= max_rows * 4) {
+                                        out_bytes(&ob, p, llen > 160 ? 160 : llen);
+                                        out_char(&ob, '\n');
+                                    }
+                                }
+                                break;
+                            }
+                            col++; cs = k + 1;
+                        }
+                    }
+                }
+                p = eol ? eol + 1 : buf + got;
+            }
+            out_str(&ob, "# matched "); out_u64(&ob, matched); out_str(&ob, " rows\n");
+            out_flush(&ob); free(hdr); free(buf);
+            return matched > 0 ? 0 : 1;
+        }
         if (tally_key) {
             int tcol = -1;
             for (int c = 0; c < nh; c++) if (strcmp(hcols[c], tally_key) == 0) { tcol = c; break; }
             if (tcol < 0) { out_str(&ob, "column not found\n"); out_flush(&ob); free(hdr); free(buf); return 1; }
             char vals[64][64]; uint64_t cnts[64] = {0}; int nv = 0; uint64_t total = 0;
+            uint64_t num_cnt = 0; double nmin = 1e300, nmax = -1e300, nsum = 0.0;
             const char *p = nl ? nl + 1 : buf + got;
             while (p < buf + got) {
                 const char *eol = strchr(p, '\n');
@@ -859,6 +915,14 @@ int cmd_j(int argc, char **argv) {
                             if (col == tcol) {
                                 size_t vl = k - cs; if (vl > 63) vl = 63;
                                 char v[64]; memcpy(v, p + cs, vl); v[vl] = '\0';
+                                char *endp = NULL;
+                                double dv = strtod(v, &endp);
+                                if (vl > 0 && endp && *endp == '\0') {
+                                    num_cnt++;
+                                    if (dv < nmin) nmin = dv;
+                                    if (dv > nmax) nmax = dv;
+                                    nsum += dv;
+                                }
                                 int iv = -1;
                                 for (int m = 0; m < nv; m++) if (strcmp(vals[m], v) == 0) { iv = m; break; }
                                 if (iv >= 0) cnts[iv]++;
@@ -872,11 +936,17 @@ int cmd_j(int argc, char **argv) {
                 p = eol ? eol + 1 : buf + got;
             }
             out_str(&ob, tally_key); out_str(&ob, " ("); out_u64(&ob, total); out_str(&ob, " rows): ");
-            for (int m = 0; m < nv; m++) {
-                if (m > 0) out_str(&ob, ", ");
-                out_str(&ob, vals[m]); out_char(&ob, '='); out_u64(&ob, cnts[m]);
+            if (num_cnt > 0 && num_cnt == total) {
+                char sbuf[160];
+                snprintf(sbuf, sizeof(sbuf), "min=%.4g max=%.4g avg=%.4g sum=%.4g\n", nmin, nmax, nsum / (double)num_cnt, nsum);
+                out_str(&ob, sbuf);
+            } else {
+                for (int m = 0; m < nv; m++) {
+                    if (m > 0) out_str(&ob, ", ");
+                    out_str(&ob, vals[m]); out_char(&ob, '='); out_u64(&ob, cnts[m]);
+                }
+                out_char(&ob, '\n');
             }
-            out_char(&ob, '\n');
         } else {
             uint64_t rows = 0;
             const char *p = nl ? nl + 1 : buf + got;
@@ -1312,23 +1382,85 @@ static bool check_bracket_delta(const char *old_s, size_t ol, const char *new_s,
 }
 
 int cmd_e(int argc, char **argv) {
-    bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false;
-    const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL;
+    bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false, dry_run = false;
+    const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL, *line_range = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-s") == 0) { sub_mode = true; }
         else if (strcmp(a, "-a") == 0) { sub_mode = true; replace_all = true; }
+        else if (strcmp(a, "-L") == 0 && i + 1 < argc) { line_range = argv[++i]; }
+        else if (strcmp(a, "-n") == 0 || strcmp(a, "--dry-run") == 0) { dry_run = true; }
         else if (strcmp(a, "-c") == 0 || strcmp(a, "--check") == 0) { syntax_check = true; }
         else if (strcmp(a, "-r") == 0 || strcmp(a, "--rollback") == 0) { rollback_on_fail = true; }
         else if (strcmp(a, "-t") == 0 && i + 1 < argc) { test_cmd = argv[++i]; }
+        else if (line_range && !new_s) new_s = a;
         else if (sub_mode && !old_s) old_s = a;
         else if (sub_mode && !new_s) new_s = a;
         else if (!fpath) fpath = a;
     }
 
+    if (line_range && new_s && fpath) {
+        /* Line-range replacement: `e -L START-END [-n] [-r] [-t CMD] NEW FILE` */
+        uint32_t rs = 0, re = 0;
+        const char *dash = strchr(line_range, '-');
+        if (dash) { rs = (uint32_t)atoi(line_range); re = (uint32_t)atoi(dash + 1); }
+        else { rs = re = (uint32_t)atoi(line_range); }
+        if (rs == 0 || re < rs) return 2;
+        int fd = open(fpath, O_RDONLY);
+        if (fd < 0) return 1;
+        struct stat st;
+        if (fstat(fd, &st) != 0) { close(fd); return 1; }
+        size_t sz = (size_t)st.st_size;
+        char *buf = (char *)malloc(sz + 64);
+        size_t got = 0;
+        while (got < sz) { ssize_t r = read(fd, buf + got, sz - got); if (r <= 0) break; got += (size_t)r; }
+        close(fd);
+        memset(buf + got, 0, 64);
+        uint32_t nl = simd_count_newlines((const uint8_t *)buf, got);
+        uint32_t *ls = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
+        uint32_t nlines = simd_index_lines((const uint8_t *)buf, got, ls);
+        if (rs > nlines) { free(ls); free(buf); return 1; }
+        if (re > nlines) re = nlines;
+        uint32_t b0 = ls[rs - 1], b1 = ls[re];
+        size_t nlen = strlen(new_s);
+        bool add_nl = (nlen > 0 && new_s[nlen - 1] != '\n');
+        if (dry_run) {
+            OutBuf ob; out_init(&ob, 1);
+            out_str(&ob, "--- "); out_str(&ob, fpath); out_char(&ob, ':'); out_u64(&ob, rs); out_char(&ob, '-'); out_u64(&ob, re); out_char(&ob, '\n');
+            out_str(&ob, "-"); out_bytes(&ob, buf + b0, b1 - b0);
+            out_str(&ob, "+"); out_bytes(&ob, new_s, nlen); if (add_nl) out_char(&ob, '\n');
+            out_flush(&ob); free(ls); free(buf); return 0;
+        }
+        size_t olen_new = b0 + nlen + (add_nl ? 1 : 0) + (got - b1);
+        char *out = (char *)malloc(olen_new + 16);
+        size_t o = 0;
+        memcpy(out + o, buf, b0); o += b0;
+        memcpy(out + o, new_s, nlen); o += nlen;
+        if (add_nl) out[o++] = '\n';
+        memcpy(out + o, buf + b1, got - b1); o += (got - b1);
+        int wfd = open(fpath, O_WRONLY | O_TRUNC);
+        if (wfd < 0) { free(out); free(ls); free(buf); return 1; }
+        size_t wr = 0; while (wr < o) { ssize_t r = write(wfd, out + wr, o - wr); if (r <= 0) break; wr += (size_t)r; }
+        close(wfd); free(out); free(ls);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "OK "); out_str(&ob, fpath); out_char(&ob, ':'); out_u64(&ob, rs); out_char(&ob, '-'); out_u64(&ob, re); out_char(&ob, '\n');
+        out_flush(&ob);
+        if (test_cmd && test_cmd[0]) {
+            char *targv[4] = { "t", "sh", "-c", (char *)test_cmd };
+            int trc = cmd_t(4, targv);
+            if (trc != 0 && rollback_on_fail) {
+                int rfd = open(fpath, O_WRONLY | O_TRUNC);
+                if (rfd >= 0) { size_t rw = 0; while (rw < got) { ssize_t r = write(rfd, buf + rw, got - rw); if (r <= 0) break; rw += (size_t)r; } close(rfd); }
+                OutBuf rob; out_init(&rob, 2); out_str(&rob, "ROLLED BACK "); out_str(&rob, fpath); out_char(&rob, '\n'); out_flush(&rob);
+            }
+            free(buf); return trc;
+        }
+        free(buf); return 0;
+    }
+
     if (!sub_mode || !old_s || !new_s || !fpath) {
-        const char *u = "usage: e -s|-a [-c] [-r] [-t TEST_CMD] <old> <new> <file>\n";
+        const char *u = "usage: e -s|-a|-L S-E [-n] [-c] [-r] [-t TEST_CMD] [old] <new> <file>\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -1391,6 +1523,16 @@ int cmd_e(int argc, char **argv) {
     }
     memcpy(out + o, buf + p, got - p);
     o += (got - p);
+
+    if (dry_run) {
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "DRY-RUN "); out_str(&ob, fpath); out_char(&ob, ':'); out_u64(&ob, first_line);
+        out_str(&ob, " ("); out_u64(&ob, (uint64_t)count); out_str(&ob, "x)\n-");
+        out_str(&ob, old_s); out_str(&ob, "\n+"); out_str(&ob, new_s); out_char(&ob, '\n');
+        out_flush(&ob);
+        free(buf); free(out);
+        return 0;
+    }
 
     int wfd = open(fpath, O_WRONLY | O_TRUNC);
     if (wfd < 0) { free(buf); free(out); return 1; }

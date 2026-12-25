@@ -1,8 +1,8 @@
 CC := gcc
-CFLAGS := -O3 -march=native -mtune=native -flto -fno-plt -fomit-frame-pointer \
-          -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -std=gnu11 \
+CFLAGS := -O3 -march=native -mtune=native -flto=auto -fno-plt -fomit-frame-pointer \
+          -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -std=gnu11 \
           -D_GNU_SOURCE -pthread
-LDFLAGS := -O3 -march=native -flto -pthread
+LDFLAGS := -O3 -march=native -flto=auto -pthread
 
 SRCS := src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c
 HDRS := src/blitz.h src/simd.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
