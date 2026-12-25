@@ -28,6 +28,8 @@ typedef struct {
     const TriSlot    *tri_table;
     const uint8_t    *postings;
     const uint64_t   *bitsets;
+    const IdentSlot  *ident_table;
+    const uint8_t    *ident_posts;
     const SymEntry   *syms_by_hash;
     const uint32_t   *syms_by_file;
     const SymEntry   *syms_file;
@@ -85,6 +87,26 @@ static inline bool blitz_is_tombstoned(const BlitzIndex *idx, uint32_t fid) {
     uint64_t word = __atomic_load_n(&idx->tombstones[fid >> 6], __ATOMIC_ACQUIRE);
     return (word & (1ULL << (fid & 63))) != 0;
 }
+
+/* O(1) exact identifier hash-table lookup */
+static inline const IdentSlot *blitz_ident_lookup(const BlitzIndex *idx, const char *name, size_t len) {
+    if (!idx->ident_table || idx->hdr->ident_mask == 0) return NULL;
+    uint64_t hash = blitz_hash64(name, len);
+    if (hash == 0) hash = 1;
+    uint32_t mask = idx->hdr->ident_mask;
+    uint32_t h = (uint32_t)(hash & mask);
+    const IdentSlot *tbl = idx->ident_table;
+    while (1) {
+        uint64_t kh = tbl[h].hash;
+        if (kh == 0) return NULL;
+        if (kh == hash) return &tbl[h];
+        h = (h + 1) & mask;
+    }
+}
+
+/* Query exact identifier chunks in [file_lo, file_hi). Returns count >= 0. */
+int32_t blitz_query_ident_chunks(const BlitzIndex *idx, const char *name, size_t len,
+                                 uint32_t file_lo, uint32_t file_hi, uint32_t *out_cids);
 
 /* Find sorted candidate CHUNK IDs matching pattern whose file_id is in [file_lo, file_hi).
  * Writes candidate chunk_ids into out_cids (capacity >= hdr->num_chunks).

@@ -7,8 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define BLITZ_MAGIC   0x325A4C42U /* "BLZ2" */
-#define BLITZ_VERSION 2U
+#define BLITZ_MAGIC   0x335A4C42U /* "BLZ3" */
+#define BLITZ_VERSION 3U
 #define DELTA_MAGIC   0x31544C44U /* "DLT1" */
 
 /* Alignment helper */
@@ -92,7 +92,11 @@ typedef struct __attribute__((aligned(64))) {
     uint64_t off_tombstones;  /* uint64_t[(num_files + 63)/64] atomic tombstone bitset */
     uint64_t off_bigrams;     /* uint64_t[4096 * bigram_words] */
     uint32_t bigram_words;    /* uint64_t words per bigram bucket */
+    uint32_t ident_mask;      /* power-of-2 - 1 for exact identifier hash table */
+    uint32_t ident_count;     /* distinct identifiers */
     uint32_t reserved;
+    uint64_t off_ident_table; /* IdentSlot[ident_mask + 1] */
+    uint64_t off_ident_posts; /* delta-varint chunk ID postings for identifiers */
 } BlitzHeader;
 
 /* Language IDs */
@@ -158,6 +162,16 @@ typedef struct {
         } ext;
     };
 } TriSlot; /* 16 bytes */
+
+/* 24-byte exact identifier slot: O(1) whole-word lookup + instant PageRank file_df!
+ * df == 0: empty; df <= 2: post_off & post_len store inline chunk IDs; df > 2: delta-varint */
+typedef struct {
+    uint64_t hash;
+    uint32_t df;
+    uint32_t file_df;
+    uint32_t post_off;
+    uint32_t post_len;
+} IdentSlot;
 
 typedef struct {
     uint64_t name_hash;

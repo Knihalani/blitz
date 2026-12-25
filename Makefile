@@ -4,10 +4,10 @@ CFLAGS := -O3 -march=native -mtune=native -flto -fno-plt -fomit-frame-pointer \
           -D_GNU_SOURCE -pthread
 LDFLAGS := -O3 -march=native -flto -pthread
 
-SRCS := src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c
+SRCS := src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c
 HDRS := src/blitz.h src/simd.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
 
-CMDS := q f v o k n u b z
+CMDS := q f v o k n u b z w g j t e
 
 .PHONY: all clean install test bench
 
@@ -34,7 +34,7 @@ install: all
 	@for c in $(CMDS); do ln -sf blitz $(HOME)/.local/bin/$$c; done
 	@echo "Installed to $(HOME)/.local/bin and $(HOME)/.local/lib/blitz/libblitz.so"
 	@echo "For zero-fork in-process builtins in bash, add to ~/.bashrc:"
-	@echo "  enable -f $(HOME)/.local/lib/blitz/libblitz.so q f v o k n u b z"
+	@echo "  enable -f $(HOME)/.local/lib/blitz/libblitz.so $(CMDS)"
 
 clean:
 	rm -rf bin

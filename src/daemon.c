@@ -468,7 +468,8 @@ void blitz_spawn_daemon(const char *root, uint64_t root_hash) {
         pid_t pid2 = fork();
         if (pid2 != 0) _exit(0);
 
-        /* Close stdin/stdout/stderr to avoid holding pipes open */
+        /* Close stdin/stdout/stderr and any inherited pipe FDs */
+        for (int fd = 3; fd < 256; fd++) close(fd);
         int devnull = open("/dev/null", O_RDWR);
         if (devnull >= 0) {
             dup2(devnull, 0);

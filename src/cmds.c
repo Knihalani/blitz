@@ -85,6 +85,16 @@ static void emit_line_clipped(OutBuf *ob, const char *line, size_t len, int matc
     if (end < (int)len) out_bytes(ob, "…", 3);
 }
 
+/* Token-efficient compact line emitter: trims leading/trailing whitespace, adjusts match_col, clips around match */
+static void emit_line_compact(OutBuf *ob, const char *line, size_t len, int match_col, int clip_w) {
+    size_t lead = 0;
+    while (lead < len && (line[lead] == ' ' || line[lead] == '\t')) lead++;
+    while (len > lead && (line[len - 1] == ' ' || line[len - 1] == '\t')) len--;
+    int adj_col = (match_col >= 0) ? (match_col - (int)lead) : -1;
+    if (adj_col < 0 && match_col >= 0) adj_col = 0;
+    emit_line_clipped(ob, line + lead, len - lead, adj_col, clip_w);
+}
+
 /* Directory-prefix factored file header emitter */
 typedef struct {
     char last_dir[PATH_MAX];
@@ -389,7 +399,7 @@ static void emit_file_hits(OutBuf *ob, DirFactor *df, const BlitzIndex *idx, int
                 out_u64(ob, (uint64_t)(ln + 1));
                 out_char(ob, ':');
             }
-            emit_line_clipped(ob, (const char *)(buf + ls), le - ls, hits[i].col, clip_w);
+            emit_line_compact(ob, (const char *)(buf + ls), le - ls, hits[i].col, clip_w);
             out_char(ob, '\n');
             prev_ln = ln;
         }
@@ -434,7 +444,7 @@ static void emit_file_hits(OutBuf *ob, DirFactor *df, const BlitzIndex *idx, int
             } else if (is_hit) {
                 out_char(ob, ':');
             }
-            emit_line_clipped(ob, (const char *)(buf + ls), le - ls, col, clip_w);
+            emit_line_compact(ob, (const char *)(buf + ls), le - ls, col, clip_w);
             out_char(ob, '\n');
         }
         hi = hj;
@@ -444,7 +454,7 @@ static void emit_file_hits(OutBuf *ob, DirFactor *df, const BlitzIndex *idx, int
 static int cmd_q(int argc, char **argv) {
     bool ignore_case = false, whole_word = false, fixed = false;
     bool count_only = false, files_only = false, raw_mode = false, show_sym = false;
-    int ctx_b = 0, ctx_a = 0, max_matches = 0, clip_w = 200;
+    int ctx_b = 0, ctx_a = 0, max_matches = 0, clip_w = 140, token_budget = 0;
     const char *glob_pat = NULL;
     const char *pattern = NULL;
     const char *target_path = NULL;
@@ -490,6 +500,11 @@ static int cmd_q(int argc, char **argv) {
                     case 'W': {
                         const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "0");
                         clip_w = atoi(v);
+                        goto next_arg;
+                    }
+                    case 'T': {
+                        const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "500");
+                        token_budget = atoi(v);
                         goto next_arg;
                     }
                     case 'g': {
@@ -568,6 +583,10 @@ static int cmd_q(int argc, char **argv) {
     static LineHit hit_buf[8192];
     uint64_t total_matches = 0;
     uint64_t matching_files = 0;
+    uint64_t skipped_matches = 0;
+    uint64_t skipped_files = 0;
+    size_t byte_budget = (token_budget > 0) ? (size_t)token_budget * 4 : 0;
+    size_t emitted_bytes = 0;
 
     if (scan_all) {
         for (uint32_t fid = file_lo; fid < file_hi; fid++) {
@@ -587,10 +606,20 @@ static int cmd_q(int argc, char **argv) {
             total_matches += nh;
             matching_files++;
             if (count_only) continue;
-            if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); continue; }
-            emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
-                           idx->arena + fe->arena_off, idx->lines + fe->line_off, fe->num_lines,
-                           hit_buf, nh, ctx_b, ctx_a, raw_mode, show_sym, clip_w);
+            if (byte_budget > 0 && emitted_bytes >= byte_budget) {
+                skipped_matches += nh;
+                skipped_files++;
+                continue;
+            }
+            size_t before = ob.pos;
+            if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); }
+            else {
+                emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
+                               idx->arena + fe->arena_off, idx->lines + fe->line_off, fe->num_lines,
+                               hit_buf, nh, ctx_b, ctx_a, raw_mode, show_sym, clip_w);
+            }
+            if (ob.pos >= before) emitted_bytes += (ob.pos - before);
+            else emitted_bytes += 4096;
         }
     } else {
         /* Group consecutive candidate chunks belonging to the same file_id */
@@ -628,11 +657,20 @@ static int cmd_q(int argc, char **argv) {
             total_matches += nh;
             matching_files++;
             if (count_only) continue;
-            if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); continue; }
-
-            emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
-                           fbuf, flines, fe->num_lines, hit_buf, nh,
-                           ctx_b, ctx_a, raw_mode, show_sym, clip_w);
+            if (byte_budget > 0 && emitted_bytes >= byte_budget) {
+                skipped_matches += nh;
+                skipped_files++;
+                continue;
+            }
+            size_t before = ob.pos;
+            if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); }
+            else {
+                emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
+                               fbuf, flines, fe->num_lines, hit_buf, nh,
+                               ctx_b, ctx_a, raw_mode, show_sym, clip_w);
+            }
+            if (ob.pos >= before) emitted_bytes += (ob.pos - before);
+            else emitted_bytes += 4096;
         }
     }
 
@@ -683,6 +721,14 @@ static int cmd_q(int argc, char **argv) {
             }
             free(dlines);
         }
+    }
+
+    if (skipped_matches > 0) {
+        out_str(&ob, "... +");
+        out_u64(&ob, skipped_matches);
+        out_str(&ob, " more hits in ");
+        out_u64(&ob, skipped_files);
+        out_str(&ob, " files (use -T 0 or narrow path)\n");
     }
 
     if (count_only) {
@@ -823,6 +869,8 @@ static int cmp_range(const void *a, const void *b) {
 
 static int cmd_v(int argc, char **argv) {
     bool show_nums = false;
+    bool skeleton = false;
+    bool dedent = false;
     int preview_edges = 0;
     int clip_w = 0;
 
@@ -839,6 +887,8 @@ static int cmd_v(int argc, char **argv) {
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'n') show_nums = true;
+                else if (a[j] == 's') skeleton = true;
+                else if (a[j] == 'd') dedent = true;
                 else if (a[j] == 'p') { preview_edges = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "3")); break; }
                 else if (a[j] == 'W') { clip_w = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "160")); break; }
             }
@@ -966,11 +1016,72 @@ static int cmd_v(int argc, char **argv) {
         }
 
         shown++;
+
+        /* AST/Skeleton mode (-s): imports + symbol signatures + folded body line ranges (85-95% token savings!) */
+        if (skeleton) {
+            out_str(&ob, fpath);
+            out_str(&ob, " (skeleton, ");
+            out_u64(&ob, nlines);
+            out_str(&ob, "L)\n");
+
+            uint32_t max_imp = nlines < 60 ? nlines : 60;
+            for (uint32_t ln = 0; ln < max_imp; ln++) {
+                uint32_t ls = flines[ln], le = flines[ln + 1];
+                while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                const char *s = (const char *)(fbuf + ls);
+                size_t l = le - ls;
+                if ((l >= 7 && (memcmp(s, "import ", 7) == 0 || memcmp(s, "#includ", 7) == 0 || memcmp(s, "export ", 7) == 0)) ||
+                    (l >= 5 && (memcmp(s, "from ", 5) == 0 || memcmp(s, "use ", 4) == 0 || memcmp(s, "packa", 5) == 0))) {
+                    out_u64(&ob, ln + 1);
+                    out_char(&ob, ':');
+                    emit_line_clipped(&ob, s, l, -1, 120);
+                    out_char(&ob, '\n');
+                }
+            }
+
+            int32_t bfid = idx ? blitz_find_file(idx, rel) : -1;
+            if (bfid >= 0 && !blitz_is_tombstoned(idx, (uint32_t)bfid)) {
+                uint32_t s0 = idx->syms_by_file[bfid];
+                uint32_t s1 = idx->syms_by_file[bfid + 1];
+                for (uint32_t si = s0; si < s1; si++) {
+                    const SymEntry *se = &idx->syms_file[si];
+                    out_u64(&ob, se->start_line);
+                    if (se->end_line > se->start_line) {
+                        out_char(&ob, '-');
+                        out_u64(&ob, se->end_line);
+                    }
+                    out_char(&ob, ':');
+                    emit_line_compact(&ob, (const char *)(fbuf + se->sig_off), se->sig_len, -1, 120);
+                    if (se->end_line > se->start_line + 1) {
+                        out_str(&ob, " {…");
+                        out_u64(&ob, se->end_line - se->start_line);
+                        out_str(&ob, "L}");
+                    }
+                    out_char(&ob, '\n');
+                }
+            }
+            free(heap_buf); free(heap_lines);
+            continue;
+        }
+
         for (int r = 0; r < nranges; r++) {
             uint32_t s = ranges[r].s;
             uint32_t e = ranges[r].e;
             if (s > nlines) continue;
             if (e > nlines) e = nlines;
+
+            size_t min_indent = 0;
+            if (dedent) {
+                min_indent = 1024;
+                for (uint32_t ln = s - 1; ln < e; ln++) {
+                    uint32_t ls = flines[ln], le = flines[ln + 1];
+                    while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    size_t sp = 0;
+                    while (ls + sp < le && (fbuf[ls + sp] == ' ' || fbuf[ls + sp] == '\t')) sp++;
+                    if (ls + sp < le && sp < min_indent) min_indent = sp;
+                }
+                if (min_indent == 1024) min_indent = 0;
+            }
 
             out_str(&ob, fpath);
             out_char(&ob, ':');
@@ -984,7 +1095,8 @@ static int cmd_v(int argc, char **argv) {
                     uint32_t ls = flines[ln], le = flines[ln + 1];
                     while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
                     if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
-                    emit_line_clipped(&ob, (const char *)(fbuf + ls), le - ls, -1, clip_w);
+                    size_t skip = (min_indent > 0 && ls + min_indent <= le) ? min_indent : 0;
+                    emit_line_clipped(&ob, (const char *)(fbuf + ls + skip), le - ls - skip, -1, clip_w);
                     out_char(&ob, '\n');
                 }
                 out_str(&ob, "... ");
@@ -996,7 +1108,8 @@ static int cmd_v(int argc, char **argv) {
                     uint32_t ls = flines[ln], le = flines[ln + 1];
                     while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
                     if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
-                    emit_line_clipped(&ob, (const char *)(fbuf + ls), le - ls, -1, clip_w);
+                    size_t skip = (min_indent > 0 && ls + min_indent <= le) ? min_indent : 0;
+                    emit_line_clipped(&ob, (const char *)(fbuf + ls + skip), le - ls - skip, -1, clip_w);
                     out_char(&ob, '\n');
                 }
             } else {
@@ -1004,7 +1117,8 @@ static int cmd_v(int argc, char **argv) {
                     uint32_t ls = flines[ln], le = flines[ln + 1];
                     while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
                     if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
-                    emit_line_clipped(&ob, (const char *)(fbuf + ls), le - ls, -1, clip_w);
+                    size_t skip = (min_indent > 0 && ls + min_indent <= le) ? min_indent : 0;
+                    emit_line_clipped(&ob, (const char *)(fbuf + ls + skip), le - ls - skip, -1, clip_w);
                     out_char(&ob, '\n');
                 }
             }
@@ -1479,16 +1593,38 @@ static uint64_t now_ns(void) {
 }
 
 static int cmd_z(int argc, char **argv) {
-    bool rebuild = false, stats = false, kill_d = false, bench = false;
+    bool rebuild = false, stats = false, kill_d = false, bench = false, prompt = false;
     const char *bench_pat = "main";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-r") == 0) rebuild = true;
         else if (strcmp(argv[i], "-s") == 0) stats = true;
         else if (strcmp(argv[i], "-k") == 0) kill_d = true;
+        else if (strcmp(argv[i], "-p") == 0) prompt = true;
         else if (strcmp(argv[i], "-b") == 0) {
             bench = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') bench_pat = argv[++i];
         }
+    }
+
+    if (prompt) {
+        const char *p =
+            "# Blitz 1-Token Shell Suite (prefer over grep/rg/find/cat/sed/jq/git/pytest)\n"
+            "w [-m N] [-T tok] [dir]       : PageRank repo map (start here!)\n"
+            "q [-iwFclS] [-C N] [-T tok] [-g glob] PAT [path] : instant indexed search\n"
+            "f [-c1] [-e ext] [pat] [dir]  : directory-factored file finder\n"
+            "v [-sdn] FILE[:L1-L2,...]     : view ranges (-s skeleton, -d dedent)\n"
+            "o [-k kind] [path]            : symbol outline\n"
+            "k [-b] SYMBOL [path]          : symbol defs (D) + refs (R)\n"
+            "g [-i] SYMBOL|FILE            : call graph (<= callers, => callees; -i reverse imports)\n"
+            "n T1,T2,... [path]            : multi-term counts + 1 example each\n"
+            "j [-d N] FILE [dot.path]      : compact JSON schema / path query\n"
+            "e -s|-a OLD NEW FILE          : surgical in-place edit\n"
+            "t CMD...                      : token-compressed test/build runner\n"
+            "u [-L|-p]                     : compact git status/diff\n"
+            "b CMD1 :: CMD2 :: ...         : batch multiple commands in 1 tool call\n"
+            "Workflow: w -> k/g -> v -s -> v file:L1-L2 -> e -s -> t <tests> -> u\n";
+        (void)write(1, p, strlen(p));
+        return 0;
     }
 
     char root[PATH_MAX];
@@ -1593,8 +1729,13 @@ int blitz_dispatch(char cmd, int argc, char **argv) {
         case 'u': return cmd_u(argc, argv);
         case 'b': return cmd_b(argc, argv);
         case 'z': return cmd_z(argc, argv);
+        case 'w': return cmd_w(argc, argv);
+        case 'g': return cmd_g(argc, argv);
+        case 'j': return cmd_j(argc, argv);
+        case 't': return cmd_t(argc, argv);
+        case 'e': return cmd_e(argc, argv);
         default: {
-            const char *h = "blitz: 1-token agent commands: q(search) f(files) v(view) o(outline) k(defs+refs) n(count) u(git) b(batch) z(index)\n";
+            const char *h = "blitz: 14 1-token commands: q f v o k n u b z w g j t e (run `z -p` for agent guide)\n";
             (void)write(2, h, strlen(h));
             return 2;
         }

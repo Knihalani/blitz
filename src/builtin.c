@@ -55,12 +55,17 @@ static int run_builtin(char cmd, const char *name, WORD_LIST *list) {
     static char *C##_doc[] = { SHORT_DOC, (char *)0 }; \
     struct builtin C##_struct = { #C, C##_builtin, BUILTIN_ENABLED, C##_doc, SHORT_DOC, (char *)0 };
 
-DEFINE_BLITZ_BUILTIN(q, "q [-iwFclS] [-C N] [-m N] [-g GLOB] [-W N] [--raw] PATTERN [PATH]")
+DEFINE_BLITZ_BUILTIN(q, "q [-iwFclS] [-C N] [-m N] [-T TOK] [-g GLOB] [-W N] [--raw] PATTERN [PATH]")
 DEFINE_BLITZ_BUILTIN(f, "f [-c1s] [-e EXT] [-m N] [PATTERN] [DIR]")
-DEFINE_BLITZ_BUILTIN(v, "v [-n] [-p N] [-W N] FILE[:RANGES]...")
+DEFINE_BLITZ_BUILTIN(v, "v [-sdn] [-p N] [-W N] FILE[:RANGES]...")
 DEFINE_BLITZ_BUILTIN(o, "o [-tc] [-m TERM] [-k KIND] [PATH]")
 DEFINE_BLITZ_BUILTIN(k, "k [-b] [-r0|-rN] [-d0] SYMBOL [PATH]")
 DEFINE_BLITZ_BUILTIN(n, "n [-ic] TERM1,TERM2,... [PATH]")
 DEFINE_BLITZ_BUILTIN(u, "u [-L|-p]")
 DEFINE_BLITZ_BUILTIN(b, "b CMD1 ARGS :: CMD2 ARGS ...")
-DEFINE_BLITZ_BUILTIN(z, "z [-r|-s|-k|-b [PAT]]")
+DEFINE_BLITZ_BUILTIN(z, "z [-r|-s|-k|-p|-b [PAT]]")
+DEFINE_BLITZ_BUILTIN(w, "w [-a] [-m N] [-s N] [-T TOK] [DIR]")
+DEFINE_BLITZ_BUILTIN(g, "g [-i] [-m N] SYMBOL|FILE")
+DEFINE_BLITZ_BUILTIN(j, "j [-d DEPTH] FILE.json [DOT.PATH]")
+DEFINE_BLITZ_BUILTIN(t, "t TEST_OR_BUILD_CMD...")
+DEFINE_BLITZ_BUILTIN(e, "e -s|-a OLD NEW FILE")
