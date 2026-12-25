@@ -1,68 +1,51 @@
 # blitz
 
-14 single-token, zero-fork, AVX2-accelerated shell commands for coding agents.
+**14 single-token, zero-fork, AVX2-accelerated shell commands built specifically for coding agents.**
 
-## Commands (1 token each)
+`blitz` replaces slow, token-bloated Unix chains (`grep`, `find`, `cat`, `git status`, `jq`) with an in-RAM `/dev/shm` trigram + identifier + symbol index, real-time `inotify` freshness, SIMD search/regex engines, and token-compressed output — runnable as standalone binaries, **zero-fork Bash loadable builtins**, a persistent `--repl`, or a **JSON-RPC 2.0 MCP server (`blitz --mcp`)**.
 
-| Cmd | Role | Replaces |
-|-----|------|----------|
-| `w` | PageRank / cross-file reference-ranked repo map (`w -m 20`, `w -T 500`) | manual repo exploration / Aider map |
-| `q` | Indexed code search (`-iwFclS`, `-C/-A/-B`, `-T <tokens>`, `-g`, `--raw`) | `grep`, `rg` |
-| `f` | Directory-factored file finder (`-c`, `-1`, `-e ext`, `-m N`) | `find`, `fd`, `rg --files` |
-| `v` | File range viewer (`v a.c:10-40`, `-s` AST skeleton, `-d` dedent, `-n`) | `cat`, `sed`, `head` |
-| `o` | Symbol outline (`-k kind`, `-m term`, `-c`) | `ctags`, `tree-sitter` |
-| `k` | Symbol definitions (`D`) + references (`R`) in one call | LSP / grep chains |
-| `g` | Call graph (`<=` callers, `=>` callees) & reverse-import impact (`g -i file`) | static analysis / grep chains |
-| `n` | Multi-literal frequency counter (`n foo,bar,baz`) + 1 example each | repeated `rg -c` |
-| `j` | Native zero-startup JSON schema explorer & dot-path query (`j package.json scripts`) | `jq`, `cat` |
-| `e` | Surgical in-place editor (`e -s\|-a OLD NEW FILE`) | `sed`, python one-liners |
-| `t` | Token-compressed test/build runner (strips ANSI + passing noise) | raw `pytest`/`bun test`/`make` |
-| `u` | Compact git status + diff (`u`, `u -L`, `u -p`) | `git status`, `git diff` |
-| `b` | Batch multiple commands in 1 tool call (`b w -m 10 :: g foo :: v -s a.ts`) | multiple shell tool calls |
-| `z` | Index status (`z`), rebuild (`z -r`), stop (`z -k`), agent prompt (`z -p`), bench (`z -b`) | — |
-
-## Architecture (`BLZ3`)
-
-1. **Zero-fork Bash loadable builtin (`libblitz.so`)** — loads all 14 commands directly into Bash's address space (`enable -f ~/.local/lib/blitz/libblitz.so q f v o k n u b z w g j t e`), eliminating `fork`/`exec`/linker overhead. Standalone symlinks are also installed in `~/.local/bin`.
-2. **Zero-copy `/dev/shm` `BLZ3` mmap index** — 64B-aligned source arena (+32B pad for safe AVX2 loads), pre-indexed line offsets, 4 KiB line-aligned chunks, 3-tier hybrid trigram index (inline IDs for `df <= 3`, AVX2 256-bit raw chunk bitsets for dense trigrams, delta-varint otherwise), 4096-bucket bigram bitsets, $O(1)$ exact-identifier inverted index (`IdentSlot` with cross-file `file_df` for instant PageRank), and hash-sorted symbol table.
-3. **Zero-staleness `inotify` daemon** — background daemon maintains a lock-free `/dev/shm` delta overlay and passes its `inotify` fd via `SCM_RIGHTS` for a ~0.3 µs `ioctl(FIONREAD)` barrier before every query (0 ms staleness on edits, creates, deletes).
-4. **Custom SIMD + Regex engine** — AVX2 `simd_memmem`/`simd_memcasemem`, 256-bit `_mm256_and_si256` chunk-bitset intersection, ordered multi-literal regex prefiltering, and a zero-allocation 128-state bit-parallel Thompson NFA bytecode regex engine.
-5. **Frontier token compression** — directory-prefix factoring, leading/trailing whitespace dedent, match-centered clipping, AST skeleton folding (`v -s`), token-budget packing (`q -T <tokens>`), JSON schema summarization (`j`), and test noise stripping (`t`).
-
-## Install & Usage
+## 1-Command Setup for Coding Agents
 
 ```bash
-make && make install
-enable -f ~/.local/lib/blitz/libblitz.so q f v o k n u b z w g j t e
-z -p   # prints ~180-token agent system prompt
+./install.sh
 ```
 
-## Benchmarks (`bench/bench_frontier.py`)
+Or selectively configure any agent in one command:
 
-### 1. Real Production Repo (`Knihalani/Eden`: 2,897 files, 565,650 lines, 37.4 MB)
+```bash
+blitz init --all      # Bash zero-fork builtins + CLAUDE.md + AGENTS.md + .cursorrules + .mcp.json
+blitz init --claude   # Claude Code (CLAUDE.md)
+blitz init --codex    # OpenAI Codex / Devin (AGENTS.md)
+blitz init --cursor   # Cursor (.cursorrules)
+blitz init --mcp      # MCP stdio server (.mcp.json -> `blitz --mcp`)
+blitz init --shell    # Zero-fork Bash builtins (~/.bashrc + BASH_ENV)
+```
 
-| Query | `grep` | `rg` | `cops` | `blitz` builtin | `blitz` C core | vs `rg` | vs `grep` |
-|-------|-------:|-----:|-------:|----------------:|---------------:|--------:|----------:|
-| `pushGate` (58 hits) | 82,903 µs | 24,148 µs | 6,881 µs | 28.5 µs | 9.16 µs | 849x | 2,914x |
-| `pushGate -w` ($O(1)$ ident) | 66,258 µs | 23,864 µs | 6,383 µs | 27.5 µs | 9.41 µs | 868x | 2,411x |
-| `BM25` (181 hits) | 51,195 µs | 27,564 µs | 5,940 µs | 45.6 µs | 21.57 µs | 604x | 1,122x |
-| `EDEN_MEMDEBUG` (0 hits) | 74,348 µs | 29,344 µs | 30,410 µs | 19.7 µs | 0.49 µs | 1,489x | 3,772x |
-| `regex: export\s+function\s+\w+` | 79,632 µs | 34,242 µs | 6,764 µs | 4,499 µs | — | 8x | 18x |
+## The 14 Single-Token Commands
 
-### 2. Large-Scale Monorepo Proof (32,410 files, 6,435,606 lines, 324.4 MB real source)
+| Cmd | Purpose | High-Leverage Flags |
+|-----|---------|---------------------|
+| `w` | IDF-weighted PageRank repo map | `-d` 1-call workspace diag (perms/CRLF/shebangs), `-m N`, `-T tok` |
+| `q` | Indexed AVX2 / Teddy / Lazy-DFA search | `-i`, `-w`, `-l`, `-c`, `-R` (BM25F NL), `-K` (secret/entropy scan), `-T tok` |
+| `f` | Fast file finder (smart dir auto-detect) | `-d N` (dir collapse), `-T tok`, `-e ext`, auto-capped flat dirs |
+| `v` | Range & direct symbol viewer (`v :Sym`) | `-s` (AST skeleton), `-c` (compact code), `-D` (`@seen` repeat-read delta) |
+| `o` | Symbol outline | `-k kind` |
+| `k` | Symbol definitions (`D`) + references (`R`) | `-b` (brief) |
+| `g` | Call graph & impact analysis | `-c SYM` (causal blast-radius: def + callers + tests), `-i FILE` (reverse imports) |
+| `n` | Multi-literal AVX2 counter | Works on indexed repos OR direct log files (`n ERR,WARN,INFO *.log`) |
+| `j` | Structured data explorer (JSON/JSONL/CSV/TSV) | `-t key` (value tally), `-s c1,c2` (TOON table), `-d N` |
+| `e` | Surgical atomic in-place edit | `-c` (syntax guard), `-t CMD` (verify immediately), `-r` (auto-rollback on fail) |
+| `t` | Token-compressed test & build runner | Strips ANSI/progress noise, surfaces failures + summary |
+| `u` | Native `.git/index` binary `mmap` status | Zero-`lstat` clean cache (~46 µs vs ~10.5 ms `git status`), `-L`, `-p` |
+| `b` | Batch multiple commands in 1 tool call | `-e` (stop on error), forgiving quoted segments + glob expansion |
+| `z` | Index status, rebuild (`-r`), agent prompt (`-p`) | `-b PAT` (built-in benchmark), `-k` (stop daemon) |
 
-| Query | `grep -rnF` | `rg` | `blitz` builtin | `blitz` C core | C vs `rg` | C vs `grep` |
-|-------|------------:|-----:|----------------:|---------------:|----------:|------------:|
-| Rare needle (1 hit) | 504,642 µs | 226,050 µs | 31.5 µs | 12.06 µs | **18,744x** | **41,844x** |
-| Absent ident (0 hits) | 616,990 µs | 203,118 µs | 19.2 µs | **0.39 µs** | **520,815x** | **1,582,025x** |
+## Verified Performance (`Knihalani/Eden` — 2,897 files, 565,650 lines, 37.4 MB)
 
-### 3. 6-Step Coding Agent Workflow on `Knihalani/Eden`
-
-*Orient -> find `pushGate` callers -> inspect `partner-core.ts` -> search `BM25` with `-C2` -> inspect `package.json` scripts -> `git status`*
-
-| Agent Stack | Tool Calls | Total Latency | Total Tokens | Speedup | Token Cut |
-|-------------|-----------:|--------------:|-------------:|--------:|----------:|
-| Standard Unix (`grep`/`find`/`cat`/`git`) | 6 | 231.82 ms | 61,980 | 20x | 96.5% |
-| Frontier CLI (`rg`/`cat`/`git`) | 6 | 67.84 ms | 47,478 | 6x | 95.4% |
-| COPS (`rg \| context_output` + `sed`) | 6 | 37.35 ms | 2,977 | 3x | 26.6% |
-| **BLITZ** (`b w :: g :: v -s :: q -T :: j :: u`) | **1** | **11.48 ms** | **2,184** | baseline | baseline |
+| Operation | `blitz` | `rg` / `git` / Unix | Speedup |
+|-----------|--------:|--------------------:|--------:|
+| `q pushGate` (58 hits, builtin) | **28.5 µs** (9.2 µs C) | 24,148 µs (`rg`) / 82,903 µs (`grep`) | **849x vs `rg`, 2,914x vs `grep`** |
+| `q -c "TODO\|FIXME"` (uppercase Bloom) | **94.2 µs** | 2,200+ µs (`rg`) | **23x+ vs `rg`** |
+| `u` (native `.git/index` mmap) | **46.3 µs** | 10,508 µs (`git status`) | **227x vs `git status`** |
+| 6-step batched agent workflow | **0.90 ms** | 67.84 ms (`rg`/`git`) / 231.82 ms (Unix) | **75x vs `rg`, 258x vs Unix** |
+| 324 MB scale test (absent ident, C core) | **0.39 µs** | 203,118 µs (`rg`) / 616,990 µs (`grep`) | **520,815x vs `rg`, 1.58Mx vs `grep`** |

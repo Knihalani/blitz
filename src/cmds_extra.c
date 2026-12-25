@@ -303,6 +303,7 @@ int cmd_w(int argc, char **argv) {
  * ========================================================================= */
 int cmd_g(int argc, char **argv) {
     bool import_mode = false;
+    bool context_slice = false;
     int max_callers = 30;
     const char *target = NULL;
 
@@ -311,6 +312,7 @@ int cmd_g(int argc, char **argv) {
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'i') import_mode = true;
+                else if (a[j] == 'c') context_slice = true;
                 else if (a[j] == 'm') { max_callers = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "30")); break; }
             }
         } else if (!target) {
@@ -318,7 +320,7 @@ int cmd_g(int argc, char **argv) {
         }
     }
     if (!target) {
-        const char *u = "usage: g [-i] [-m N] <symbol|file>\n";
+        const char *u = "usage: g [-i|-c] [-m N] <symbol|file>\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -330,6 +332,80 @@ int cmd_g(int argc, char **argv) {
 
     OutBuf ob;
     out_init(&ob, 1);
+
+    /* Causal blast-radius context slicer (`g -c SYMBOL`): definition body + top callers + covering tests in 1 call! */
+    if (context_slice) {
+        uint64_t sh = blitz_hash64(target, strlen(target));
+        uint32_t n = idx->hdr->num_syms;
+        uint32_t l = 0, r = n;
+        while (l < r) {
+            uint32_t m = l + ((r - l) >> 1);
+            if (idx->syms_by_hash[m].name_hash < sh) l = m + 1;
+            else r = m;
+        }
+        int defs = 0;
+        for (uint32_t i = l; i < n && idx->syms_by_hash[i].name_hash == sh && defs < 2; i++) {
+            const SymEntry *se = &idx->syms_by_hash[i];
+            if (blitz_is_tombstoned(idx, se->file_id)) continue;
+            const FileEntry *fe = &idx->files[se->file_id];
+            const char *fp = idx->paths + fe->path_off;
+            uint32_t s_ln = se->start_line;
+            uint32_t e_ln = se->end_line > s_ln ? se->end_line : s_ln + 25;
+            if (e_ln > s_ln + 35) e_ln = s_ln + 35;
+            if (e_ln >= fe->num_lines) e_ln = fe->num_lines ? fe->num_lines - 1 : 0;
+            out_str(&ob, "# def "); out_bytes(&ob, fp, fe->path_len);
+            out_char(&ob, ':'); out_u64(&ob, s_ln + 1); out_char(&ob, '-'); out_u64(&ob, e_ln + 1); out_char(&ob, '\n');
+            const uint8_t *fb = idx->arena + fe->arena_off;
+            const uint32_t *fl = idx->lines + fe->line_off;
+            for (uint32_t ln = s_ln; ln <= e_ln; ln++) {
+                uint32_t ls = fl[ln], le = fl[ln + 1];
+                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                if (le == ls) continue;
+                out_u64(&ob, ln + 1); out_char(&ob, ':');
+                out_bytes(&ob, (const char *)(fb + ls), (le - ls) > 140 ? 140 : (le - ls));
+                out_char(&ob, '\n');
+            }
+            defs++;
+        }
+        BlitzPattern pat;
+        blitz_pattern_compile(&pat, target, true, false, true);
+        uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
+        int32_t nc = blitz_query_chunks(idx, &pat, 0, idx->hdr->num_files, cands);
+        out_str(&ob, "# callers & tests\n");
+        int callers = 0, tests = 0;
+        uint32_t last_fid = UINT32_MAX;
+        for (int32_t i = 0; i < nc && (callers < 12 || tests < 8); i++) {
+            const ChunkEntry *ch = &idx->chunks[cands[i]];
+            if (ch->file_id == last_fid) continue;
+            last_fid = ch->file_id;
+            const FileEntry *fe = &idx->files[ch->file_id];
+            const char *fp = idx->paths + fe->path_off;
+            bool is_t = is_test_or_doc_path(fp, fe->path_len);
+            if (is_t && tests >= 8) continue;
+            if (!is_t && callers >= 12) continue;
+            const uint8_t *fb = idx->arena + fe->arena_off;
+            const uint32_t *fl = idx->lines + fe->line_off;
+            for (uint32_t ln = ch->first_line; ln < ch->first_line + ch->num_lines; ln++) {
+                uint32_t ls = fl[ln], le = fl[ln + 1];
+                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                if (simd_memmem(fb + ls, le - ls, (const uint8_t *)target, strlen(target))) {
+                    out_str(&ob, is_t ? "T " : "<= ");
+                    out_bytes(&ob, fp, fe->path_len); out_char(&ob, ':'); out_u64(&ob, ln + 1);
+                    out_str(&ob, "  ");
+                    size_t lead = 0;
+                    while (lead < le - ls && (fb[ls + lead] == ' ' || fb[ls + lead] == '\t')) lead++;
+                    size_t rem = (le - ls) - lead;
+                    out_bytes(&ob, (const char *)(fb + ls + lead), rem > 100 ? 100 : rem);
+                    out_char(&ob, '\n');
+                    if (is_t) tests++; else callers++;
+                    break;
+                }
+            }
+        }
+        free(cands);
+        out_flush(&ob);
+        return (defs + callers + tests) > 0 ? 0 : 1;
+    }
 
     /* Reverse-import impact mode: `g -i <file>` */
     if (import_mode) {
@@ -1236,7 +1312,7 @@ static bool check_bracket_delta(const char *old_s, size_t ol, const char *new_s,
 }
 
 int cmd_e(int argc, char **argv) {
-    bool sub_mode = false, replace_all = false, syntax_check = false;
+    bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false;
     const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -1244,6 +1320,7 @@ int cmd_e(int argc, char **argv) {
         if (strcmp(a, "-s") == 0) { sub_mode = true; }
         else if (strcmp(a, "-a") == 0) { sub_mode = true; replace_all = true; }
         else if (strcmp(a, "-c") == 0 || strcmp(a, "--check") == 0) { syntax_check = true; }
+        else if (strcmp(a, "-r") == 0 || strcmp(a, "--rollback") == 0) { rollback_on_fail = true; }
         else if (strcmp(a, "-t") == 0 && i + 1 < argc) { test_cmd = argv[++i]; }
         else if (sub_mode && !old_s) old_s = a;
         else if (sub_mode && !new_s) new_s = a;
@@ -1251,7 +1328,7 @@ int cmd_e(int argc, char **argv) {
     }
 
     if (!sub_mode || !old_s || !new_s || !fpath) {
-        const char *u = "usage: e -s|-a [-c] [-t TEST_CMD] <old> <new> <file>\n";
+        const char *u = "usage: e -s|-a [-c] [-r] [-t TEST_CMD] <old> <new> <file>\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -1324,7 +1401,6 @@ int cmd_e(int argc, char **argv) {
         wr += (size_t)r;
     }
     close(wfd);
-    free(buf);
     free(out);
 
     OutBuf ob;
@@ -1338,14 +1414,33 @@ int cmd_e(int argc, char **argv) {
     out_str(&ob, "x)\n");
     out_flush(&ob);
 
-    /* Compound `-t "<test_cmd>"`: run verification immediately in the same turn! */
+    /* Compound `-t "<test_cmd>"` (+ optional `-r` transactional auto-rollback on test failure!) */
     if (test_cmd && test_cmd[0]) {
         char *targv[4];
         targv[0] = "t";
         targv[1] = "sh";
         targv[2] = "-c";
         targv[3] = (char *)test_cmd;
-        return cmd_t(4, targv);
+        int trc = cmd_t(4, targv);
+        if (trc != 0 && rollback_on_fail) {
+            int rfd = open(fpath, O_WRONLY | O_TRUNC);
+            if (rfd >= 0) {
+                size_t rw = 0;
+                while (rw < got) {
+                    ssize_t r = write(rfd, buf + rw, got - rw);
+                    if (r <= 0) break;
+                    rw += (size_t)r;
+                }
+                close(rfd);
+            }
+            OutBuf rob;
+            out_init(&rob, 2);
+            out_str(&rob, "ROLLED BACK "); out_str(&rob, fpath); out_char(&rob, '\n');
+            out_flush(&rob);
+        }
+        free(buf);
+        return trc;
     }
+    free(buf);
     return 0;
 }
