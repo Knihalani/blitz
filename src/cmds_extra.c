@@ -745,6 +745,89 @@ int cmd_j(int argc, char **argv) {
     close(fd);
     buf[got] = '\0';
 
+    /* Auto-detect CSV/TSV files for instant schema, value tally (`-t col`), and TOON projection (`-s c1,c2`)! */
+    size_t flen = strlen(fpath);
+    bool is_csv = (flen >= 4 && (strcasecmp(fpath + flen - 4, ".csv") == 0 || strcasecmp(fpath + flen - 4, ".tsv") == 0));
+    if (is_csv) {
+        char delim = (strcasecmp(fpath + flen - 4, ".tsv") == 0) ? '\t' : ',';
+        char *nl = strchr(buf, '\n');
+        size_t hlen = nl ? (size_t)(nl - buf) : got;
+        while (hlen > 0 && buf[hlen - 1] == '\r') hlen--;
+        char *hdr = (char *)malloc(hlen + 1);
+        memcpy(hdr, buf, hlen); hdr[hlen] = '\0';
+        char *hcols[64];
+        int nh = 0;
+        for (char *p = hdr; p && nh < 64; ) {
+            char *d = strchr(p, delim);
+            if (d) *d = '\0';
+            hcols[nh++] = p;
+            p = d ? d + 1 : NULL;
+        }
+        OutBuf ob;
+        out_init(&ob, 1);
+        if (tally_key) {
+            int tcol = -1;
+            for (int c = 0; c < nh; c++) if (strcmp(hcols[c], tally_key) == 0) { tcol = c; break; }
+            if (tcol < 0) { out_str(&ob, "column not found\n"); out_flush(&ob); free(hdr); free(buf); return 1; }
+            char vals[64][64]; uint64_t cnts[64] = {0}; int nv = 0; uint64_t total = 0;
+            const char *p = nl ? nl + 1 : buf + got;
+            while (p < buf + got) {
+                const char *eol = strchr(p, '\n');
+                size_t llen = eol ? (size_t)(eol - p) : (size_t)(buf + got - p);
+                while (llen > 0 && p[llen - 1] == '\r') llen--;
+                if (llen > 0) {
+                    total++;
+                    int col = 0; size_t cs = 0;
+                    for (size_t k = 0; k <= llen; k++) {
+                        if (k == llen || p[k] == delim) {
+                            if (col == tcol) {
+                                size_t vl = k - cs; if (vl > 63) vl = 63;
+                                char v[64]; memcpy(v, p + cs, vl); v[vl] = '\0';
+                                int iv = -1;
+                                for (int m = 0; m < nv; m++) if (strcmp(vals[m], v) == 0) { iv = m; break; }
+                                if (iv >= 0) cnts[iv]++;
+                                else if (nv < 64) { strcpy(vals[nv], v); cnts[nv] = 1; nv++; }
+                                break;
+                            }
+                            col++; cs = k + 1;
+                        }
+                    }
+                }
+                p = eol ? eol + 1 : buf + got;
+            }
+            out_str(&ob, tally_key); out_str(&ob, " ("); out_u64(&ob, total); out_str(&ob, " rows): ");
+            for (int m = 0; m < nv; m++) {
+                if (m > 0) out_str(&ob, ", ");
+                out_str(&ob, vals[m]); out_char(&ob, '='); out_u64(&ob, cnts[m]);
+            }
+            out_char(&ob, '\n');
+        } else {
+            uint64_t rows = 0;
+            const char *p = nl ? nl + 1 : buf + got;
+            for (const char *q = p; q < buf + got; q++) if (*q == '\n') rows++;
+            if (got > 0 && buf[got - 1] != '\n' && p < buf + got) rows++;
+            out_str(&ob, "# csv "); out_u64(&ob, rows); out_str(&ob, " rows, ");
+            out_u64(&ob, (uint64_t)nh); out_str(&ob, " cols: ");
+            for (int c = 0; c < nh; c++) { if (c > 0) out_char(&ob, ','); out_str(&ob, hcols[c]); }
+            out_char(&ob, '\n');
+            int shown = 0;
+            while (p < buf + got && shown < max_rows) {
+                const char *eol = strchr(p, '\n');
+                size_t llen = eol ? (size_t)(eol - p) : (size_t)(buf + got - p);
+                while (llen > 0 && p[llen - 1] == '\r') llen--;
+                if (llen > 0) {
+                    out_bytes(&ob, p, llen > 160 ? 160 : llen);
+                    out_char(&ob, '\n');
+                    shown++;
+                }
+                p = eol ? eol + 1 : buf + got;
+            }
+        }
+        out_flush(&ob);
+        free(hdr); free(buf);
+        return 0;
+    }
+
     /* Fast value-tally (`j -t key FILE`) and TOON column projection (`j -s k1,k2 FILE`) for JSON arrays & JSONL! */
     if (tally_key || cols_arg) {
         JParse jp = { .s = buf, .len = got, .pos = 0 };

@@ -15,6 +15,8 @@
 #include <time.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <glob.h>
+#include <math.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <limits.h>
@@ -588,8 +590,95 @@ static int cmd_q(int argc, char **argv) {
         }
     }
 
+    /* Fast AVX2 Secret & Entropy Scanner (`q -K [path]`) */
+    bool secret_scan = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-K") == 0) { secret_scan = true; break; }
+    }
+    if (secret_scan) {
+        const char *spath = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (argv[i][0] != '-') { spath = argv[i]; break; }
+        }
+        char root[PATH_MAX];
+        if (!blitz_find_root(spath, root, sizeof(root))) return 2;
+        BlitzIndex *idx = blitz_get_index(root, true);
+        if (!idx) return 2;
+        static const char *const PREFIXES[] = {
+            "AKIA", "ASIA", "ghp_", "gho_", "github_pat_", "hf_", "sk-proj-", "sk-ant-",
+            "xoxb-", "xoxp-", "AIza", "-----BEGIN ", "eyJhbGciOi", "glpat-", "npm_"
+        };
+        static const char *const KEY_HINTS[] = {
+            "secret", "api_key", "apikey", "token", "password", "passwd", "aws_secret", "private_key"
+        };
+        OutBuf ob;
+        out_init(&ob, 1);
+        int found = 0;
+        for (uint32_t fid = 0; fid < idx->hdr->num_files && found < 200; fid++) {
+            if (blitz_is_tombstoned(idx, fid)) continue;
+            const FileEntry *fe = &idx->files[fid];
+            const char *fp = idx->paths + fe->path_off;
+            const uint8_t *fb = idx->arena + fe->arena_off;
+            const uint32_t *fl = idx->lines + fe->line_off;
+            bool file_printed = false;
+            for (uint32_t ln = 0; ln < fe->num_lines && found < 200; ln++) {
+                uint32_t ls = fl[ln], le = fl[ln + 1];
+                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                size_t llen = le - ls;
+                if (llen < 10 || llen > 2000) continue;
+                const uint8_t *line = fb + ls;
+                bool hit = false;
+                for (size_t pi = 0; pi < sizeof(PREFIXES) / sizeof(PREFIXES[0]); pi++) {
+                    if (simd_memmem(line, llen, (const uint8_t *)PREFIXES[pi], strlen(PREFIXES[pi]))) {
+                        hit = true; break;
+                    }
+                }
+                if (!hit) {
+                    /* Check for key/secret hint + high-entropy 20+ char alphanumeric/base64 token */
+                    bool has_hint = false;
+                    for (size_t hi = 0; hi < sizeof(KEY_HINTS) / sizeof(KEY_HINTS[0]); hi++) {
+                        if (simd_memcasemem(line, llen, (const uint8_t *)KEY_HINTS[hi], strlen(KEY_HINTS[hi]))) {
+                            has_hint = true; break;
+                        }
+                    }
+                    if (has_hint) {
+                        size_t run = 0;
+                        uint32_t classes = 0;
+                        for (size_t k = 0; k <= llen; k++) {
+                            uint8_t c = (k < llen) ? line[k] : 0;
+                            bool tok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                       (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '/' || c == '+';
+                            if (tok) {
+                                run++;
+                                if (c >= 'A' && c <= 'Z') classes |= 1;
+                                else if (c >= 'a' && c <= 'z') classes |= 2;
+                                else if (c >= '0' && c <= '9') classes |= 4;
+                            } else {
+                                if (run >= 24 && run <= 80 && classes == 7) { hit = true; break; }
+                                run = 0; classes = 0;
+                            }
+                        }
+                    }
+                }
+                if (hit) {
+                    if (!file_printed) {
+                        out_bytes(&ob, fp, fe->path_len); out_char(&ob, '\n');
+                        file_printed = true;
+                    }
+                    out_u64(&ob, ln + 1); out_char(&ob, ':');
+                    emit_line_compact(&ob, (const char *)line, llen, 0, 140);
+                    out_char(&ob, '\n');
+                    found++;
+                }
+            }
+        }
+        if (found == 0) out_str(&ob, "(no secrets found)\n");
+        out_flush(&ob);
+        return found > 0 ? 0 : 1;
+    }
+
     if (!pattern) {
-        const char *u = "usage: q [-iwFRclS] [-C N] [-m N] [-T TOK] [-g GLOB] [-W N] [--raw] PATTERN [PATH]\n";
+        const char *u = "usage: q [-iwFRclSK] [-C N] [-m N] [-T TOK] [-g GLOB] [-W N] [--raw] PATTERN [PATH]\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -855,31 +944,61 @@ static int cmd_f(int argc, char **argv) {
         }
     }
 
-    /* Direct opendir fallback if dir is an absolute path outside repo root */
+    /* Direct opendir fallback if dir is an absolute path outside repo root (sorted + auto-capped!) */
     char root[PATH_MAX];
     bool has_root = blitz_find_root(NULL, root, sizeof(root));
     if (dir && dir[0] == '/' && (!has_root || strncmp(dir, root, strlen(root)) != 0)) {
         DIR *dp = opendir(dir);
         if (!dp) return 1;
-        OutBuf ob;
-        out_init(&ob, 1);
-        uint64_t matched = 0;
+        char **names = NULL;
+        size_t n_names = 0, cap = 0;
         struct dirent *de;
         while ((de = readdir(dp)) != NULL) {
             if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) continue;
             if (pat && !strstr(de->d_name, pat)) continue;
-            matched++;
-            if (!count_only) {
-                out_str(&ob, dir);
-                if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
-                out_str(&ob, de->d_name);
-                out_char(&ob, '\n');
-            }
+            if (n_names >= cap) { cap = cap ? cap * 2 : 64; names = (char **)realloc(names, cap * sizeof(char *)); }
+            names[n_names++] = strdup(de->d_name);
         }
         closedir(dp);
-        if (count_only) { out_u64(&ob, matched); out_char(&ob, '\n'); }
+        /* Simple qsort alphabetically so date-prefixed logs show start..end cleanly */
+        for (size_t i = 0; i < n_names; i++) {
+            for (size_t j = i + 1; j < n_names; j++) {
+                if (strcmp(names[i], names[j]) > 0) { char *t = names[i]; names[i] = names[j]; names[j] = t; }
+            }
+        }
+        OutBuf ob;
+        out_init(&ob, 1);
+        if (count_only) {
+            out_u64(&ob, n_names); out_char(&ob, '\n');
+        } else {
+            size_t lim = (max_files > 0) ? (size_t)max_files : 40;
+            if (n_names <= lim) {
+                for (size_t i = 0; i < n_names; i++) {
+                    out_str(&ob, dir);
+                    if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
+                    out_str(&ob, names[i]); out_char(&ob, '\n');
+                }
+            } else {
+                /* Show first 15 + summary + last 5 so date ranges / naming patterns are immediately obvious! */
+                size_t head = 15, tail = 5;
+                for (size_t i = 0; i < head; i++) {
+                    out_str(&ob, dir);
+                    if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
+                    out_str(&ob, names[i]); out_char(&ob, '\n');
+                }
+                out_str(&ob, "... (+"); out_u64(&ob, n_names - head - tail);
+                out_str(&ob, " more of "); out_u64(&ob, n_names); out_str(&ob, " total; use -m N for all)\n");
+                for (size_t i = n_names - tail; i < n_names; i++) {
+                    out_str(&ob, dir);
+                    if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
+                    out_str(&ob, names[i]); out_char(&ob, '\n');
+                }
+            }
+        }
+        for (size_t i = 0; i < n_names; i++) free(names[i]);
+        free(names);
         out_flush(&ob);
-        return matched > 0 ? 0 : 1;
+        return n_names > 0 ? 0 : 1;
     }
 
     if (!has_root) return 2;
@@ -2073,6 +2192,7 @@ static int cmd_u(int argc, char **argv) {
  * COMMAND `b`: Batch multiple 1-token commands in a single invocation
  * Usage: b q foo :: f .c :: o src/main.c
  * ========================================================================= */
+/* Forgiving batch `b`: auto-tokenizes quoted segments (`b "f /app" :: "n ERR /app/*.log"`) + expands globs! */
 static int cmd_b(int argc, char **argv) {
     bool stop_on_err = false;
     int start = 1;
@@ -2088,8 +2208,42 @@ static int cmd_b(int argc, char **argv) {
                 if (step > 0) (void)write(1, "---\n", 4);
                 int sub_argc = i - start;
                 char **sub_argv = &argv[start];
-                char c = sub_argv[0][0];
-                int r = blitz_dispatch(c, sub_argc, sub_argv);
+                int r = 0;
+                /* If user/agent quoted the whole subcommand as 1 arg containing spaces, split + glob-expand! */
+                if (sub_argc == 1 && strchr(sub_argv[0], ' ')) {
+                    char *dup = strdup(sub_argv[0]);
+                    char *toks[256];
+                    char *owned[256];
+                    int nt = 0, no = 0;
+                    char *p = dup;
+                    while (*p && nt < 250) {
+                        while (*p == ' ' || *p == '\t') p++;
+                        if (!*p) break;
+                        char qch = 0;
+                        if (*p == '\'' || *p == '"') qch = *p++;
+                        char *s = p;
+                        while (*p && (qch ? (*p != qch) : (*p != ' ' && *p != '\t'))) p++;
+                        if (*p) *p++ = '\0';
+                        if (!qch && (strchr(s, '*') || strchr(s, '?')) && nt > 0) {
+                            glob_t gl;
+                            if (glob(s, 0, NULL, &gl) == 0 && gl.gl_pathc > 0) {
+                                for (size_t g = 0; g < gl.gl_pathc && nt < 250; g++) {
+                                    owned[no] = strdup(gl.gl_pathv[g]);
+                                    toks[nt++] = owned[no++];
+                                }
+                                globfree(&gl);
+                                continue;
+                            }
+                            globfree(&gl);
+                        }
+                        toks[nt++] = s;
+                    }
+                    if (nt > 0) r = blitz_dispatch(toks[0][0], nt, toks);
+                    for (int k = 0; k < no; k++) free(owned[k]);
+                    free(dup);
+                } else {
+                    r = blitz_dispatch(sub_argv[0][0], sub_argc, sub_argv);
+                }
                 if (r > rc) rc = r;
                 step++;
                 if (stop_on_err && r != 0) return r;
@@ -2131,14 +2285,14 @@ static int cmd_z(int argc, char **argv) {
             "f [-c1] [-e ext] [pat] [dir]  : directory-factored file finder\n"
             "v [-sdn] FILE[:L1-L2,...]     : view ranges (-s skeleton, -d dedent)\n"
             "w [-d] [-m N] [dir]           : PageRank repo map (-d: 1-call workspace diag/perms/CRLF)\n"
-            "q [-iwflc] [-T tok] [-R] P [d]: indexed search (-R: BM25F NL, -T: token budget)\n"
-            "f [-d N] [-T tok] [pat] [dir] : fast files (smart dir auto-detect, -d collapse)\n"
+            "q [-iwflcK] [-T tok] [-R] P[d]: indexed search (-R BM25F, -K secret/entropy scan, -T budget)\n"
+            "f [-d N] [-T tok] [pat] [dir] : fast files (smart dir auto-detect, auto-capped flat dirs)\n"
             "v [-s|-c|-D] file[:L1-L2|:Sym]: view range/symbol (-s skeleton, -c compact, -D @seen)\n"
             "o [-k kind] [path]            : symbol outline\n"
             "k [-b] SYMBOL [path]          : symbol defs (D) + refs (R)\n"
             "g [-i] SYMBOL|FILE            : call graph (<= callers, => callees; -i reverse imports)\n"
             "n T1,T2,... [PATH|FILE...]    : multi-term counts (works on index OR direct log files)\n"
-            "j [-t k|-s c1,c2|-d N] FILE   : JSON/JSONL schema, value tally (-t), TOON table (-s)\n"
+            "j [-t k|-s c1,c2|-d N] FILE   : JSON/JSONL/CSV/TSV schema, value tally (-t), TOON table (-s)\n"
             "e -s|-a [-c] [-t CMD] O N F   : atomic edit (-c syntax guard, -t run verify cmd)\n"
             "t CMD...                      : token-compressed test/build runner\n"
             "u [-L|-p]                     : compact git status/diff\n"

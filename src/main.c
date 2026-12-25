@@ -165,6 +165,108 @@ static int run_mcp(void) {
     return 0;
 }
 
+static bool append_idempotent(const char *path, const char *marker, const char *block) {
+    FILE *fp = fopen(path, "r");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        long sz = ftell(fp);
+        if (sz > 0 && sz < 1024 * 1024) {
+            rewind(fp);
+            char *buf = (char *)malloc((size_t)sz + 1);
+            if (buf) {
+                size_t r = fread(buf, 1, (size_t)sz, fp);
+                buf[r] = '\0';
+                bool has = (strstr(buf, marker) != NULL);
+                free(buf);
+                if (has) { fclose(fp); return false; }
+            }
+        }
+        fclose(fp);
+    }
+    fp = fopen(path, "a");
+    if (!fp) return false;
+    fputs(block, fp);
+    fclose(fp);
+    return true;
+}
+
+static int run_init(int argc, char **argv) {
+    bool do_all = (argc <= 2);
+    bool do_shell = do_all, do_claude = do_all, do_codex = do_all, do_cursor = do_all, do_mcp = do_all;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--all") == 0)    do_shell = do_claude = do_codex = do_cursor = do_mcp = true;
+        else if (strcmp(argv[i], "--shell") == 0)  do_shell = true;
+        else if (strcmp(argv[i], "--claude") == 0) do_claude = true;
+        else if (strcmp(argv[i], "--codex") == 0)  do_codex = true;
+        else if (strcmp(argv[i], "--cursor") == 0) do_cursor = true;
+        else if (strcmp(argv[i], "--mcp") == 0)    do_mcp = true;
+        else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
+            puts("usage: blitz init [--all|--shell|--claude|--codex|--cursor|--mcp]\n"
+                 "  Auto-configures zero-fork shell builtins, CLAUDE.md, AGENTS.md, .cursorrules, and .mcp.json.");
+            return 0;
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (!home) home = "/root";
+
+    static const char *AGENT_BLOCK =
+        "\n<!-- blitz:start -->\n"
+        "## Blitz Fast Agent Tools (1-token, zero-fork, token-compressed)\n"
+        "Prefer Blitz 1-token commands over grep/find/cat/git-status:\n"
+        "- `w [-d] [-m N]` : PageRank repo map (`-d`: 1-call workspace diag: perms/CRLF/shebang)\n"
+        "- `q [-iwflcK] [-R] [-T tok] PAT [dir]` : indexed search (`-R` BM25F NL, `-K` secret/entropy scan)\n"
+        "- `f [-d N] [pat] [dir]` : fast files (smart dir auto-detect, auto-capped flat dirs)\n"
+        "- `v [-s|-c|-D] file[:L1-L2|:Sym]` : view range/symbol (`-s` skeleton, `-c` compact, `-D` @seen)\n"
+        "- `o [path]` / `k SYM` / `g [-i] SYM|FILE` : outline, defs+refs, call graph & reverse imports\n"
+        "- `n T1,T2,... [PATH|FILE...]` : multi-term counts (indexed OR direct log files)\n"
+        "- `j [-t key|-s c1,c2] FILE` : JSON/JSONL/CSV/TSV schema, value tally (`-t`), TOON table (`-s`)\n"
+        "- `e -s|-a [-c] [-t CMD] OLD NEW FILE` : atomic edit (`-c` syntax guard, `-t` verify cmd)\n"
+        "- `t CMD...` / `u [-L|-p]` / `b [-e] C1 :: C2` : compact test runner, native git status, batching\n"
+        "<!-- blitz:end -->\n";
+
+    if (do_shell) {
+        char bashrc[512];
+        snprintf(bashrc, sizeof(bashrc), "%s/.bashrc", home);
+        char sh_block[512];
+        snprintf(sh_block, sizeof(sh_block),
+                 "\n# blitz:start\n"
+                 "export PATH=\"$HOME/.local/bin:$PATH\"\n"
+                 "[ -f \"$HOME/.local/lib/blitz/env.sh\" ] && export BASH_ENV=\"$HOME/.local/lib/blitz/env.sh\" && source \"$HOME/.local/lib/blitz/env.sh\"\n"
+                 "# blitz:end\n");
+        bool added = append_idempotent(bashrc, "# blitz:start", sh_block);
+        printf("  [shell]  %s (%s)\n", bashrc, added ? "configured" : "already configured");
+    }
+    if (do_claude) {
+        bool added = append_idempotent("CLAUDE.md", "<!-- blitz:start -->", AGENT_BLOCK);
+        printf("  [claude] CLAUDE.md (%s)\n", added ? "configured" : "already configured");
+    }
+    if (do_codex) {
+        bool added = append_idempotent("AGENTS.md", "<!-- blitz:start -->", AGENT_BLOCK);
+        printf("  [codex]  AGENTS.md (%s)\n", added ? "configured" : "already configured");
+    }
+    if (do_cursor) {
+        bool added = append_idempotent(".cursorrules", "<!-- blitz:start -->", AGENT_BLOCK);
+        printf("  [cursor] .cursorrules (%s)\n", added ? "configured" : "already configured");
+    }
+    if (do_mcp) {
+        FILE *fp = fopen(".mcp.json", "r");
+        if (fp) {
+            fclose(fp);
+            printf("  [mcp]    .mcp.json (exists — add {\"blitz\":{\"command\":\"blitz\",\"args\":[\"--mcp\"]}})\n");
+        } else {
+            fp = fopen(".mcp.json", "w");
+            if (fp) {
+                fputs("{\n  \"mcpServers\": {\n    \"blitz\": {\n      \"command\": \"blitz\",\n      \"args\": [\"--mcp\"]\n    }\n  }\n}\n", fp);
+                fclose(fp);
+                printf("  [mcp]    .mcp.json (created)\n");
+            }
+        }
+    }
+    puts("Blitz ready. Run `source ~/.bashrc` (or set BASH_ENV=~/.local/lib/blitz/env.sh) for zero-fork builtins.");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *prog = argv[0];
     const char *slash = strrchr(prog, '/');
@@ -175,6 +277,7 @@ int main(int argc, char **argv) {
         return blitz_dispatch(base[0], argc, argv);
     }
 
+    if (argc >= 2 && strcmp(argv[1], "init") == 0)   return run_init(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "--repl") == 0) return run_repl();
     if (argc >= 2 && strcmp(argv[1], "--mcp") == 0)  return run_mcp();
 
