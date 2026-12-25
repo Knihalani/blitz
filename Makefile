@@ -1,0 +1,40 @@
+CC := gcc
+CFLAGS := -O3 -march=native -mtune=native -flto -fno-plt -fomit-frame-pointer \
+          -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -std=gnu11 \
+          -D_GNU_SOURCE -pthread
+LDFLAGS := -O3 -march=native -flto -pthread
+
+SRCS := src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c
+HDRS := src/blitz.h src/simd.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
+
+CMDS := q f v o k n u b z
+
+.PHONY: all clean install test bench
+
+all: bin/blitz bin/libblitz.so symlinks
+
+bin:
+	mkdir -p bin
+
+bin/blitz: bin $(SRCS) src/main.c $(HDRS)
+	$(CC) $(CFLAGS) $(SRCS) src/main.c -o $@ $(LDFLAGS)
+	strip -s $@
+
+bin/libblitz.so: bin $(SRCS) src/builtin.c $(HDRS)
+	$(CC) $(CFLAGS) -shared -fPIC $(SRCS) src/builtin.c -o $@ $(LDFLAGS)
+	strip -s $@
+
+symlinks: bin/blitz
+	@for c in $(CMDS); do ln -sf blitz bin/$$c; done
+
+install: all
+	mkdir -p $(HOME)/.local/bin $(HOME)/.local/lib/blitz
+	cp -f bin/blitz $(HOME)/.local/bin/blitz
+	cp -f bin/libblitz.so $(HOME)/.local/lib/blitz/libblitz.so
+	@for c in $(CMDS); do ln -sf blitz $(HOME)/.local/bin/$$c; done
+	@echo "Installed to $(HOME)/.local/bin and $(HOME)/.local/lib/blitz/libblitz.so"
+	@echo "For zero-fork in-process builtins in bash, add to ~/.bashrc:"
+	@echo "  enable -f $(HOME)/.local/lib/blitz/libblitz.so q f v o k n u b z"
+
+clean:
+	rm -rf bin

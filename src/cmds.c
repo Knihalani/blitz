@@ -1,0 +1,1602 @@
+#include "cmds.h"
+#include "blitz.h"
+#include "simd.h"
+#include "regex.h"
+#include "symbols.h"
+#include "index.h"
+#include "daemon.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <limits.h>
+
+/* =========================================================================
+ * Helper: simple filename glob matcher (* and ?)
+ * ========================================================================= */
+static bool simple_glob(const char *pat, const char *s) {
+    const char *p = pat, *sp = NULL, *ss = NULL;
+    while (*s) {
+        if (*p == '*') { sp = p++; ss = s; }
+        else if (*p == '?' || *p == *s) { p++; s++; }
+        else if (sp) { p = sp + 1; s = ++ss; }
+        else return false;
+    }
+    while (*p == '*') p++;
+    return *p == '\0';
+}
+
+/* Compute relative path prefix from cwd to root if cwd is inside root */
+static void compute_cwd_prefix(const char *root, const char *arg_path, char *out_pref, size_t cap) {
+    out_pref[0] = '\0';
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd))) return;
+    size_t rlen = strlen(root);
+
+    char base_rel[PATH_MAX];
+    base_rel[0] = '\0';
+    if (strncmp(cwd, root, rlen) == 0 && cwd[rlen] == '/') {
+        strncpy(base_rel, cwd + rlen + 1, sizeof(base_rel) - 1);
+        base_rel[sizeof(base_rel) - 1] = '\0';
+    }
+
+    if (!arg_path || arg_path[0] == '\0' || strcmp(arg_path, ".") == 0) {
+        strncpy(out_pref, base_rel, cap - 1);
+        out_pref[cap - 1] = '\0';
+    } else if (arg_path[0] == '/') {
+        if (strncmp(arg_path, root, rlen) == 0 && arg_path[rlen] == '/') {
+            strncpy(out_pref, arg_path + rlen + 1, cap - 1);
+            out_pref[cap - 1] = '\0';
+        }
+    } else {
+        const char *ap = arg_path;
+        if (ap[0] == '.' && ap[1] == '/') ap += 2;
+        if (base_rel[0]) snprintf(out_pref, cap, "%s/%s", base_rel, ap);
+        else             snprintf(out_pref, cap, "%s", ap);
+    }
+
+    /* Strip trailing slash for prefix match, unless exact dir */
+    size_t l = strlen(out_pref);
+    while (l > 0 && out_pref[l - 1] == '/') out_pref[--l] = '\0';
+}
+
+/* Emit a line with optional width clipping around match_col */
+static void emit_line_clipped(OutBuf *ob, const char *line, size_t len, int match_col, int clip_w) {
+    if (clip_w <= 0 || (int)len <= clip_w) {
+        out_bytes(ob, line, len);
+        return;
+    }
+    int half = clip_w / 2;
+    int start = (match_col >= 0 && match_col > half) ? (match_col - half) : 0;
+    int end = start + clip_w;
+    if (end > (int)len) {
+        end = (int)len;
+        start = end - clip_w;
+        if (start < 0) start = 0;
+    }
+    if (start > 0) out_bytes(ob, "…", 3);
+    out_bytes(ob, line + start, (size_t)(end - start));
+    if (end < (int)len) out_bytes(ob, "…", 3);
+}
+
+/* Directory-prefix factored file header emitter */
+typedef struct {
+    char last_dir[PATH_MAX];
+    size_t last_dir_len;
+    bool active;
+} DirFactor;
+
+static void emit_factored_file_header(OutBuf *ob, DirFactor *df, const char *path, size_t plen, uint32_t dir_len) {
+    if (dir_len > 0 && df->active && dir_len == df->last_dir_len &&
+        memcmp(path, df->last_dir, dir_len) == 0) {
+        out_char(ob, '+');
+        out_bytes(ob, path + dir_len, plen - dir_len);
+        out_char(ob, '\n');
+    } else if (dir_len > 0) {
+        out_bytes(ob, path, dir_len);
+        out_char(ob, '\n');
+        out_char(ob, '+');
+        out_bytes(ob, path + dir_len, plen - dir_len);
+        out_char(ob, '\n');
+        if (dir_len < sizeof(df->last_dir)) {
+            memcpy(df->last_dir, path, dir_len);
+            df->last_dir_len = dir_len;
+            df->active = true;
+        }
+    } else {
+        out_bytes(ob, path, plen);
+        out_char(ob, '\n');
+        df->active = false;
+        df->last_dir_len = 0;
+    }
+}
+
+/* =========================================================================
+ * COMMAND `q`: Ultra-fast query / grep replacement
+ * ========================================================================= */
+typedef struct {
+    uint32_t line_0;
+    int      col;
+} LineHit;
+
+/* Scan a single 4KB line-aligned chunk (narrowed binary search to chunk's lines only!) */
+static uint32_t scan_chunk_hits(const uint8_t *file_buf, const uint32_t *file_lines,
+                                const ChunkEntry *ch, const BlitzPattern *pat,
+                                LineHit *hits, uint32_t max_hits) {
+    uint32_t nhits = 0;
+    if (ch->num_lines == 0 || ch->byte_len == 0) return 0;
+
+    const uint8_t *cbuf = file_buf + ch->byte_off;
+    uint32_t csize = ch->byte_len;
+    const uint32_t *clines = file_lines + ch->first_line;
+    uint32_t cnlines = ch->num_lines;
+
+    if (pat->is_literal) {
+        size_t pos = 0;
+        uint32_t last_line = UINT32_MAX;
+        while (pos + pat->raw_lit_len <= csize && nhits < max_hits) {
+            const uint8_t *m = pat->ignore_case
+                ? simd_memcasemem(cbuf + pos, csize - pos, (const uint8_t *)pat->raw_lit_lower, pat->raw_lit_len)
+                : simd_memmem(cbuf + pos, csize - pos, (const uint8_t *)pat->raw_lit, pat->raw_lit_len);
+            if (!m) break;
+            uint32_t rel_off = (uint32_t)(m - cbuf);
+            uint32_t abs_off = ch->byte_off + rel_off;
+
+            if (pat->whole_word) {
+                bool l_ok = (abs_off == 0) || !is_word_char(file_buf[abs_off - 1]);
+                bool r_ok = (rel_off + pat->raw_lit_len >= csize) || !is_word_char(cbuf[rel_off + pat->raw_lit_len]);
+                if (!l_ok || !r_ok) {
+                    pos = rel_off + 1;
+                    continue;
+                }
+            }
+
+            uint32_t rel_ln = blitz_offset_to_line(clines, cnlines, abs_off);
+            uint32_t abs_ln = ch->first_line + rel_ln;
+            if (abs_ln != last_line) {
+                hits[nhits].line_0 = abs_ln;
+                hits[nhits].col = (int)(abs_off - clines[rel_ln]);
+                nhits++;
+                last_line = abs_ln;
+            }
+            pos = clines[rel_ln + 1] - ch->byte_off;
+        }
+        return nhits;
+    }
+
+    /* Regex path on chunk: AVX2 anchor jump + multi-literal ordered prefilter before regexec! */
+    if (pat->num_branches == 1 && pat->branches[0].best_idx >= 0) {
+        const LitBranch *b = &pat->branches[0];
+        const char *anc = b->lits[b->best_idx];
+        size_t alen = b->lens[b->best_idx];
+        uint8_t lits_lo[MAX_LITS_PER_BRANCH][MAX_LIT_LEN];
+        if (pat->ignore_case) {
+            for (int li = 0; li < b->count; li++) {
+                for (size_t i = 0; i < b->lens[li]; i++)
+                    lits_lo[li][i] = ascii_lower((uint8_t)b->lits[li][i]);
+            }
+        }
+        size_t pos = 0;
+        uint32_t last_checked = UINT32_MAX;
+        while (pos + alen <= csize && nhits < max_hits) {
+            const uint8_t *m = pat->ignore_case
+                ? simd_memcasemem(cbuf + pos, csize - pos, lits_lo[b->best_idx], alen)
+                : simd_memmem(cbuf + pos, csize - pos, (const uint8_t *)anc, alen);
+            if (!m) break;
+            uint32_t abs_off = ch->byte_off + (uint32_t)(m - cbuf);
+            uint32_t rel_ln = blitz_offset_to_line(clines, cnlines, abs_off);
+            uint32_t abs_ln = ch->first_line + rel_ln;
+            if (abs_ln != last_checked) {
+                last_checked = abs_ln;
+                uint32_t ls = clines[rel_ln];
+                uint32_t le = clines[rel_ln + 1];
+                while (le > ls && (file_buf[le - 1] == '\n' || file_buf[le - 1] == '\r')) le--;
+                const uint8_t *lptr = file_buf + ls;
+                size_t llen = le - ls;
+
+                /* Ordered multi-literal AVX2 prefilter: all literals in the branch MUST appear in order */
+                bool ok = true;
+                if (b->count > 1) {
+                    size_t lpos = 0;
+                    for (int li = 0; li < b->count; li++) {
+                        size_t ll = b->lens[li];
+                        if (lpos + ll > llen) { ok = false; break; }
+                        const uint8_t *lm = pat->ignore_case
+                            ? simd_memcasemem(lptr + lpos, llen - lpos, lits_lo[li], ll)
+                            : simd_memmem(lptr + lpos, llen - lpos, (const uint8_t *)b->lits[li], ll);
+                        if (!lm) { ok = false; break; }
+                        lpos = (size_t)(lm - lptr) + ll;
+                    }
+                }
+                if (ok) {
+                    int col = blitz_pattern_match_line(pat, (const char *)lptr, llen, NULL);
+                    if (col >= 0) {
+                        hits[nhits].line_0 = abs_ln;
+                        hits[nhits].col = col;
+                        nhits++;
+                    }
+                }
+            }
+            pos = clines[rel_ln + 1] - ch->byte_off;
+        }
+        return nhits;
+    }
+
+    for (uint32_t rl = 0; rl < cnlines && nhits < max_hits; rl++) {
+        uint32_t ls = clines[rl];
+        uint32_t le = clines[rl + 1];
+        while (le > ls && (file_buf[le - 1] == '\n' || file_buf[le - 1] == '\r')) le--;
+        int col = blitz_pattern_match_line(pat, (const char *)(file_buf + ls), le - ls, NULL);
+        if (col >= 0) {
+            hits[nhits].line_0 = ch->first_line + rl;
+            hits[nhits].col = col;
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+/* Find all matching lines in a file buffer using AVX2 literal scan or regex */
+static uint32_t scan_file_hits(const uint8_t *buf, uint32_t size,
+                               const uint32_t *line_starts, uint32_t num_lines,
+                               const BlitzPattern *pat, LineHit *hits, uint32_t max_hits) {
+    uint32_t nhits = 0;
+    if (num_lines == 0 || size == 0) return 0;
+
+    if (pat->is_literal) {
+        /* FAST PATH: Jump directly between AVX2 hits across the entire file buffer!
+         * Never even touches non-matching lines! */
+        size_t pos = 0;
+        uint32_t last_line = UINT32_MAX;
+        while (pos + pat->raw_lit_len <= size && nhits < max_hits) {
+            const uint8_t *m = pat->ignore_case
+                ? simd_memcasemem(buf + pos, size - pos, (const uint8_t *)pat->raw_lit_lower, pat->raw_lit_len)
+                : simd_memmem(buf + pos, size - pos, (const uint8_t *)pat->raw_lit, pat->raw_lit_len);
+            if (!m) break;
+            uint32_t off = (uint32_t)(m - buf);
+
+            if (pat->whole_word) {
+                bool l_ok = (off == 0) || !is_word_char(buf[off - 1]);
+                bool r_ok = (off + pat->raw_lit_len >= size) || !is_word_char(buf[off + pat->raw_lit_len]);
+                if (!l_ok || !r_ok) {
+                    pos = off + 1;
+                    continue;
+                }
+            }
+
+            uint32_t ln = blitz_offset_to_line(line_starts, num_lines, off);
+            if (ln != last_line) {
+                hits[nhits].line_0 = ln;
+                hits[nhits].col = (int)(off - line_starts[ln]);
+                nhits++;
+                last_line = ln;
+            }
+            /* Skip straight to the start of the NEXT line! */
+            pos = line_starts[ln + 1];
+        }
+        return nhits;
+    }
+
+    /* REGEX PATH: if single-branch anchor exists, jump via AVX2 to candidate lines only! */
+    if (pat->num_branches == 1 && pat->branches[0].best_idx >= 0) {
+        const LitBranch *b = &pat->branches[0];
+        const char *anc = b->lits[b->best_idx];
+        size_t alen = b->lens[b->best_idx];
+        uint8_t anc_lo[MAX_LIT_LEN];
+        if (pat->ignore_case) {
+            for (size_t i = 0; i < alen; i++) anc_lo[i] = ascii_lower((uint8_t)anc[i]);
+        }
+        size_t pos = 0;
+        uint32_t last_checked = UINT32_MAX;
+        while (pos + alen <= size && nhits < max_hits) {
+            const uint8_t *m = pat->ignore_case
+                ? simd_memcasemem(buf + pos, size - pos, anc_lo, alen)
+                : simd_memmem(buf + pos, size - pos, (const uint8_t *)anc, alen);
+            if (!m) break;
+            uint32_t off = (uint32_t)(m - buf);
+            uint32_t ln = blitz_offset_to_line(line_starts, num_lines, off);
+            if (ln != last_checked) {
+                last_checked = ln;
+                uint32_t ls = line_starts[ln];
+                uint32_t le = line_starts[ln + 1];
+                while (le > ls && (buf[le - 1] == '\n' || buf[le - 1] == '\r')) le--;
+                int col = blitz_pattern_match_line(pat, (const char *)(buf + ls), le - ls, NULL);
+                if (col >= 0) {
+                    hits[nhits].line_0 = ln;
+                    hits[nhits].col = col;
+                    nhits++;
+                }
+            }
+            pos = line_starts[ln + 1];
+        }
+        return nhits;
+    }
+
+    /* General regex without anchor: line-by-line */
+    for (uint32_t ln = 0; ln < num_lines && nhits < max_hits; ln++) {
+        uint32_t ls = line_starts[ln];
+        uint32_t le = line_starts[ln + 1];
+        while (le > ls && (buf[le - 1] == '\n' || buf[le - 1] == '\r')) le--;
+        int col = blitz_pattern_match_line(pat, (const char *)(buf + ls), le - ls, NULL);
+        if (col >= 0) {
+            hits[nhits].line_0 = ln;
+            hits[nhits].col = col;
+            nhits++;
+        }
+    }
+    return nhits;
+}
+
+static void emit_file_hits(OutBuf *ob, DirFactor *df, const BlitzIndex *idx, int32_t base_fid,
+                           const char *path, size_t plen, uint32_t dir_len,
+                           const uint8_t *buf, const uint32_t *line_starts, uint32_t num_lines,
+                           const LineHit *hits, uint32_t nhits,
+                           int ctx_before, int ctx_after, bool raw_mode, bool show_sym, int clip_w) {
+    if (nhits == 0) return;
+
+    if (raw_mode) {
+        for (uint32_t i = 0; i < nhits; i++) {
+            uint32_t ln = hits[i].line_0;
+            uint32_t ls = line_starts[ln];
+            uint32_t le = line_starts[ln + 1];
+            while (le > ls && (buf[le - 1] == '\n' || buf[le - 1] == '\r')) le--;
+            out_bytes(ob, path, plen);
+            out_char(ob, ':');
+            out_u64(ob, (uint64_t)(ln + 1));
+            out_char(ob, ':');
+            out_bytes(ob, (const char *)(buf + ls), le - ls);
+            out_char(ob, '\n');
+        }
+        return;
+    }
+
+    emit_factored_file_header(ob, df, path, plen, dir_len);
+
+    if (ctx_before == 0 && ctx_after == 0) {
+        const SymEntry *last_sym = NULL;
+        uint32_t prev_ln = UINT32_MAX;
+        for (uint32_t i = 0; i < nhits; i++) {
+            uint32_t ln = hits[i].line_0;
+            if (show_sym && base_fid >= 0) {
+                const SymEntry *sym = blitz_enclosing_sym(idx, (uint32_t)base_fid, ln + 1);
+                if (sym && sym != last_sym) {
+                    out_bytes(ob, "@", 1);
+                    out_str(ob, blitz_sym_kind_str(sym->kind));
+                    out_char(ob, ' ');
+                    out_bytes(ob, idx->sym_names + sym->name_off, sym->name_len);
+                    out_char(ob, ' ');
+                    out_u64(ob, sym->start_line);
+                    out_char(ob, '-');
+                    out_u64(ob, sym->end_line);
+                    out_char(ob, '\n');
+                    last_sym = sym;
+                    prev_ln = UINT32_MAX;
+                }
+            }
+            uint32_t ls = line_starts[ln];
+            uint32_t le = line_starts[ln + 1];
+            while (le > ls && (buf[le - 1] == '\n' || buf[le - 1] == '\r')) le--;
+            /* Consecutive line elision: omit redundant line number on immediately adjacent match! */
+            if (prev_ln != UINT32_MAX && ln == prev_ln + 1) {
+                out_char(ob, ':');
+            } else {
+                out_u64(ob, (uint64_t)(ln + 1));
+                out_char(ob, ':');
+            }
+            emit_line_clipped(ob, (const char *)(buf + ls), le - ls, hits[i].col, clip_w);
+            out_char(ob, '\n');
+            prev_ln = ln;
+        }
+        return;
+    }
+
+    /* Merged context windows: coalesce overlapping/adjacent [ln - ctx_before, ln + ctx_after] */
+    uint32_t hi = 0;
+    while (hi < nhits) {
+        uint32_t w_start = (hits[hi].line_0 > (uint32_t)ctx_before) ? hits[hi].line_0 - (uint32_t)ctx_before : 0;
+        uint32_t w_end = hits[hi].line_0 + (uint32_t)ctx_after;
+        if (w_end >= num_lines) w_end = num_lines - 1;
+
+        uint32_t hj = hi + 1;
+        while (hj < nhits) {
+            uint32_t ns = (hits[hj].line_0 > (uint32_t)ctx_before) ? hits[hj].line_0 - (uint32_t)ctx_before : 0;
+            if (ns <= w_end + 1) {
+                uint32_t ne = hits[hj].line_0 + (uint32_t)ctx_after;
+                if (ne >= num_lines) ne = num_lines - 1;
+                if (ne > w_end) w_end = ne;
+                hj++;
+            } else {
+                break;
+            }
+        }
+
+        /* Emit merged hunk: start line number ONCE on first line, ':' marks match lines */
+        uint32_t hk = hi;
+        for (uint32_t ln = w_start; ln <= w_end; ln++) {
+            bool is_hit = false;
+            int col = -1;
+            while (hk < hj && hits[hk].line_0 < ln) hk++;
+            if (hk < hj && hits[hk].line_0 == ln) { is_hit = true; col = hits[hk].col; }
+
+            uint32_t ls = line_starts[ln];
+            uint32_t le = line_starts[ln + 1];
+            while (le > ls && (buf[le - 1] == '\n' || buf[le - 1] == '\r')) le--;
+
+            if (ln == w_start) {
+                out_u64(ob, (uint64_t)(ln + 1));
+                out_char(ob, is_hit ? ':' : '-');
+            } else if (is_hit) {
+                out_char(ob, ':');
+            }
+            emit_line_clipped(ob, (const char *)(buf + ls), le - ls, col, clip_w);
+            out_char(ob, '\n');
+        }
+        hi = hj;
+    }
+}
+
+static int cmd_q(int argc, char **argv) {
+    bool ignore_case = false, whole_word = false, fixed = false;
+    bool count_only = false, files_only = false, raw_mode = false, show_sym = false;
+    int ctx_b = 0, ctx_a = 0, max_matches = 0, clip_w = 200;
+    const char *glob_pat = NULL;
+    const char *pattern = NULL;
+    const char *target_path = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "--raw") == 0) { raw_mode = true; continue; }
+        if (strcmp(a, "--") == 0) {
+            if (i + 1 < argc) pattern = argv[++i];
+            if (i + 1 < argc) target_path = argv[++i];
+            break;
+        }
+        if (a[0] == '-' && a[1] != '\0') {
+            for (int j = 1; a[j]; j++) {
+                switch (a[j]) {
+                    case 'i': ignore_case = true; break;
+                    case 'w': whole_word = true; break;
+                    case 'F': fixed = true; break;
+                    case 'c': count_only = true; break;
+                    case 'l': files_only = true; break;
+                    case 'S': show_sym = true; break;
+                    case 'n': break; /* line numbers always on */
+                    case 'C': {
+                        const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "2");
+                        ctx_b = ctx_a = atoi(v);
+                        goto next_arg;
+                    }
+                    case 'A': {
+                        const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "2");
+                        ctx_a = atoi(v);
+                        goto next_arg;
+                    }
+                    case 'B': {
+                        const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "2");
+                        ctx_b = atoi(v);
+                        goto next_arg;
+                    }
+                    case 'm': {
+                        const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "50");
+                        max_matches = atoi(v);
+                        goto next_arg;
+                    }
+                    case 'W': {
+                        const char *v = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "0");
+                        clip_w = atoi(v);
+                        goto next_arg;
+                    }
+                    case 'g': {
+                        glob_pat = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : NULL);
+                        goto next_arg;
+                    }
+                }
+            }
+            next_arg:;
+        } else if (!pattern) {
+            pattern = a;
+        } else if (!target_path) {
+            target_path = a;
+        }
+    }
+
+    if (!pattern) {
+        const char *u = "usage: q [-iwFclS] [-C N] [-m N] [-g GLOB] [-W N] [--raw] PATTERN [PATH]\n";
+        (void)write(2, u, strlen(u));
+        return 2;
+    }
+
+    BlitzPattern pat;
+    if (!blitz_pattern_compile(&pat, pattern, fixed, ignore_case, whole_word)) {
+        const char *e = "q: invalid pattern\n";
+        (void)write(2, e, strlen(e));
+        return 2;
+    }
+
+    char root[PATH_MAX];
+    if (!blitz_find_root(NULL, root, sizeof(root))) {
+        blitz_pattern_free(&pat);
+        return 2;
+    }
+
+    BlitzIndex *idx = blitz_get_index(root, true);
+    if (!idx) {
+        blitz_pattern_free(&pat);
+        return 2;
+    }
+
+    char prefix[PATH_MAX];
+    compute_cwd_prefix(root, target_path, prefix, sizeof(prefix));
+    size_t plen = strlen(prefix);
+
+    /* Determine file range [file_lo, file_hi) */
+    uint32_t file_lo = 0, file_hi = idx->hdr->num_files;
+    if (plen > 0) {
+        int32_t exact = blitz_find_file(idx, prefix);
+        if (exact >= 0) {
+            file_lo = (uint32_t)exact;
+            file_hi = (uint32_t)exact + 1;
+        } else {
+            char dir_pref[PATH_MAX + 2];
+            snprintf(dir_pref, sizeof(dir_pref), "%s/", prefix);
+            blitz_path_prefix_range(idx, dir_pref, strlen(dir_pref), &file_lo, &file_hi);
+        }
+    }
+
+    /* Candidate CHUNK selection via 4KB chunk trigram/bitset/bigram index */
+    static uint32_t *cands = NULL;
+    static uint32_t cands_cap = 0;
+    if (idx->hdr->num_chunks > cands_cap) {
+        cands_cap = idx->hdr->num_chunks + 1024;
+        cands = (uint32_t *)realloc(cands, cands_cap * sizeof(uint32_t));
+    }
+
+    int32_t ncands = blitz_query_chunks(idx, &pat, file_lo, file_hi, cands);
+    bool scan_all = (ncands < 0);
+
+    OutBuf ob;
+    out_init(&ob, 1);
+    DirFactor df;
+    memset(&df, 0, sizeof(df));
+
+    static LineHit hit_buf[8192];
+    uint64_t total_matches = 0;
+    uint64_t matching_files = 0;
+
+    if (scan_all) {
+        for (uint32_t fid = file_lo; fid < file_hi; fid++) {
+            if (blitz_is_tombstoned(idx, fid)) continue;
+            const FileEntry *fe = &idx->files[fid];
+            const char *fpath = idx->paths + fe->path_off;
+            if (glob_pat && !simple_glob(glob_pat, fpath) && !simple_glob(glob_pat, fpath + fe->dir_len)) continue;
+            uint32_t lim = 8192;
+            if (max_matches > 0) {
+                if (total_matches >= (uint64_t)max_matches) break;
+                uint64_t rem = (uint64_t)max_matches - total_matches;
+                if (rem < lim) lim = (uint32_t)rem;
+            }
+            uint32_t nh = scan_file_hits(idx->arena + fe->arena_off, fe->size,
+                                         idx->lines + fe->line_off, fe->num_lines, &pat, hit_buf, lim);
+            if (nh == 0) continue;
+            total_matches += nh;
+            matching_files++;
+            if (count_only) continue;
+            if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); continue; }
+            emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
+                           idx->arena + fe->arena_off, idx->lines + fe->line_off, fe->num_lines,
+                           hit_buf, nh, ctx_b, ctx_a, raw_mode, show_sym, clip_w);
+        }
+    } else {
+        /* Group consecutive candidate chunks belonging to the same file_id */
+        int32_t ci = 0;
+        while (ci < ncands) {
+            uint32_t fid = idx->chunks[cands[ci]].file_id;
+            int32_t cj = ci + 1;
+            while (cj < ncands && idx->chunks[cands[cj]].file_id == fid) cj++;
+
+            const FileEntry *fe = &idx->files[fid];
+            const char *fpath = idx->paths + fe->path_off;
+            if (glob_pat && !simple_glob(glob_pat, fpath) && !simple_glob(glob_pat, fpath + fe->dir_len)) {
+                ci = cj;
+                continue;
+            }
+
+            const uint8_t *fbuf = idx->arena + fe->arena_off;
+            const uint32_t *flines = idx->lines + fe->line_off;
+
+            uint32_t lim = files_only ? 1 : 8192;
+            if (max_matches > 0) {
+                if (total_matches >= (uint64_t)max_matches) break;
+                uint64_t rem = (uint64_t)max_matches - total_matches;
+                if (rem < lim) lim = (uint32_t)rem;
+            }
+
+            uint32_t nh = 0;
+            for (int32_t ck = ci; ck < cj && nh < lim; ck++) {
+                nh += scan_chunk_hits(fbuf, flines, &idx->chunks[cands[ck]], &pat,
+                                      hit_buf + nh, lim - nh);
+            }
+            ci = cj;
+            if (nh == 0) continue;
+
+            total_matches += nh;
+            matching_files++;
+            if (count_only) continue;
+            if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); continue; }
+
+            emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
+                           fbuf, flines, fe->num_lines, hit_buf, nh,
+                           ctx_b, ctx_a, raw_mode, show_sym, clip_w);
+        }
+    }
+
+    /* Also scan live non-deleted files in DeltaRegion (instant post-edit freshness!) */
+    if (idx->delta && idx->delta->count > 0 && (max_matches == 0 || total_matches < (uint64_t)max_matches)) {
+        const uint8_t *d_arena = (const uint8_t *)idx->delta + sizeof(DeltaRegion);
+        uint32_t dcnt = idx->delta->count;
+        if (dcnt > DELTA_MAX_FILES) dcnt = DELTA_MAX_FILES;
+
+        for (uint32_t di = 0; di < dcnt; di++) {
+            const DeltaEntry *de = &idx->delta->entries[di];
+            if (de->deleted || de->size == 0) continue;
+            const char *fpath = idx->delta->paths + de->path_off;
+            if (plen > 0) {
+                if (strcmp(fpath, prefix) != 0 &&
+                    !(strncmp(fpath, prefix, plen) == 0 && fpath[plen] == '/')) continue;
+            }
+            if (glob_pat && !simple_glob(glob_pat, fpath) && !simple_glob(glob_pat, fpath + de->dir_len)) {
+                continue;
+            }
+
+            const uint8_t *fbuf = d_arena + de->arena_off;
+            uint32_t nl_est = simd_count_newlines(fbuf, de->size);
+            uint32_t *dlines = (uint32_t *)malloc((nl_est + 3) * sizeof(uint32_t));
+            uint32_t d_nlines = simd_index_lines(fbuf, de->size, dlines);
+
+            uint32_t lim = 8192;
+            if (max_matches > 0) {
+                if (total_matches >= (uint64_t)max_matches) { free(dlines); break; }
+                uint64_t rem = (uint64_t)max_matches - total_matches;
+                if (rem < lim) lim = (uint32_t)rem;
+            }
+
+            uint32_t nh = scan_file_hits(fbuf, de->size, dlines, d_nlines, &pat, hit_buf, lim);
+            if (nh > 0) {
+                total_matches += nh;
+                matching_files++;
+                if (!count_only) {
+                    if (files_only) {
+                        out_bytes(&ob, fpath, de->path_len);
+                        out_char(&ob, '\n');
+                    } else {
+                        emit_file_hits(&ob, &df, idx, -1, fpath, de->path_len, de->dir_len,
+                                       fbuf, dlines, d_nlines, hit_buf, nh,
+                                       ctx_b, ctx_a, raw_mode, false, clip_w);
+                    }
+                }
+            }
+            free(dlines);
+        }
+    }
+
+    if (count_only) {
+        out_u64(&ob, total_matches);
+        out_char(&ob, ' ');
+        out_u64(&ob, matching_files);
+        out_str(&ob, "f\n");
+    }
+
+    out_flush(&ob);
+    blitz_pattern_free(&pat);
+    return total_matches > 0 ? 0 : 1;
+}
+
+/* =========================================================================
+ * COMMAND `f`: Ultra-fast file finder with directory-grouped compact output
+ * ========================================================================= */
+static int cmd_f(int argc, char **argv) {
+    bool count_only = false, one_per_line = false, ignore_case = true;
+    int max_files = 0;
+    const char *ext = NULL;
+    const char *pat = NULL;
+    const char *dir = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (int j = 1; a[j]; j++) {
+                switch (a[j]) {
+                    case 'c': count_only = true; break;
+                    case '1': one_per_line = true; break;
+                    case 's': ignore_case = false; break;
+                    case 'e': ext = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : NULL); goto nxt;
+                    case 'm': max_files = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "50")); goto nxt;
+                }
+            }
+            nxt:;
+        } else if (!pat) {
+            pat = a;
+        } else if (!dir) {
+            dir = a;
+        }
+    }
+
+    char root[PATH_MAX];
+    if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+    BlitzIndex *idx = blitz_get_index(root, true);
+    if (!idx) return 2;
+
+    char prefix[PATH_MAX];
+    compute_cwd_prefix(root, dir, prefix, sizeof(prefix));
+    uint32_t lo = 0, hi = idx->hdr->num_files;
+    if (prefix[0]) {
+        char dp[PATH_MAX + 2];
+        snprintf(dp, sizeof(dp), "%s/", prefix);
+        blitz_path_prefix_range(idx, dp, strlen(dp), &lo, &hi);
+    }
+
+    size_t pat_len = pat ? strlen(pat) : 0;
+    uint8_t pat_lo[256];
+    bool is_glob = pat && (strchr(pat, '*') || strchr(pat, '?'));
+    if (pat && pat_len < sizeof(pat_lo)) {
+        for (size_t i = 0; i < pat_len; i++) pat_lo[i] = ascii_lower((uint8_t)pat[i]);
+    }
+    size_t ext_len = ext ? strlen(ext) : 0;
+
+    OutBuf ob;
+    out_init(&ob, 1);
+
+    char cur_dir[PATH_MAX];
+    size_t cur_dir_len = 0;
+    bool dir_open = false;
+    uint64_t matched = 0;
+
+    for (uint32_t fid = lo; fid < hi; fid++) {
+        if (blitz_is_tombstoned(idx, fid)) continue;
+        const FileEntry *fe = &idx->files[fid];
+        const char *p = idx->paths + fe->path_off;
+
+        if (ext) {
+            if (fe->path_len <= ext_len || p[fe->path_len - ext_len - 1] != '.' ||
+                memcmp(p + fe->path_len - ext_len, ext, ext_len) != 0) continue;
+        }
+        if (pat) {
+            bool ok = false;
+            if (is_glob) ok = simple_glob(pat, p) || simple_glob(pat, p + fe->dir_len);
+            else if (ignore_case) ok = (simd_memcasemem((const uint8_t *)p, fe->path_len, pat_lo, pat_len) != NULL);
+            else ok = (simd_memmem((const uint8_t *)p, fe->path_len, (const uint8_t *)pat, pat_len) != NULL);
+            if (!ok) continue;
+        }
+
+        matched++;
+        if (max_files > 0 && matched > (uint64_t)max_files) break;
+        if (count_only) continue;
+
+        if (one_per_line) {
+            out_bytes(&ob, p, fe->path_len);
+            out_char(&ob, '\n');
+        } else {
+            /* Group files in the same directory on one line: `src/foo/: a.c b.c c.c` */
+            if (dir_open && fe->dir_len == cur_dir_len && memcmp(p, cur_dir, cur_dir_len) == 0) {
+                out_char(&ob, ' ');
+                out_bytes(&ob, p + fe->dir_len, fe->path_len - fe->dir_len);
+            } else {
+                if (dir_open) out_char(&ob, '\n');
+                if (fe->dir_len > 0) {
+                    out_bytes(&ob, p, fe->dir_len);
+                    out_bytes(&ob, ": ", 2);
+                    out_bytes(&ob, p + fe->dir_len, fe->path_len - fe->dir_len);
+                    memcpy(cur_dir, p, fe->dir_len);
+                    cur_dir_len = fe->dir_len;
+                } else {
+                    out_bytes(&ob, "./: ", 4);
+                    out_bytes(&ob, p, fe->path_len);
+                    cur_dir_len = 0;
+                }
+                dir_open = true;
+            }
+        }
+    }
+
+    if (dir_open && !one_per_line && !count_only) out_char(&ob, '\n');
+    if (count_only) { out_u64(&ob, matched); out_char(&ob, '\n'); }
+    out_flush(&ob);
+    return matched > 0 ? 0 : 1;
+}
+
+/* =========================================================================
+ * COMMAND `v`: Ultra-fast zero-open range viewer (`v file:10-40,80-90`)
+ * ========================================================================= */
+typedef struct { uint32_t s, e; } LineRange;
+
+static int cmp_range(const void *a, const void *b) {
+    const LineRange *ra = (const LineRange *)a;
+    const LineRange *rb = (const LineRange *)b;
+    return (ra->s < rb->s) ? -1 : (ra->s > rb->s) ? 1 : 0;
+}
+
+static int cmd_v(int argc, char **argv) {
+    bool show_nums = false;
+    int preview_edges = 0;
+    int clip_w = 0;
+
+    char root[PATH_MAX];
+    blitz_find_root(NULL, root, sizeof(root));
+    BlitzIndex *idx = blitz_get_index(root, true);
+
+    OutBuf ob;
+    out_init(&ob, 1);
+
+    int shown = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (int j = 1; a[j]; j++) {
+                if (a[j] == 'n') show_nums = true;
+                else if (a[j] == 'p') { preview_edges = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "3")); break; }
+                else if (a[j] == 'W') { clip_w = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "160")); break; }
+            }
+            continue;
+        }
+
+        /* Parse `path[:r1,r2,...]` */
+        char fpath[PATH_MAX];
+        const char *colon = strchr(a, ':');
+        LineRange ranges[64];
+        int nranges = 0;
+
+        if (colon) {
+            size_t fl = (size_t)(colon - a);
+            if (fl >= sizeof(fpath)) fl = sizeof(fpath) - 1;
+            memcpy(fpath, a, fl);
+            fpath[fl] = '\0';
+
+            const char *rp = colon + 1;
+            while (*rp && nranges < 64) {
+                uint32_t s = (uint32_t)strtoul(rp, (char **)&rp, 10);
+                uint32_t e = s;
+                if (*rp == '-') {
+                    rp++;
+                    e = *rp ? (uint32_t)strtoul(rp, (char **)&rp, 10) : UINT32_MAX;
+                }
+                if (s == 0) s = 1;
+                if (e < s) e = s;
+                ranges[nranges++] = (LineRange){ s, e };
+                if (*rp == ',') rp++;
+                else break;
+            }
+        } else {
+            strncpy(fpath, a, sizeof(fpath) - 1);
+            fpath[sizeof(fpath) - 1] = '\0';
+            /* Check if next 1-2 args are bare integers: `v file 10 40` */
+            if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
+                uint32_t s = (uint32_t)strtoul(argv[++i], NULL, 10);
+                uint32_t e = s;
+                if (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) {
+                    e = (uint32_t)strtoul(argv[++i], NULL, 10);
+                }
+                ranges[nranges++] = (LineRange){ s ? s : 1, e ? e : s };
+            } else {
+                ranges[nranges++] = (LineRange){ 1, UINT32_MAX };
+            }
+        }
+
+        /* Merge overlapping/adjacent ranges */
+        if (nranges > 1) {
+            qsort(ranges, (size_t)nranges, sizeof(LineRange), cmp_range);
+            int m = 0;
+            for (int r = 1; r < nranges; r++) {
+                if (ranges[r].s <= ranges[m].e + 1) {
+                    if (ranges[r].e > ranges[m].e) ranges[m].e = ranges[r].e;
+                } else {
+                    ranges[++m] = ranges[r];
+                }
+            }
+            nranges = m + 1;
+        }
+
+        /* Locate file in delta -> base mmap -> fallback direct open */
+        const uint8_t *fbuf = NULL;
+        const uint32_t *flines = NULL;
+        uint32_t nlines = 0;
+        uint8_t *heap_buf = NULL;
+        uint32_t *heap_lines = NULL;
+
+        char rel[PATH_MAX];
+        compute_cwd_prefix(root, fpath, rel, sizeof(rel));
+
+        if (idx && idx->delta) {
+            const uint8_t *d_arena = (const uint8_t *)idx->delta + sizeof(DeltaRegion);
+            for (uint32_t di = 0; di < idx->delta->count; di++) {
+                const DeltaEntry *de = &idx->delta->entries[di];
+                if (!de->deleted && strcmp(idx->delta->paths + de->path_off, rel) == 0) {
+                    fbuf = d_arena + de->arena_off;
+                    uint32_t nl = simd_count_newlines(fbuf, de->size);
+                    heap_lines = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
+                    nlines = simd_index_lines(fbuf, de->size, heap_lines);
+                    flines = heap_lines;
+                    break;
+                }
+            }
+        }
+
+        if (!fbuf && idx) {
+            int32_t fid = blitz_find_file(idx, rel);
+            if (fid >= 0 && !blitz_is_tombstoned(idx, (uint32_t)fid)) {
+                const FileEntry *fe = &idx->files[fid];
+                fbuf = idx->arena + fe->arena_off;
+                flines = idx->lines + fe->line_off;
+                nlines = fe->num_lines;
+            }
+        }
+
+        if (!fbuf) {
+            int fd = open(fpath, O_RDONLY);
+            if (fd >= 0) {
+                struct stat st;
+                if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (16 * 1024 * 1024)) {
+                    size_t sz = (size_t)st.st_size;
+                    heap_buf = (uint8_t *)malloc(sz + 64);
+                    size_t got = 0;
+                    while (got < sz) {
+                        ssize_t r = read(fd, heap_buf + got, sz - got);
+                        if (r <= 0) break;
+                        got += (size_t)r;
+                    }
+                    memset(heap_buf + got, 0, 64);
+                    uint32_t nl = simd_count_newlines(heap_buf, got);
+                    heap_lines = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
+                    nlines = simd_index_lines(heap_buf, got, heap_lines);
+                    fbuf = heap_buf;
+                    flines = heap_lines;
+                }
+                close(fd);
+            }
+        }
+
+        if (!fbuf || nlines == 0) {
+            free(heap_buf); free(heap_lines);
+            continue;
+        }
+
+        shown++;
+        for (int r = 0; r < nranges; r++) {
+            uint32_t s = ranges[r].s;
+            uint32_t e = ranges[r].e;
+            if (s > nlines) continue;
+            if (e > nlines) e = nlines;
+
+            out_str(&ob, fpath);
+            out_char(&ob, ':');
+            out_u64(&ob, s);
+            if (e > s) { out_char(&ob, '-'); out_u64(&ob, e); }
+            out_char(&ob, '\n');
+
+            uint32_t span = e - s + 1;
+            if (preview_edges > 0 && span > (uint32_t)(preview_edges * 2 + 1)) {
+                for (uint32_t ln = s - 1; ln < s - 1 + (uint32_t)preview_edges; ln++) {
+                    uint32_t ls = flines[ln], le = flines[ln + 1];
+                    while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
+                    emit_line_clipped(&ob, (const char *)(fbuf + ls), le - ls, -1, clip_w);
+                    out_char(&ob, '\n');
+                }
+                out_str(&ob, "... ");
+                out_u64(&ob, s + (uint32_t)preview_edges);
+                out_char(&ob, '-');
+                out_u64(&ob, e - (uint32_t)preview_edges);
+                out_char(&ob, '\n');
+                for (uint32_t ln = e - (uint32_t)preview_edges; ln < e; ln++) {
+                    uint32_t ls = flines[ln], le = flines[ln + 1];
+                    while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
+                    emit_line_clipped(&ob, (const char *)(fbuf + ls), le - ls, -1, clip_w);
+                    out_char(&ob, '\n');
+                }
+            } else {
+                for (uint32_t ln = s - 1; ln < e; ln++) {
+                    uint32_t ls = flines[ln], le = flines[ln + 1];
+                    while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
+                    emit_line_clipped(&ob, (const char *)(fbuf + ls), le - ls, -1, clip_w);
+                    out_char(&ob, '\n');
+                }
+            }
+        }
+
+        free(heap_buf);
+        free(heap_lines);
+    }
+
+    out_flush(&ob);
+    return shown > 0 ? 0 : 1;
+}
+
+/* =========================================================================
+ * COMMAND `o`: Ultra-fast pre-indexed symbol outline
+ * ========================================================================= */
+static int cmd_o(int argc, char **argv) {
+    bool names_only = false, count_only = false;
+    const char *match_term = NULL;
+    const char *target = NULL;
+    uint8_t filter_kind = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (int j = 1; a[j]; j++) {
+                if (a[j] == 't') names_only = true;
+                else if (a[j] == 'c') count_only = true;
+                else if (a[j] == 'm') { match_term = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : NULL); break; }
+                else if (a[j] == 'k') {
+                    const char *kv = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "");
+                    if (strcmp(kv, "fn") == 0) filter_kind = SYM_FN;
+                    else if (strcmp(kv, "cls") == 0) filter_kind = SYM_CLASS;
+                    else if (strcmp(kv, "str") == 0) filter_kind = SYM_STRUCT;
+                    else if (strcmp(kv, "mth") == 0) filter_kind = SYM_METHOD;
+                    else if (strcmp(kv, "typ") == 0) filter_kind = SYM_TYPE;
+                    break;
+                }
+            }
+        } else if (!target) {
+            target = a;
+        }
+    }
+
+    char root[PATH_MAX];
+    if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+    BlitzIndex *idx = blitz_get_index(root, true);
+    if (!idx) return 2;
+
+    char prefix[PATH_MAX];
+    compute_cwd_prefix(root, target, prefix, sizeof(prefix));
+    uint32_t lo = 0, hi = idx->hdr->num_files;
+    if (prefix[0]) {
+        int32_t exact = blitz_find_file(idx, prefix);
+        if (exact >= 0) { lo = (uint32_t)exact; hi = lo + 1; }
+        else {
+            char dp[PATH_MAX + 2];
+            snprintf(dp, sizeof(dp), "%s/", prefix);
+            blitz_path_prefix_range(idx, dp, strlen(dp), &lo, &hi);
+        }
+    }
+
+    uint8_t m_lo[128];
+    size_t m_len = match_term ? strlen(match_term) : 0;
+    if (m_len >= sizeof(m_lo)) m_len = sizeof(m_lo) - 1;
+    for (size_t i = 0; i < m_len; i++) m_lo[i] = ascii_lower((uint8_t)match_term[i]);
+
+    OutBuf ob;
+    out_init(&ob, 1);
+    DirFactor df;
+    memset(&df, 0, sizeof(df));
+    uint64_t total = 0;
+
+    for (uint32_t fid = lo; fid < hi; fid++) {
+        uint32_t slo = idx->syms_by_file[fid];
+        uint32_t shi = idx->syms_by_file[fid + 1];
+        if (slo == shi) continue;
+
+        bool printed_hdr = false;
+        const FileEntry *fe = &idx->files[fid];
+        const char *fpath = idx->paths + fe->path_off;
+        const uint8_t *fbuf = idx->arena + fe->arena_off;
+
+        for (uint32_t si = slo; si < shi; si++) {
+            const SymEntry *se = &idx->syms_file[si];
+            if (filter_kind && se->kind != filter_kind) continue;
+            const char *sname = idx->sym_names + se->name_off;
+            if (match_term && !simd_memcasemem((const uint8_t *)sname, se->name_len, m_lo, m_len)) continue;
+
+            total++;
+            if (count_only) continue;
+            if (!printed_hdr) {
+                emit_factored_file_header(&ob, &df, fpath, fe->path_len, fe->dir_len);
+                printed_hdr = true;
+            }
+            out_str(&ob, blitz_sym_kind_str(se->kind));
+            out_char(&ob, ' ');
+            if (names_only) {
+                out_bytes(&ob, sname, se->name_len);
+            } else {
+                out_bytes(&ob, (const char *)(fbuf + se->sig_off), se->sig_len);
+            }
+            out_char(&ob, ' ');
+            out_u64(&ob, se->start_line);
+            if (se->end_line > se->start_line) {
+                out_char(&ob, '-');
+                out_u64(&ob, se->end_line);
+            }
+            out_char(&ob, '\n');
+        }
+    }
+
+    if (count_only) { out_u64(&ob, total); out_char(&ob, '\n'); }
+    out_flush(&ob);
+    return total > 0 ? 0 : 1;
+}
+
+/* =========================================================================
+ * COMMAND `k`: Ultra-fast symbol definitions + lexical references
+ * ========================================================================= */
+static int cmd_k(int argc, char **argv) {
+    bool show_body = false, show_refs = true, show_defs = true;
+    int max_refs = 20;
+    const char *sym_name = NULL;
+    const char *target = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            if (strcmp(a, "-b") == 0) show_body = true;
+            else if (strcmp(a, "-r0") == 0) show_refs = false;
+            else if (strcmp(a, "-d0") == 0) show_defs = false;
+            else if (strncmp(a, "-r", 2) == 0) max_refs = atoi(a + 2);
+        } else if (!sym_name) {
+            sym_name = a;
+        } else if (!target) {
+            target = a;
+        }
+    }
+
+    if (!sym_name) {
+        const char *u = "usage: k [-b] [-r0|-rN] [-d0] SYMBOL [PATH]\n";
+        (void)write(2, u, strlen(u));
+        return 2;
+    }
+
+    char root[PATH_MAX];
+    if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+    BlitzIndex *idx = blitz_get_index(root, true);
+    if (!idx) return 2;
+
+    char prefix[PATH_MAX];
+    compute_cwd_prefix(root, target, prefix, sizeof(prefix));
+    uint32_t file_lo = 0, file_hi = idx->hdr->num_files;
+    if (prefix[0]) {
+        int32_t exact = blitz_find_file(idx, prefix);
+        if (exact >= 0) { file_lo = (uint32_t)exact; file_hi = file_lo + 1; }
+        else {
+            char dp[PATH_MAX + 2];
+            snprintf(dp, sizeof(dp), "%s/", prefix);
+            blitz_path_prefix_range(idx, dp, strlen(dp), &file_lo, &file_hi);
+        }
+    }
+
+    OutBuf ob;
+    out_init(&ob, 1);
+
+    size_t slen = strlen(sym_name);
+    uint64_t shash = blitz_hash64(sym_name, slen);
+    uint32_t def_fids[32];
+    uint32_t def_starts[32], def_ends[32];
+    uint32_t ndefs = 0;
+
+    /* O(log S) binary search in syms_by_hash[] */
+    uint32_t lo = 0, hi = idx->hdr->num_syms;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        if (idx->syms_by_hash[mid].name_hash < shash) lo = mid + 1;
+        else hi = mid;
+    }
+
+    while (lo < idx->hdr->num_syms && idx->syms_by_hash[lo].name_hash == shash) {
+        const SymEntry *se = &idx->syms_by_hash[lo++];
+        if (se->name_len != slen || memcmp(idx->sym_names + se->name_off, sym_name, slen) != 0) continue;
+        if (se->file_id < file_lo || se->file_id >= file_hi) continue;
+        if (blitz_is_tombstoned(idx, se->file_id)) continue;
+
+        if (ndefs < 32) {
+            def_fids[ndefs] = se->file_id;
+            def_starts[ndefs] = se->start_line;
+            def_ends[ndefs] = se->end_line;
+        }
+        ndefs++;
+
+        if (show_defs) {
+            const FileEntry *fe = &idx->files[se->file_id];
+            const char *fpath = idx->paths + fe->path_off;
+            const uint8_t *fbuf = idx->arena + fe->arena_off;
+            const uint32_t *flines = idx->lines + fe->line_off;
+
+            out_str(&ob, "D ");
+            out_bytes(&ob, fpath, fe->path_len);
+            out_char(&ob, ':');
+            out_u64(&ob, se->start_line);
+            out_char(&ob, '-');
+            out_u64(&ob, se->end_line);
+            out_char(&ob, ' ');
+            out_str(&ob, blitz_sym_kind_str(se->kind));
+            out_char(&ob, '\n');
+
+            if (show_body) {
+                uint32_t s = se->start_line > 0 ? se->start_line - 1 : 0;
+                uint32_t e = se->end_line < fe->num_lines ? se->end_line : fe->num_lines;
+                for (uint32_t ln = s; ln < e; ln++) {
+                    uint32_t ls = flines[ln], le = flines[ln + 1];
+                    while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    out_bytes(&ob, (const char *)(fbuf + ls), le - ls);
+                    out_char(&ob, '\n');
+                }
+            } else {
+                out_bytes(&ob, (const char *)(fbuf + se->sig_off), se->sig_len);
+                out_char(&ob, '\n');
+            }
+        }
+    }
+
+    uint32_t nrefs = 0;
+    if (show_refs) {
+        BlitzPattern pat;
+        blitz_pattern_compile(&pat, sym_name, true, false, true);
+        uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
+        int32_t nc = blitz_query_chunks(idx, &pat, file_lo, file_hi, cands);
+        LineHit hits[256];
+
+        if (nc >= 0) {
+            int32_t ci = 0;
+            while (ci < nc && (max_refs <= 0 || (int)nrefs < max_refs)) {
+                uint32_t fid = idx->chunks[cands[ci]].file_id;
+                int32_t cj = ci + 1;
+                while (cj < nc && idx->chunks[cands[cj]].file_id == fid) cj++;
+                const FileEntry *fe = &idx->files[fid];
+                uint32_t nh = 0;
+                for (int32_t ck = ci; ck < cj && nh < 256; ck++) {
+                    nh += scan_chunk_hits(idx->arena + fe->arena_off, idx->lines + fe->line_off,
+                                          &idx->chunks[cands[ck]], &pat, hits + nh, 256 - nh);
+                }
+                ci = cj;
+                if (nh == 0) continue;
+                bool first_in_file = true;
+                for (uint32_t h = 0; h < nh; h++) {
+                    uint32_t l1 = hits[h].line_0 + 1;
+                    bool is_def_line = false;
+                    for (uint32_t d = 0; d < ndefs && d < 32; d++) {
+                        if (def_fids[d] == fid && l1 == def_starts[d]) { is_def_line = true; break; }
+                    }
+                    if (is_def_line) continue;
+                    if (first_in_file) {
+                        out_str(&ob, "R ");
+                        out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
+                        out_char(&ob, ':');
+                        first_in_file = false;
+                    } else {
+                        out_char(&ob, ',');
+                    }
+                    out_u64(&ob, l1);
+                    nrefs++;
+                    if (max_refs > 0 && (int)nrefs >= max_refs) break;
+                }
+                if (!first_in_file) out_char(&ob, '\n');
+            }
+        }
+        free(cands);
+        blitz_pattern_free(&pat);
+    }
+
+    out_flush(&ob);
+    return (ndefs > 0 || nrefs > 0) ? 0 : 1;
+}
+
+/* =========================================================================
+ * COMMAND `n`: Multi-literal counter + first/last example in one pass
+ * ========================================================================= */
+static int cmd_n(int argc, char **argv) {
+    bool ignore_case = false, counts_only = false;
+    const char *terms_arg = NULL;
+    const char *target = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (int j = 1; a[j]; j++) {
+                if (a[j] == 'i') ignore_case = true;
+                else if (a[j] == 'c') counts_only = true;
+            }
+        } else if (!terms_arg) terms_arg = a;
+        else if (!target) target = a;
+    }
+
+    if (!terms_arg) {
+        const char *u = "usage: n [-ic] term1,term2,... [PATH]\n";
+        (void)write(2, u, strlen(u));
+        return 2;
+    }
+
+    char root[PATH_MAX];
+    if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+    BlitzIndex *idx = blitz_get_index(root, true);
+    if (!idx) return 2;
+
+    char prefix[PATH_MAX];
+    compute_cwd_prefix(root, target, prefix, sizeof(prefix));
+    uint32_t file_lo = 0, file_hi = idx->hdr->num_files;
+    if (prefix[0]) {
+        int32_t exact = blitz_find_file(idx, prefix);
+        if (exact >= 0) { file_lo = (uint32_t)exact; file_hi = file_lo + 1; }
+        else {
+            char dp[PATH_MAX + 2];
+            snprintf(dp, sizeof(dp), "%s/", prefix);
+            blitz_path_prefix_range(idx, dp, strlen(dp), &file_lo, &file_hi);
+        }
+    }
+
+    uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
+    LineHit hits[4096];
+    OutBuf ob;
+    out_init(&ob, 1);
+
+    char *copy = strdup(terms_arg);
+    char *tok = copy;
+    int any = 0;
+    while (tok && *tok) {
+        char *comma = strchr(tok, ',');
+        if (comma) *comma = '\0';
+        if (*tok) {
+            BlitzPattern pat;
+            blitz_pattern_compile(&pat, tok, true, ignore_case, false);
+            int32_t nc = blitz_query_chunks(idx, &pat, file_lo, file_hi, cands);
+
+            uint64_t total = 0, files = 0;
+            uint32_t ex_fid = UINT32_MAX, ex_ln = 0;
+            if (nc >= 0) {
+                int32_t ci = 0;
+                while (ci < nc) {
+                    uint32_t fid = idx->chunks[cands[ci]].file_id;
+                    int32_t cj = ci + 1;
+                    while (cj < nc && idx->chunks[cands[cj]].file_id == fid) cj++;
+                    const FileEntry *fe = &idx->files[fid];
+                    uint32_t nh = 0;
+                    for (int32_t ck = ci; ck < cj && nh < 4096; ck++) {
+                        nh += scan_chunk_hits(idx->arena + fe->arena_off, idx->lines + fe->line_off,
+                                              &idx->chunks[cands[ck]], &pat, hits + nh, 4096 - nh);
+                    }
+                    ci = cj;
+                    if (nh > 0) {
+                        if (ex_fid == UINT32_MAX) { ex_fid = fid; ex_ln = hits[0].line_0; }
+                        total += nh;
+                        files++;
+                    }
+                }
+            }
+            if (total > 0) any = 1;
+            out_str(&ob, tok);
+            out_char(&ob, '\t');
+            out_u64(&ob, total);
+            out_char(&ob, '/');
+            out_u64(&ob, files);
+            out_char(&ob, 'f');
+            if (!counts_only && ex_fid != UINT32_MAX) {
+                const FileEntry *fe = &idx->files[ex_fid];
+                const uint32_t *fl = idx->lines + fe->line_off;
+                uint32_t ls = fl[ex_ln], le = fl[ex_ln + 1];
+                while (le > ls && (idx->arena[fe->arena_off + le - 1] == '\n' ||
+                                   idx->arena[fe->arena_off + le - 1] == '\r')) le--;
+                out_char(&ob, '\t');
+                out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
+                out_char(&ob, ':');
+                out_u64(&ob, ex_ln + 1);
+                out_char(&ob, ':');
+                emit_line_clipped(&ob, (const char *)(idx->arena + fe->arena_off + ls), le - ls, -1, 100);
+            }
+            out_char(&ob, '\n');
+            blitz_pattern_free(&pat);
+        }
+        tok = comma ? comma + 1 : NULL;
+    }
+
+    free(copy);
+    free(cands);
+    out_flush(&ob);
+    return any ? 0 : 1;
+}
+
+/* =========================================================================
+ * COMMAND `u`: Ultra-compact Git status / changed line ranges / compact diff
+ * ========================================================================= */
+static int cmd_u(int argc, char **argv) {
+    bool patch = false, line_ranges = false;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-p") == 0) patch = true;
+        else if (strcmp(argv[i], "-L") == 0) line_ranges = true;
+    }
+
+    OutBuf ob;
+    out_init(&ob, 1);
+
+    const char *cmd = patch ? "git diff -U2 --no-color"
+                    : line_ranges ? "git diff -U0 --no-color"
+                    : "git status --porcelain=v1";
+    FILE *fp = popen(cmd, "r");
+    if (!fp) return 2;
+
+    char line[4096];
+    if (!patch && !line_ranges) {
+        while (fgets(line, sizeof(line), fp)) out_str(&ob, line);
+    } else {
+        while (fgets(line, sizeof(line), fp)) {
+            if (strncmp(line, "diff --git ", 11) == 0 ||
+                strncmp(line, "index ", 6) == 0 ||
+                strncmp(line, "--- ", 4) == 0) continue;
+            if (strncmp(line, "+++ b/", 6) == 0) {
+                out_str(&ob, line + 6);
+                continue;
+            }
+            if (strncmp(line, "@@ ", 3) == 0) {
+                const char *end = strstr(line + 3, " @@");
+                if (end) {
+                    out_bytes(&ob, line + 3, (size_t)(end - (line + 3)));
+                    out_char(&ob, '\n');
+                }
+                continue;
+            }
+            if (patch) out_str(&ob, line);
+        }
+    }
+    pclose(fp);
+    out_flush(&ob);
+    return 0;
+}
+
+/* =========================================================================
+ * COMMAND `b`: Batch multiple 1-token commands in a single invocation
+ * Usage: b q foo :: f .c :: o src/main.c
+ * ========================================================================= */
+static int cmd_b(int argc, char **argv) {
+    int rc = 0;
+    int start = 1;
+    int step = 0;
+    for (int i = 1; i <= argc; i++) {
+        if (i == argc || strcmp(argv[i], "::") == 0) {
+            if (i > start) {
+                if (step > 0) (void)write(1, "---\n", 4);
+                int sub_argc = i - start;
+                char **sub_argv = &argv[start];
+                char c = sub_argv[0][0];
+                int r = blitz_dispatch(c, sub_argc, sub_argv);
+                if (r > rc) rc = r;
+                step++;
+            }
+            start = i + 1;
+        }
+    }
+    return rc;
+}
+
+/* =========================================================================
+ * COMMAND `z`: Index builder, daemon control, stats, and built-in benchmark
+ * ========================================================================= */
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int cmd_z(int argc, char **argv) {
+    bool rebuild = false, stats = false, kill_d = false, bench = false;
+    const char *bench_pat = "main";
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-r") == 0) rebuild = true;
+        else if (strcmp(argv[i], "-s") == 0) stats = true;
+        else if (strcmp(argv[i], "-k") == 0) kill_d = true;
+        else if (strcmp(argv[i], "-b") == 0) {
+            bench = true;
+            if (i + 1 < argc && argv[i + 1][0] != '-') bench_pat = argv[++i];
+        }
+    }
+
+    char root[PATH_MAX];
+    if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+    uint64_t rh = blitz_hash64(root, strlen(root));
+
+    OutBuf ob;
+    out_init(&ob, 1);
+
+    if (kill_d) {
+        bool stopped = blitz_stop_daemon(rh);
+        blitz_invalidate_cache();
+        out_str(&ob, stopped ? "daemon stopped\n" : "no daemon running\n");
+        out_flush(&ob);
+        return 0;
+    }
+
+    if (rebuild) {
+        blitz_stop_daemon(rh);
+        blitz_invalidate_cache();
+        uint64_t t0 = now_ns();
+        bool ok = blitz_build_index(root, false);
+        uint64_t dt = (now_ns() - t0) / 1000;
+        if (!ok) { out_str(&ob, "index build failed\n"); out_flush(&ob); return 2; }
+        blitz_spawn_daemon(root, rh);
+        out_str(&ob, "rebuilt in ");
+        out_u64(&ob, dt);
+        out_str(&ob, " us\n");
+    }
+
+    BlitzIndex *idx = blitz_get_index(root, true);
+    if (!idx) { out_str(&ob, "failed to load index\n"); out_flush(&ob); return 2; }
+
+    if (bench) {
+        BlitzPattern pat;
+        blitz_pattern_compile(&pat, bench_pat, true, false, false);
+        uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
+        LineHit hits[1024];
+        const int ITERS = 1000;
+        uint64_t times[1000];
+        uint64_t total_hits = 0;
+        int32_t last_nc = 0;
+
+        for (int it = 0; it < ITERS; it++) {
+            uint64_t t0 = now_ns();
+            int32_t nc = blitz_query_chunks(idx, &pat, 0, idx->hdr->num_files, cands);
+            uint64_t h = 0;
+            for (int32_t c = 0; c < nc; c++) {
+                const ChunkEntry *ch = &idx->chunks[cands[c]];
+                const FileEntry *fe = &idx->files[ch->file_id];
+                h += scan_chunk_hits(idx->arena + fe->arena_off, idx->lines + fe->line_off,
+                                     ch, &pat, hits, 1024);
+            }
+            times[it] = now_ns() - t0;
+            total_hits = h;
+            last_nc = nc;
+        }
+        /* sort times */
+        for (int i = 0; i < ITERS - 1; i++) {
+            for (int j = i + 1; j < ITERS; j++) {
+                if (times[j] < times[i]) { uint64_t t = times[i]; times[i] = times[j]; times[j] = t; }
+            }
+        }
+        char buf[256];
+        snprintf(buf, sizeof(buf),
+                 "bench '%s': hits=%llu cands=%d/%u min=%.2fus med=%.2fus p99=%.2fus (files=%u bytes=%.1fMB)\n",
+                 bench_pat, (unsigned long long)total_hits, last_nc, idx->hdr->num_chunks,
+                 times[0] / 1000.0, times[ITERS / 2] / 1000.0, times[(ITERS * 99) / 100] / 1000.0,
+                 idx->hdr->num_files, idx->hdr->total_bytes / (1024.0 * 1024.0));
+        out_str(&ob, buf);
+        free(cands);
+        blitz_pattern_free(&pat);
+        out_flush(&ob);
+        return 0;
+    }
+
+    if (stats || !rebuild) {
+        char buf[512];
+        snprintf(buf, sizeof(buf),
+                 "root=%s files=%u chunks=%u lines=%u syms=%u tris=%u src=%.2fMB idx=%.2fMB delta=%u daemon=%s\n",
+                 idx->root, idx->hdr->num_files, idx->hdr->num_chunks, idx->hdr->num_lines,
+                 idx->hdr->num_syms, idx->hdr->tri_count,
+                 idx->hdr->total_bytes / (1024.0 * 1024.0),
+                 idx->base_size / (1024.0 * 1024.0),
+                 idx->delta ? idx->delta->count : 0,
+                 blitz_daemon_alive(rh) ? "on" : "off");
+        out_str(&ob, buf);
+    }
+
+    out_flush(&ob);
+    return 0;
+}
+
+int blitz_dispatch(char cmd, int argc, char **argv) {
+    switch (cmd) {
+        case 'q': return cmd_q(argc, argv);
+        case 'f': return cmd_f(argc, argv);
+        case 'v': return cmd_v(argc, argv);
+        case 'o': return cmd_o(argc, argv);
+        case 'k': return cmd_k(argc, argv);
+        case 'n': return cmd_n(argc, argv);
+        case 'u': return cmd_u(argc, argv);
+        case 'b': return cmd_b(argc, argv);
+        case 'z': return cmd_z(argc, argv);
+        default: {
+            const char *h = "blitz: 1-token agent commands: q(search) f(files) v(view) o(outline) k(defs+refs) n(count) u(git) b(batch) z(index)\n";
+            (void)write(2, h, strlen(h));
+            return 2;
+        }
+    }
+}
