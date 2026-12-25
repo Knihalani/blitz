@@ -363,6 +363,222 @@ static int fast_regex_match_line(const FastRegex *f, const char *line, size_t le
 }
 
 /* =========================================================================
+ * Bounded 256-State Lazy DFA (RE2 / regex-automata style)
+ * For NFA programs without \b / ^ / $ assertions, determinizes NFA state
+ * sets on demand into trans[state][byte] so inner loop is 1 load/byte!
+ * ========================================================================= */
+static void dfa_add_eps(const FastRegex *f, __uint128_t *set, uint8_t pc) {
+    if (pc >= f->nins) return;
+    __uint128_t bit = ((__uint128_t)1) << pc;
+    if (*set & bit) return;
+    *set |= bit;
+    const FastReIns *in = &f->ins[pc];
+    if (in->op == FRE_JMP) dfa_add_eps(f, set, in->target);
+    else if (in->op == FRE_SPLIT) {
+        dfa_add_eps(f, set, pc + 1);
+        dfa_add_eps(f, set, in->target);
+    }
+}
+
+static uint16_t dfa_intern_state(const FastRegex *f, LazyDfa *d, __uint128_t nfa_set) {
+    if (nfa_set == 0) return LAZY_DFA_DEAD;
+    for (uint16_t i = 0; i < d->nstates; i++) {
+        if (d->states[i] == nfa_set) return i;
+    }
+    if (d->nstates >= LAZY_DFA_MAX_STATES) {
+        d->overflowed = true;
+        return LAZY_DFA_DEAD;
+    }
+    uint16_t id = d->nstates++;
+    d->states[id] = nfa_set;
+    __uint128_t match_bit = ((__uint128_t)1) << (f->nins - 1);
+    d->accept[id] = (nfa_set & match_bit) ? 1 : 0;
+    for (int c = 0; c < 256; c++) d->trans[id][c] = LAZY_DFA_UNKNOWN;
+    return id;
+}
+
+static LazyDfa *lazy_dfa_create(const FastRegex *f) {
+    /* Only eligible when no position-dependent assertions (\b, ^, $) */
+    for (uint8_t i = 0; i < f->nins; i++) {
+        uint8_t op = f->ins[i].op;
+        if (op == FRE_WORDB || op == FRE_BOL || op == FRE_EOL) return NULL;
+    }
+    LazyDfa *d = (LazyDfa *)malloc(sizeof(LazyDfa));
+    if (!d) return NULL;
+    d->nstates = 0;
+    d->overflowed = false;
+    __uint128_t start_set = 0;
+    dfa_add_eps(f, &start_set, 0);
+    d->start_state = dfa_intern_state(f, d, start_set);
+    return d;
+}
+
+static uint16_t lazy_dfa_compute_trans(const FastRegex *f, LazyDfa *d, uint16_t st, uint8_t c) {
+    __uint128_t cur = d->states[st];
+    __uint128_t nxt = 0;
+    uint8_t cl = f->ignore_case ? ascii_lower(c) : c;
+    /* Unanchored search: always allow starting a new match at next byte */
+    dfa_add_eps(f, &nxt, 0);
+    __uint128_t tmp = cur;
+    while (tmp) {
+        uint8_t pc;
+        uint64_t lo = (uint64_t)tmp;
+        if (lo) pc = (uint8_t)__builtin_ctzll(lo);
+        else pc = (uint8_t)(64 + __builtin_ctzll((uint64_t)(tmp >> 64)));
+        tmp &= ~(((__uint128_t)1) << pc);
+        const FastReIns *in = &f->ins[pc];
+        bool ok = false;
+        if (in->op == FRE_CHAR) ok = (cl == in->arg);
+        else if (in->op == FRE_ANY) ok = (c != '\n');
+        else if (in->op == FRE_CLASS) ok = cls_test(f->cls[in->arg], c);
+        if (ok) dfa_add_eps(f, &nxt, pc + 1);
+    }
+    uint16_t ns = dfa_intern_state(f, d, nxt);
+    if (!d->overflowed) d->trans[st][c] = ns;
+    return ns;
+}
+
+static int lazy_dfa_match_line(const FastRegex *f, const char *line, size_t len) {
+    LazyDfa *d = f->dfa;
+    if (!d || d->overflowed) return -2; /* fallback to NFA */
+    uint16_t st = d->start_state;
+    if (d->accept[st]) return 0;
+    const uint8_t *s = (const uint8_t *)line;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = s[i];
+        uint16_t ns = d->trans[st][c];
+        if (ns == LAZY_DFA_UNKNOWN) {
+            ns = lazy_dfa_compute_trans(f, d, st, c);
+            if (d->overflowed) return -2;
+        }
+        st = ns;
+        if (d->accept[st]) return (int)i;
+    }
+    return -1;
+}
+
+/* =========================================================================
+ * AVX2 Teddy Multi-Literal SIMD Matcher (Hyperscan / ICPP '21)
+ * Matches up to 8 literal branches simultaneously in ~4 AVX2 instructions/32B!
+ * ========================================================================= */
+static void teddy_compile(TeddyMatcher *tm, const LitBranch *branches, int nb, bool ignore_case) {
+    memset(tm, 0, sizeof(*tm));
+    if (nb < 2 || nb > MAX_LIT_BRANCHES) return;
+    tm->ignore_case = ignore_case;
+    tm->n_lits = nb;
+    tm->min_len = SIZE_MAX;
+
+    for (int i = 0; i < nb; i++) {
+        if (branches[i].count != 1 || branches[i].lens[0] < 2) return;
+        size_t l = branches[i].lens[0];
+        memcpy(tm->lits[i], branches[i].lits[0], l + 1);
+        for (size_t k = 0; k < l; k++) tm->lits_lo[i][k] = (char)ascii_lower((uint8_t)tm->lits[i][k]);
+        tm->lits_lo[i][l] = '\0';
+        tm->lens[i] = l;
+        if (l < tm->min_len) tm->min_len = l;
+
+        uint8_t bit = (uint8_t)(1U << i);
+        uint8_t b0 = (uint8_t)(ignore_case ? tm->lits_lo[i][0] : tm->lits[i][0]);
+        uint8_t b1 = (uint8_t)(ignore_case ? tm->lits_lo[i][1] : tm->lits[i][1]);
+        tm->lo_mask0[b0 & 0x0F] |= bit;
+        tm->hi_mask0[b0 >> 4]   |= bit;
+        tm->lo_mask1[b1 & 0x0F] |= bit;
+        tm->hi_mask1[b1 >> 4]   |= bit;
+        if (ignore_case) {
+            if (b0 >= 'a' && b0 <= 'z') {
+                uint8_t u0 = b0 - 32;
+                tm->lo_mask0[u0 & 0x0F] |= bit;
+                tm->hi_mask0[u0 >> 4]   |= bit;
+            }
+            if (b1 >= 'a' && b1 <= 'z') {
+                uint8_t u1 = b1 - 32;
+                tm->lo_mask1[u1 & 0x0F] |= bit;
+                tm->hi_mask1[u1 >> 4]   |= bit;
+            }
+        }
+    }
+    tm->valid = true;
+}
+
+static inline bool teddy_verify_at(const TeddyMatcher *tm, const uint8_t *buf, size_t len,
+                                   size_t pos, uint8_t cand_mask, bool whole_word,
+                                   size_t *mlen_out) {
+    while (cand_mask) {
+        int b = __builtin_ctz((unsigned)cand_mask);
+        cand_mask &= (uint8_t)(cand_mask - 1);
+        size_t l = tm->lens[b];
+        if (pos + l > len) continue;
+        bool eq = true;
+        if (!tm->ignore_case) {
+            eq = (memcmp(buf + pos, tm->lits[b], l) == 0);
+        } else {
+            for (size_t k = 0; k < l; k++) {
+                if (ascii_lower(buf[pos + k]) != (uint8_t)tm->lits_lo[b][k]) { eq = false; break; }
+            }
+        }
+        if (eq) {
+            if (whole_word) {
+                bool lok = (pos == 0) || !is_word_char(buf[pos - 1]);
+                bool rok = (pos + l >= len) || !is_word_char(buf[pos + l]);
+                if (!lok || !rok) continue;
+            }
+            if (mlen_out) *mlen_out = l;
+            return true;
+        }
+    }
+    return false;
+}
+
+const uint8_t *blitz_teddy_find(const TeddyMatcher *tm, const uint8_t *buf, size_t len,
+                                bool whole_word, size_t *match_len_out) {
+    if (!tm->valid || len < tm->min_len) return NULL;
+    size_t i = 0;
+#ifdef __AVX2__
+    const __m256i vlo0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tm->lo_mask0));
+    const __m256i vhi0 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tm->hi_mask0));
+    const __m256i vlo1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tm->lo_mask1));
+    const __m256i vhi1 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)tm->hi_mask1));
+    const __m256i vnib = _mm256_set1_epi8(0x0F);
+    const __m256i vzero = _mm256_setzero_si256();
+
+    while (i + 33 <= len) {
+        __m256i b0 = _mm256_loadu_si256((const __m256i *)(buf + i));
+        __m256i b1 = _mm256_loadu_si256((const __m256i *)(buf + i + 1));
+        __m256i m0 = _mm256_and_si256(
+            _mm256_shuffle_epi8(vlo0, _mm256_and_si256(b0, vnib)),
+            _mm256_shuffle_epi8(vhi0, _mm256_and_si256(_mm256_srli_epi16(b0, 4), vnib)));
+        __m256i m1 = _mm256_and_si256(
+            _mm256_shuffle_epi8(vlo1, _mm256_and_si256(b1, vnib)),
+            _mm256_shuffle_epi8(vhi1, _mm256_and_si256(_mm256_srli_epi16(b1, 4), vnib)));
+        __m256i hit = _mm256_and_si256(m0, m1);
+        __m256i isz = _mm256_cmpeq_epi8(hit, vzero);
+        uint32_t mask = ~(uint32_t)_mm256_movemask_epi8(isz);
+        if (mask) {
+            uint8_t cands[32];
+            _mm256_storeu_si256((__m256i *)cands, hit);
+            while (mask) {
+                uint32_t off = (uint32_t)__builtin_ctz(mask);
+                if (teddy_verify_at(tm, buf, len, i + off, cands[off], whole_word, match_len_out)) {
+                    return buf + i + off;
+                }
+                mask &= mask - 1;
+            }
+        }
+        i += 32;
+    }
+#endif
+    for (; i + tm->min_len <= len; i++) {
+        uint8_t c0 = buf[i], c1 = buf[i + 1];
+        uint8_t m = (tm->lo_mask0[c0 & 0x0F] & tm->hi_mask0[c0 >> 4]) &
+                    (tm->lo_mask1[c1 & 0x0F] & tm->hi_mask1[c1 >> 4]);
+        if (m && teddy_verify_at(tm, buf, len, i, m, whole_word, match_len_out)) {
+            return buf + i;
+        }
+    }
+    return NULL;
+}
+
+/* =========================================================================
  * PCRE-to-POSIX-ERE fallback converter & Literal Branch Extractor
  * ========================================================================= */
 static char *pcre_to_ere(const char *pat, bool whole_word) {
@@ -616,25 +832,30 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
     bool in_cls = false;
     size_t start = 0;
     bool all_branches_have_lits = true;
+    bool all_branches_pure_lit = true;
     int nb = 0;
 
     for (size_t i = 0; i <= len; i++) {
         char c = (i < len) ? pat[i] : '|';
-        if (i < len && c == '\\') { i++; continue; }
+        if (i < len && c == '\\') { all_branches_pure_lit = false; i++; continue; }
         if (i < len && in_cls) {
             if (c == ']') in_cls = false;
             continue;
         }
-        if (i < len && c == '[') { in_cls = true; continue; }
-        if (i < len && c == '(') { depth++; continue; }
-        if (i < len && c == ')') { if (depth > 0) depth--; continue; }
+        if (i < len && c == '[') { in_cls = true; all_branches_pure_lit = false; continue; }
+        if (i < len && c == '(') { depth++; all_branches_pure_lit = false; continue; }
+        if (i < len && c == ')') { if (depth > 0) depth--; all_branches_pure_lit = false; continue; }
+        if (i < len && c != '|' && is_regex_meta(c)) all_branches_pure_lit = false;
 
         if ((i == len || (c == '|' && depth == 0))) {
             if (nb >= MAX_LIT_BRANCHES) {
                 all_branches_have_lits = false;
+                all_branches_pure_lit = false;
                 break;
             }
-            extract_branch_lits(pat + start, i - start, &p->branches[nb]);
+            size_t blen = i - start;
+            if (blen < 2 || blen >= MAX_LIT_LEN) all_branches_pure_lit = false;
+            extract_branch_lits(pat + start, blen, &p->branches[nb]);
             if (p->branches[nb].count == 0) {
                 all_branches_have_lits = false;
             }
@@ -644,8 +865,19 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
     }
     p->num_branches = all_branches_have_lits ? nb : 0;
 
-    /* Try our zero-alloc Thompson NFA bytecode compiler FIRST (~0.5us!) */
+    /* Pure literal alternation (e.g. TODO|FIXME, pushGate|BM25): use AVX2 Teddy! */
+    if (all_branches_pure_lit && nb >= 2 && nb <= MAX_LIT_BRANCHES) {
+        teddy_compile(&p->teddy, p->branches, nb, ignore_case);
+        if (p->teddy.valid) {
+            p->is_lit_alt = true;
+            return true;
+        }
+    }
+
+    /* Try our zero-alloc Thompson NFA bytecode compiler + 256-state Lazy DFA FIRST! */
     if (fast_regex_compile(&p->fre, pat, ignore_case, whole_word)) {
+        p->fre.dfa = lazy_dfa_create(&p->fre);
+        p->fre.dfa_eligible = (p->fre.dfa != NULL);
         return true;
     }
 
@@ -661,6 +893,10 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
 }
 
 void blitz_pattern_free(BlitzPattern *p) {
+    if (p->fre.dfa) {
+        free(p->fre.dfa);
+        p->fre.dfa = NULL;
+    }
     if (p->compiled) {
         regfree(&p->re);
         p->compiled = false;
@@ -692,7 +928,23 @@ int blitz_pattern_match_line(const BlitzPattern *p, const char *line, size_t len
         return -1;
     }
 
+    if (p->is_lit_alt && p->teddy.valid) {
+        size_t ml = 0;
+        const uint8_t *hit = blitz_teddy_find(&p->teddy, (const uint8_t *)line, len, p->whole_word, &ml);
+        if (!hit) return -1;
+        if (match_len_out) *match_len_out = (int)ml;
+        return (int)(hit - (const uint8_t *)line);
+    }
+
     if (p->fre.valid) {
+        if (p->fre.dfa_eligible && p->fre.dfa && !p->fre.dfa->overflowed) {
+            int d = lazy_dfa_match_line(&p->fre, line, len);
+            if (d == -1) return -1;
+            if (d >= 0) {
+                if (match_len_out) *match_len_out = 1;
+                return d;
+            }
+        }
         return fast_regex_match_line(&p->fre, line, len, match_len_out);
     }
 

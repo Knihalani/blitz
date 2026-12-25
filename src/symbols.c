@@ -223,6 +223,7 @@ uint32_t blitz_extract_symbols(const uint8_t *buf, size_t len, uint8_t lang,
             }
         } else if (lang == LANG_TS || lang == LANG_JS) {
             const uint8_t *q = p;
+            if (kw_match(q, end, "import", 6)) continue;
             for (int iter = 0; iter < 4; iter++) {
                 if (kw_match(q, end, "export", 6)) q = skip_ws(q + 6, end);
                 else if (kw_match(q, end, "default", 7)) q = skip_ws(q + 7, end);
@@ -234,7 +235,20 @@ uint32_t blitz_extract_symbols(const uint8_t *buf, size_t len, uint8_t lang,
             if (kw_match(q, end, "function", 8)) { q = skip_ws(q + 8, end); if (q < end && *q == '*') q = skip_ws(q + 1, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_FN; }
             else if (kw_match(q, end, "class", 5)) { q = skip_ws(q + 5, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_CLASS; }
             else if (kw_match(q, end, "interface", 9)) { q = skip_ws(q + 9, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_TRAIT; }
-            else if (kw_match(q, end, "type", 4)) { q = skip_ws(q + 4, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_TYPE; }
+            else if (kw_match(q, end, "type", 4)) {
+                const uint8_t *r = skip_ws(q + 4, end);
+                char tmp[96];
+                uint16_t tl = read_ident(r, end, tmp, sizeof(tmp));
+                if (tl > 0) {
+                    const uint8_t *after = skip_ws(r + tl, end);
+                    /* Require `type Foo =` or `type Foo<...>` — never match `import { type Foo,`! */
+                    if (after < end && (*after == '=' || *after == '<')) {
+                        memcpy(name, tmp, tl + 1);
+                        nlen = tl;
+                        kind = SYM_TYPE;
+                    }
+                }
+            }
             else if (kw_match(q, end, "enum", 4)) { q = skip_ws(q + 4, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_ENUM; }
             else if (indent == 0 && (kw_match(q, end, "const", 5) || kw_match(q, end, "let", 3))) {
                 const uint8_t *r = skip_ws(q + (q[0] == 'c' ? 5 : 3), end);

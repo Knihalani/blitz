@@ -515,6 +515,47 @@ static int cmp_tri_pair(const void *a, const void *b) {
     return 0;
 }
 
+/* O(N) 2-pass 12-bit LSD radix sort for TriPair (stable -> preserves monotonic cid!) */
+static void radix_sort_tri_pairs(TriPair *a, size_t n) {
+    if (n <= 64) { qsort(a, n, sizeof(TriPair), cmp_tri_pair); return; }
+    TriPair *tmp = (TriPair *)malloc(n * sizeof(TriPair));
+    if (!tmp) { qsort(a, n, sizeof(TriPair), cmp_tri_pair); return; }
+    static uint32_t cnt[4096];
+    /* Pass 0: bits 0..11 */
+    memset(cnt, 0, sizeof(cnt));
+    for (size_t i = 0; i < n; i++) cnt[a[i].tri & 0xFFFU]++;
+    uint32_t sum = 0;
+    for (size_t b = 0; b < 4096; b++) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+    for (size_t i = 0; i < n; i++) tmp[cnt[a[i].tri & 0xFFFU]++] = a[i];
+    /* Pass 1: bits 12..23 */
+    memset(cnt, 0, sizeof(cnt));
+    for (size_t i = 0; i < n; i++) cnt[(tmp[i].tri >> 12) & 0xFFFU]++;
+    sum = 0;
+    for (size_t b = 0; b < 4096; b++) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+    for (size_t i = 0; i < n; i++) a[cnt[(tmp[i].tri >> 12) & 0xFFFU]++] = tmp[i];
+    free(tmp);
+}
+
+/* O(N) 6-pass 11-bit LSD radix sort for IdentPair (L1-resident 8KB histogram, stable!) */
+static void radix_sort_ident_pairs(IdentPair *a, size_t n) {
+    if (n <= 64) { qsort(a, n, sizeof(IdentPair), cmp_ident_pair); return; }
+    IdentPair *tmp = (IdentPair *)malloc(n * sizeof(IdentPair));
+    if (!tmp) { qsort(a, n, sizeof(IdentPair), cmp_ident_pair); return; }
+    uint32_t cnt[2048];
+    IdentPair *src = a, *dst = tmp;
+    for (int pass = 0; pass < 6; pass++) {
+        int shift = pass * 11;
+        memset(cnt, 0, sizeof(cnt));
+        for (size_t i = 0; i < n; i++) cnt[(src[i].hash >> shift) & 0x7FFU]++;
+        uint32_t sum = 0;
+        for (size_t b = 0; b < 2048; b++) { uint32_t c = cnt[b]; cnt[b] = sum; sum += c; }
+        for (size_t i = 0; i < n; i++) dst[cnt[(src[i].hash >> shift) & 0x7FFU]++] = src[i];
+        IdentPair *sw = src; src = dst; dst = sw;
+    }
+    /* 6 passes (even) -> result is already back in `a`! */
+    free(tmp);
+}
+
 static int cmp_sym_by_hash(const void *a, const void *b) {
     const SymEntry *sa = (const SymEntry *)a;
     const SymEntry *sb = (const SymEntry *)b;
@@ -621,8 +662,8 @@ bool blitz_build_index(const char *root, bool quiet) {
         free(bf->chunks);
         bf->chunks = NULL;
     }
-    if (pi > 1) qsort(pairs, pi, sizeof(TriPair), cmp_tri_pair);
-    if (ipi > 1) qsort(ipairs, ipi, sizeof(IdentPair), cmp_ident_pair);
+    if (pi > 1) radix_sort_tri_pairs(pairs, pi);
+    if (ipi > 1) radix_sort_ident_pairs(ipairs, ipi);
 
     /* Build O(1) IdentSlot hash table + delta-varint chunk postings + file_df */
     uint32_t distinct_idents = 0;
@@ -1011,6 +1052,11 @@ static bool map_base_index(BlitzIndex *idx) {
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
     close(fd);
     if (m == MAP_FAILED) return false;
+#ifdef MADV_HUGEPAGE
+    if ((size_t)st.st_size >= (2U << 20)) {
+        (void)madvise(m, (size_t)st.st_size, MADV_HUGEPAGE);
+    }
+#endif
 
     const BlitzHeader *h = (const BlitzHeader *)m;
     if (h->magic != BLITZ_MAGIC || h->version != BLITZ_VERSION || h->file_size != (uint64_t)st.st_size) {

@@ -11,5 +11,6 @@ int cmd_g(int argc, char **argv);
 int cmd_j(int argc, char **argv);
 int cmd_t(int argc, char **argv);
 int cmd_e(int argc, char **argv);
+int cmd_q_bm25f(const char *query, const char *dir_prefix, int max_files, int token_budget);
 
 #endif /* BLITZ_CMDS_H */
