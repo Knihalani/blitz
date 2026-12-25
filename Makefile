@@ -32,8 +32,9 @@ install: all
 	cp -f bin/blitz $(HOME)/.local/bin/blitz
 	cp -f bin/libblitz.so $(HOME)/.local/lib/blitz/libblitz.so
 	@for c in $(CMDS); do ln -sf blitz $(HOME)/.local/bin/$$c; done
+	@echo "enable -f $(HOME)/.local/lib/blitz/libblitz.so $(CMDS)" > $(HOME)/.local/lib/blitz/env.sh
 	@echo "Installed to $(HOME)/.local/bin and $(HOME)/.local/lib/blitz/libblitz.so"
-	@echo "For zero-fork in-process builtins in bash, add to ~/.bashrc:"
+	@echo "For zero-fork builtins, set BASH_ENV=$(HOME)/.local/lib/blitz/env.sh or run:"
 	@echo "  enable -f $(HOME)/.local/lib/blitz/libblitz.so $(CMDS)"
 
 clean:

@@ -192,6 +192,7 @@ typedef struct {
     uint32_t  num_trigrams;
     uint64_t *idents;
     uint32_t  num_idents;
+    uint64_t  upper_bloom;
 } BuildChunk;
 
 typedef struct {
@@ -398,9 +399,11 @@ static void *build_worker(void *arg) {
                 bc->num_lines = ln - start_ln;
                 bc->trigrams = NULL;
                 bc->num_trigrams = 0;
+                bc->upper_bloom = 0;
 
                 if (clen >= 3) {
                     const uint8_t *cbuf = buf + start_off;
+                    bc->upper_bloom = blitz_upper_bloom_bits(cbuf, clen);
                     uint8_t c0 = ascii_lower(cbuf[0]);
                     uint8_t c1 = ascii_lower(cbuf[1]);
                     uint32_t ntri = 0;
@@ -644,6 +647,7 @@ bool blitz_build_index(const char *root, bool quiet) {
             chunk_entries[cid].byte_len = bc->byte_len;
             chunk_entries[cid].first_line = bc->first_line;
             chunk_entries[cid].num_lines = bc->num_lines;
+            chunk_entries[cid].upper_bloom = bc->upper_bloom;
             for (uint32_t k = 0; k < bc->num_trigrams; k++) {
                 pairs[pi].tri = bc->trigrams[k];
                 pairs[pi].fid = cid;

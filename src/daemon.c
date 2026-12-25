@@ -484,9 +484,9 @@ void blitz_spawn_daemon(const char *root, uint64_t root_hash) {
     int status = 0;
     waitpid(pid, &status, 0);
 
-    /* Wait briefly (up to 150ms) for daemon socket to come online */
-    for (int i = 0; i < 30; i++) {
+    /* Wait briefly (up to 15ms) for daemon socket to come online (1ms poll!) */
+    for (int i = 0; i < 15; i++) {
         if (blitz_daemon_alive(root_hash)) break;
-        usleep(5000);
+        usleep(1000);
     }
 }

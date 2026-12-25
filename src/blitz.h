@@ -7,8 +7,8 @@
 #include <string.h>
 #include <unistd.h>
 
-#define BLITZ_MAGIC   0x335A4C42U /* "BLZ3" */
-#define BLITZ_VERSION 3U
+#define BLITZ_MAGIC   0x355A4C42U /* "BLZ5" */
+#define BLITZ_VERSION 5U
 #define DELTA_MAGIC   0x31544C44U /* "DLT1" */
 
 /* Alignment helper */
@@ -147,7 +147,21 @@ typedef struct {
     uint32_t byte_len;   /* byte length of chunk */
     uint32_t first_line; /* 0-based first line number in chunk */
     uint32_t num_lines;  /* number of lines in this chunk */
-} ChunkEntry; /* 20 bytes */
+    uint64_t upper_bloom;/* 64-bit Bloom filter of 3-byte windows with >=1 ASCII uppercase byte */
+} ChunkEntry; /* 32 bytes */
+
+static inline uint64_t blitz_upper_bloom_bits(const uint8_t *s, size_t len) {
+    uint64_t m = 0;
+    if (len < 3) return 0;
+    for (size_t i = 0; i + 2 < len; i++) {
+        uint8_t a = s[i], b = s[i + 1], c = s[i + 2];
+        if ((a >= 'A' && a <= 'Z') || (b >= 'A' && b <= 'Z') || (c >= 'A' && c <= 'Z')) {
+            uint32_t h = (((uint32_t)a * 31U) + (uint32_t)b) * 31U + (uint32_t)c;
+            m |= (1ULL << (h & 63U));
+        }
+    }
+    return m;
+}
 
 /* 16-byte trigram hash slot: 4 slots per 64-byte cache line!
  * tag: 0=empty, 1..3=inline chunk IDs, 254=raw bitset, 255=delta-varint */

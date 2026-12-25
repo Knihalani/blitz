@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <limits.h>
@@ -142,6 +143,27 @@ static uint32_t scan_chunk_hits(const uint8_t *file_buf, const uint32_t *file_li
                                 LineHit *hits, uint32_t max_hits) {
     uint32_t nhits = 0;
     if (ch->num_lines == 0 || ch->byte_len == 0) return 0;
+
+    /* 1-cycle 64-bit uppercase trigram Bloom rejection for case-sensitive queries!
+     * Eliminates false-positive chunks (e.g. `TODO` matching `method`/`proto`) before touching arena! */
+    if (!pat->ignore_case && ch->upper_bloom != UINT64_MAX) {
+        if (pat->is_literal && pat->raw_lit_len >= 3) {
+            uint64_t req = blitz_upper_bloom_bits((const uint8_t *)pat->raw_lit, pat->raw_lit_len);
+            if (req && (ch->upper_bloom & req) != req) return 0;
+        } else if (!pat->is_literal && pat->num_branches > 0) {
+            bool any_branch_ok = false;
+            for (int b = 0; b < pat->num_branches; b++) {
+                uint64_t req = 0;
+                for (int l = 0; l < pat->branches[b].count; l++) {
+                    if (pat->branches[b].lens[l] >= 3)
+                        req |= blitz_upper_bloom_bits((const uint8_t *)pat->branches[b].lits[l],
+                                                      pat->branches[b].lens[l]);
+                }
+                if (!req || (ch->upper_bloom & req) == req) { any_branch_ok = true; break; }
+            }
+            if (!any_branch_ok) return 0;
+        }
+    }
 
     const uint8_t *cbuf = file_buf + ch->byte_off;
     uint32_t csize = ch->byte_len;
@@ -824,8 +846,43 @@ static int cmd_f(int argc, char **argv) {
         }
     }
 
+    /* Smart f <dir>: if single arg is an existing directory, treat as dir! */
+    if (pat && !dir) {
+        struct stat pst;
+        if (stat(pat, &pst) == 0 && S_ISDIR(pst.st_mode)) {
+            dir = pat;
+            pat = NULL;
+        }
+    }
+
+    /* Direct opendir fallback if dir is an absolute path outside repo root */
     char root[PATH_MAX];
-    if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+    bool has_root = blitz_find_root(NULL, root, sizeof(root));
+    if (dir && dir[0] == '/' && (!has_root || strncmp(dir, root, strlen(root)) != 0)) {
+        DIR *dp = opendir(dir);
+        if (!dp) return 1;
+        OutBuf ob;
+        out_init(&ob, 1);
+        uint64_t matched = 0;
+        struct dirent *de;
+        while ((de = readdir(dp)) != NULL) {
+            if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) continue;
+            if (pat && !strstr(de->d_name, pat)) continue;
+            matched++;
+            if (!count_only) {
+                out_str(&ob, dir);
+                if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
+                out_str(&ob, de->d_name);
+                out_char(&ob, '\n');
+            }
+        }
+        closedir(dp);
+        if (count_only) { out_u64(&ob, matched); out_char(&ob, '\n'); }
+        out_flush(&ob);
+        return matched > 0 ? 0 : 1;
+    }
+
+    if (!has_root) return 2;
     BlitzIndex *idx = blitz_get_index(root, true);
     if (!idx) return 2;
 
@@ -1626,6 +1683,9 @@ static int cmd_n(int argc, char **argv) {
     const char *terms_arg = NULL;
     const char *target = NULL;
 
+    const char *files_argv[256];
+    int n_files_arg = 0;
+
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] == '-' && a[1] != '\0') {
@@ -1634,14 +1694,84 @@ static int cmd_n(int argc, char **argv) {
                 else if (a[j] == 'c') counts_only = true;
             }
         } else if (!terms_arg) terms_arg = a;
-        else if (!target) target = a;
+        else if (n_files_arg < 256) files_argv[n_files_arg++] = a;
     }
 
     if (!terms_arg) {
-        const char *u = "usage: n [-ic] term1,term2,... [PATH]\n";
+        const char *u = "usage: n [-ic] term1,term2,... [PATH|FILE...]\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
+
+    /* Direct-file AVX2 multi-literal counter when explicit files are passed */
+    if (n_files_arg > 0) {
+        struct stat fst;
+        if (stat(files_argv[0], &fst) == 0 && S_ISREG(fst.st_mode)) {
+            char *tlist[32];
+            size_t tlens[32];
+            uint64_t tcnt[32] = {0};
+            uint64_t tf[32] = {0};
+            int nt = 0;
+            char *copy = strdup(terms_arg);
+            for (char *p = copy; p && *p && nt < 32; ) {
+                char *c = strchr(p, ',');
+                if (c) *c = '\0';
+                if (*p) { tlist[nt] = p; tlens[nt] = strlen(p); nt++; }
+                p = c ? c + 1 : NULL;
+            }
+            for (int fi = 0; fi < n_files_arg; fi++) {
+                int fd = open(files_argv[fi], O_RDONLY);
+                if (fd < 0) continue;
+                struct stat st;
+                if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); continue; }
+                size_t sz = (size_t)st.st_size;
+                uint8_t *buf = (uint8_t *)malloc(sz + 64);
+                size_t got = 0;
+                while (got < sz) {
+                    ssize_t r = read(fd, buf + got, sz - got);
+                    if (r <= 0) break;
+                    got += (size_t)r;
+                }
+                close(fd);
+                memset(buf + got, 0, 64);
+                for (int ti = 0; ti < nt; ti++) {
+                    uint8_t lo_pat[256];
+                    if (ignore_case && tlens[ti] < sizeof(lo_pat)) {
+                        for (size_t k = 0; k < tlens[ti]; k++) lo_pat[k] = ascii_lower((uint8_t)tlist[ti][k]);
+                    }
+                    uint64_t fhits = 0;
+                    size_t pos = 0;
+                    while (pos < got) {
+                        const uint8_t *nl = (const uint8_t *)memchr(buf + pos, '\n', got - pos);
+                        size_t lend = nl ? (size_t)(nl - buf) : got;
+                        const uint8_t *m = ignore_case
+                            ? simd_memcasemem(buf + pos, lend - pos, lo_pat, tlens[ti])
+                            : simd_memmem(buf + pos, lend - pos, (const uint8_t *)tlist[ti], tlens[ti]);
+                        if (m) fhits++;
+                        pos = nl ? (lend + 1) : got;
+                    }
+                    if (fhits > 0) { tcnt[ti] += fhits; tf[ti]++; }
+                }
+                free(buf);
+            }
+            OutBuf ob;
+            out_init(&ob, 1);
+            int any = 0;
+            for (int ti = 0; ti < nt; ti++) {
+                if (tcnt[ti] > 0) any = 1;
+                out_str(&ob, tlist[ti]);
+                out_char(&ob, '\t');
+                out_u64(&ob, tcnt[ti]);
+                out_char(&ob, '\t');
+                out_u64(&ob, tf[ti]);
+                out_str(&ob, "f\n");
+            }
+            free(copy);
+            out_flush(&ob);
+            return any ? 0 : 1;
+        }
+    }
+    target = (n_files_arg > 0) ? files_argv[0] : NULL;
 
     char root[PATH_MAX];
     if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
@@ -1759,8 +1889,29 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
     uint32_t nentries = read_be32(buf + 8);
     if (ver != 2 && ver != 3) { munmap((void *)buf, sz); return false; }
 
-    /* Use our live in-RAM BLZ3 index + delta overlay to avoid lstat() on clean files! */
+    /* Use our live in-RAM BLZ5 index + delta overlay to avoid lstat() on clean files! */
     BlitzIndex *idx = blitz_get_index(root, true);
+
+    /* In-process zero-lstat cache for clean `.git/index`!
+     * When `.git/index` mtime is unchanged and inotify delta->count == 0,
+     * we already verified all tracked files in the previous call -> 0 lstat()s! */
+    static uint64_t s_git_root_hash = 0;
+    static uint64_t s_git_idx_mtime = 0;
+    static uint32_t s_git_idx_size  = 0;
+    static char     s_git_cached_out[16384];
+    static size_t   s_git_cached_len = 0;
+
+    uint64_t rh = blitz_hash64(root, strlen(root));
+    uint64_t idx_mt = ((uint64_t)st.st_mtim.tv_sec << 32) ^ (uint64_t)st.st_mtim.tv_nsec;
+    bool can_use_cache = (idx && idx->delta && idx->delta->count == 0 &&
+                          s_git_root_hash == rh && s_git_idx_mtime == idx_mt &&
+                          s_git_idx_size == (uint32_t)sz && s_git_cached_len > 0);
+    if (can_use_cache) {
+        munmap((void *)buf, sz);
+        out_bytes(ob, s_git_cached_out, s_git_cached_len);
+        return true;
+    }
+    size_t ob_start = ob->pos;
 
     /* Read branch name from .git/HEAD */
     char head_path[PATH_MAX + 32], head_buf[256];
@@ -1851,6 +2002,17 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
     }
 
     munmap((void *)buf, sz);
+    /* Cache output when inotify delta is empty and it fits in cache buffer */
+    if (idx && idx->delta && idx->delta->count == 0 && ob->pos > ob_start) {
+        size_t clen = ob->pos - ob_start;
+        if (clen < sizeof(s_git_cached_out)) {
+            memcpy(s_git_cached_out, ob->buf + ob_start, clen);
+            s_git_cached_len = clen;
+            s_git_root_hash = rh;
+            s_git_idx_mtime = idx_mt;
+            s_git_idx_size = (uint32_t)sz;
+        }
+    }
     return true;
 }
 
@@ -1912,10 +2074,15 @@ static int cmd_u(int argc, char **argv) {
  * Usage: b q foo :: f .c :: o src/main.c
  * ========================================================================= */
 static int cmd_b(int argc, char **argv) {
-    int rc = 0;
+    bool stop_on_err = false;
     int start = 1;
+    if (argc > 1 && strcmp(argv[1], "-e") == 0) {
+        stop_on_err = true;
+        start = 2;
+    }
+    int rc = 0;
     int step = 0;
-    for (int i = 1; i <= argc; i++) {
+    for (int i = start; i <= argc; i++) {
         if (i == argc || strcmp(argv[i], "::") == 0) {
             if (i > start) {
                 if (step > 0) (void)write(1, "---\n", 4);
@@ -1925,6 +2092,7 @@ static int cmd_b(int argc, char **argv) {
                 int r = blitz_dispatch(c, sub_argc, sub_argv);
                 if (r > rc) rc = r;
                 step++;
+                if (stop_on_err && r != 0) return r;
             }
             start = i + 1;
         }
@@ -1962,16 +2130,20 @@ static int cmd_z(int argc, char **argv) {
             "q [-iwFclS] [-C N] [-T tok] [-g glob] PAT [path] : instant indexed search\n"
             "f [-c1] [-e ext] [pat] [dir]  : directory-factored file finder\n"
             "v [-sdn] FILE[:L1-L2,...]     : view ranges (-s skeleton, -d dedent)\n"
+            "w [-d] [-m N] [dir]           : PageRank repo map (-d: 1-call workspace diag/perms/CRLF)\n"
+            "q [-iwflc] [-T tok] [-R] P [d]: indexed search (-R: BM25F NL, -T: token budget)\n"
+            "f [-d N] [-T tok] [pat] [dir] : fast files (smart dir auto-detect, -d collapse)\n"
+            "v [-s|-c|-D] file[:L1-L2|:Sym]: view range/symbol (-s skeleton, -c compact, -D @seen)\n"
             "o [-k kind] [path]            : symbol outline\n"
             "k [-b] SYMBOL [path]          : symbol defs (D) + refs (R)\n"
             "g [-i] SYMBOL|FILE            : call graph (<= callers, => callees; -i reverse imports)\n"
-            "n T1,T2,... [path]            : multi-term counts + 1 example each\n"
-            "j [-d N] FILE [dot.path]      : compact JSON schema / path query\n"
-            "e -s|-a OLD NEW FILE          : surgical in-place edit\n"
+            "n T1,T2,... [PATH|FILE...]    : multi-term counts (works on index OR direct log files)\n"
+            "j [-t k|-s c1,c2|-d N] FILE   : JSON/JSONL schema, value tally (-t), TOON table (-s)\n"
+            "e -s|-a [-c] [-t CMD] O N F   : atomic edit (-c syntax guard, -t run verify cmd)\n"
             "t CMD...                      : token-compressed test/build runner\n"
             "u [-L|-p]                     : compact git status/diff\n"
-            "b CMD1 :: CMD2 :: ...         : batch multiple commands in 1 tool call\n"
-            "Workflow: w -> k/g -> v -s -> v file:L1-L2 -> e -s -> t <tests> -> u\n";
+            "b [-e] CMD1 :: CMD2 :: ...    : batch commands (-e stop on error)\n"
+            "Workflow: w -d -> q/f/j -> v -c -> e -s -c -t <test> -> u\n";
         (void)write(1, p, strlen(p));
         return 0;
     }

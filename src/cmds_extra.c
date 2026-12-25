@@ -10,6 +10,7 @@
 #include <string.h>
 #include <ctype.h>
 #include <unistd.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -73,11 +74,87 @@ static uint32_t count_sym_defs(const BlitzIndex *idx, uint64_t hash) {
     return cnt ? cnt : 1;
 }
 
+/* 1-call workspace diagnostic orient bundle (`w -d`) */
+static int run_w_diagnose(const char *dir_arg) {
+    const char *dpath = (dir_arg && dir_arg[0]) ? dir_arg : ".";
+    DIR *dp = opendir(dpath);
+    if (!dp) return 1;
+    OutBuf ob;
+    out_init(&ob, 1);
+    out_str(&ob, "# diag ");
+    out_str(&ob, dpath);
+    out_char(&ob, '\n');
+
+    struct dirent *de;
+    int n_files = 0, n_dirs = 0;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) continue;
+        char fp[PATH_MAX];
+        snprintf(fp, sizeof(fp), "%s/%s", dpath, de->d_name);
+        struct stat st;
+        if (lstat(fp, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            n_dirs++;
+            if ((st.st_mode & 0777) == 0) {
+                out_str(&ob, "! dir "); out_str(&ob, de->d_name); out_str(&ob, "/ mode=000\n");
+            }
+            continue;
+        }
+        n_files++;
+        unsigned mode = (unsigned)(st.st_mode & 0777);
+        size_t nl = strlen(de->d_name);
+        bool is_sh = (nl >= 3 && memcmp(de->d_name + nl - 3, ".sh", 3) == 0);
+        char issues[128];
+        issues[0] = '\0';
+        if (is_sh) {
+            if (!(mode & 0111)) strcat(issues, "no+x,");
+            if (!(mode & 0444)) strcat(issues, "unreadable,");
+            int fd = open(fp, O_RDONLY);
+            if (fd >= 0) {
+                char hdr[256];
+                ssize_t r = read(fd, hdr, sizeof(hdr) - 1);
+                close(fd);
+                if (r > 0) {
+                    hdr[r] = '\0';
+                    if (memchr(hdr, '\r', (size_t)r)) strcat(issues, "CRLF,");
+                    if (r >= 2 && hdr[0] == '#' && hdr[1] == '!') {
+                        char *e = strpbrk(hdr + 2, "\r\n ");
+                        char interp[128];
+                        size_t il = e ? (size_t)(e - (hdr + 2)) : strlen(hdr + 2);
+                        if (il < sizeof(interp)) {
+                            memcpy(interp, hdr + 2, il); interp[il] = '\0';
+                            if (access(interp, X_OK) != 0) {
+                                strcat(issues, "bad_shebang:");
+                                strncat(issues, interp, sizeof(issues) - strlen(issues) - 2);
+                                strcat(issues, ",");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out_str(&ob, de->d_name);
+        out_str(&ob, " ("); out_u64(&ob, (uint64_t)st.st_size); out_str(&ob, "B");
+        if (issues[0]) {
+            size_t ilen = strlen(issues);
+            if (issues[ilen - 1] == ',') issues[ilen - 1] = '\0';
+            out_str(&ob, ", !"); out_str(&ob, issues);
+        }
+        out_str(&ob, ")\n");
+    }
+    closedir(dp);
+    out_str(&ob, "# "); out_u64(&ob, (uint64_t)n_files); out_str(&ob, "f ");
+    out_u64(&ob, (uint64_t)n_dirs); out_str(&ob, "d\n");
+    out_flush(&ob);
+    return 0;
+}
+
 int cmd_w(int argc, char **argv) {
     int max_files = 20;
     int max_syms_per_file = 6;
     int token_budget = 0;
     bool include_tests = false;
+    bool diag_mode = false;
     const char *dir = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -85,6 +162,7 @@ int cmd_w(int argc, char **argv) {
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'a') include_tests = true;
+                else if (a[j] == 'd') diag_mode = true;
                 else if (a[j] == 'm') { max_files = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "20")); break; }
                 else if (a[j] == 's') { max_syms_per_file = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "6")); break; }
                 else if (a[j] == 'T') { token_budget = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "500")); break; }
@@ -93,6 +171,7 @@ int cmd_w(int argc, char **argv) {
             dir = a;
         }
     }
+    if (diag_mode) return run_w_diagnose(dir);
 
     char root[PATH_MAX];
     if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
@@ -596,19 +675,57 @@ static void j_summarize(JParse *jp, OutBuf *ob, int depth, int max_depth) {
     out_bytes(ob, jp->s + st, jp->pos - st);
 }
 
+/* Extract raw value of `"key": <val>` inside a JSON object slice `[os, oe)` */
+static bool j_extract_obj_field(const char *s, size_t os, size_t oe, const char *key,
+                                char *out, size_t cap) {
+    size_t klen = strlen(key);
+    JParse jp = { .s = s, .len = oe, .pos = os };
+    j_ws(&jp);
+    if (jp.pos >= jp.len || jp.s[jp.pos] != '{') return false;
+    jp.pos++;
+    while (jp.pos < jp.len && jp.s[jp.pos] != '}') {
+        j_ws(&jp);
+        if (jp.pos >= jp.len || jp.s[jp.pos] != '"') break;
+        size_t ks = jp.pos + 1;
+        j_skip_str(&jp);
+        size_t ke = jp.pos - 1;
+        j_ws(&jp);
+        if (jp.pos < jp.len && jp.s[jp.pos] == ':') jp.pos++;
+        j_ws(&jp);
+        size_t vs = jp.pos;
+        j_skip_val(&jp);
+        size_t ve = jp.pos;
+        if (ke - ks == klen && memcmp(jp.s + ks, key, klen) == 0) {
+            if (ve > vs + 1 && jp.s[vs] == '"' && jp.s[ve - 1] == '"') { vs++; ve--; }
+            size_t l = ve - vs;
+            if (l >= cap) l = cap - 1;
+            memcpy(out, jp.s + vs, l);
+            out[l] = '\0';
+            return true;
+        }
+        j_ws(&jp);
+        if (jp.pos < jp.len && jp.s[jp.pos] == ',') jp.pos++;
+    }
+    return false;
+}
+
 int cmd_j(int argc, char **argv) {
-    int max_depth = 2;
+    int max_depth = 2, max_rows = 5;
+    const char *tally_key = NULL;
+    const char *cols_arg = NULL;
     const char *fpath = NULL;
     const char *qpath = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (a[0] == '-' && a[1] == 'd') {
-            max_depth = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "2"));
-        } else if (!fpath) fpath = a;
+        if (a[0] == '-' && a[1] == 'd') max_depth = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "2"));
+        else if (a[0] == '-' && a[1] == 'm') max_rows = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "5"));
+        else if (a[0] == '-' && a[1] == 't') tally_key = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
+        else if (a[0] == '-' && a[1] == 's') cols_arg = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
+        else if (!fpath) fpath = a;
         else if (!qpath) qpath = a;
     }
     if (!fpath) {
-        const char *u = "usage: j [-d depth] <file.json> [dot.path]\n";
+        const char *u = "usage: j [-d N] [-t key] [-s k1,k2] [-m N] <file.json|jsonl> [dot.path]\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -627,6 +744,90 @@ int cmd_j(int argc, char **argv) {
     }
     close(fd);
     buf[got] = '\0';
+
+    /* Fast value-tally (`j -t key FILE`) and TOON column projection (`j -s k1,k2 FILE`) for JSON arrays & JSONL! */
+    if (tally_key || cols_arg) {
+        JParse jp = { .s = buf, .len = got, .pos = 0 };
+        j_ws(&jp);
+        bool is_arr = (jp.pos < jp.len && jp.s[jp.pos] == '[');
+        if (is_arr) jp.pos++;
+
+        OutBuf ob;
+        out_init(&ob, 1);
+
+        if (tally_key) {
+            char vals[64][64];
+            uint64_t cnts[64] = {0};
+            int nv = 0;
+            uint64_t total = 0;
+            while (jp.pos < jp.len) {
+                j_ws(&jp);
+                if (is_arr && jp.s[jp.pos] == ']') break;
+                if (jp.s[jp.pos] != '{') { j_skip_val(&jp); }
+                else {
+                    size_t os = jp.pos;
+                    j_skip_val(&jp);
+                    size_t oe = jp.pos;
+                    total++;
+                    char v[64];
+                    if (j_extract_obj_field(buf, os, oe, tally_key, v, sizeof(v))) {
+                        int idx_v = -1;
+                        for (int k = 0; k < nv; k++) if (strcmp(vals[k], v) == 0) { idx_v = k; break; }
+                        if (idx_v >= 0) cnts[idx_v]++;
+                        else if (nv < 64) { strcpy(vals[nv], v); cnts[nv] = 1; nv++; }
+                    }
+                }
+                j_ws(&jp);
+                if (is_arr && jp.pos < jp.len && jp.s[jp.pos] == ',') jp.pos++;
+            }
+            out_str(&ob, tally_key); out_str(&ob, " ("); out_u64(&ob, total); out_str(&ob, " rows): ");
+            for (int k = 0; k < nv; k++) {
+                if (k > 0) out_str(&ob, ", ");
+                out_str(&ob, vals[k]); out_char(&ob, '='); out_u64(&ob, cnts[k]);
+            }
+            out_char(&ob, '\n');
+            out_flush(&ob);
+            free(buf);
+            return 0;
+        }
+
+        /* TOON tabular sample (`j -s col1,col2 FILE [-m N]`) */
+        char *ccopy = strdup(cols_arg);
+        char *cols[16];
+        int nc = 0;
+        for (char *p = ccopy; p && *p && nc < 16; ) {
+            char *cm = strchr(p, ',');
+            if (cm) *cm = '\0';
+            if (*p) cols[nc++] = p;
+            p = cm ? cm + 1 : NULL;
+        }
+        out_str(&ob, cols_arg); out_char(&ob, '\n');
+        int rows = 0;
+        while (jp.pos < jp.len && rows < max_rows) {
+            j_ws(&jp);
+            if (is_arr && jp.s[jp.pos] == ']') break;
+            if (jp.s[jp.pos] != '{') { j_skip_val(&jp); }
+            else {
+                size_t os = jp.pos;
+                j_skip_val(&jp);
+                size_t oe = jp.pos;
+                for (int c = 0; c < nc; c++) {
+                    if (c > 0) out_char(&ob, '\t');
+                    char v[128];
+                    if (j_extract_obj_field(buf, os, oe, cols[c], v, sizeof(v))) out_str(&ob, v);
+                    else out_char(&ob, '-');
+                }
+                out_char(&ob, '\n');
+                rows++;
+            }
+            j_ws(&jp);
+            if (is_arr && jp.pos < jp.len && jp.s[jp.pos] == ',') jp.pos++;
+        }
+        free(ccopy);
+        out_flush(&ob);
+        free(buf);
+        return 0;
+    }
 
     JParse jp = { .s = buf, .len = got, .pos = 0 };
     if (qpath) {
@@ -953,20 +1154,21 @@ static bool check_bracket_delta(const char *old_s, size_t ol, const char *new_s,
 
 int cmd_e(int argc, char **argv) {
     bool sub_mode = false, replace_all = false, syntax_check = false;
-    const char *old_s = NULL, *new_s = NULL, *fpath = NULL;
+    const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-s") == 0) { sub_mode = true; }
         else if (strcmp(a, "-a") == 0) { sub_mode = true; replace_all = true; }
         else if (strcmp(a, "-c") == 0 || strcmp(a, "--check") == 0) { syntax_check = true; }
+        else if (strcmp(a, "-t") == 0 && i + 1 < argc) { test_cmd = argv[++i]; }
         else if (sub_mode && !old_s) old_s = a;
         else if (sub_mode && !new_s) new_s = a;
         else if (!fpath) fpath = a;
     }
 
     if (!sub_mode || !old_s || !new_s || !fpath) {
-        const char *u = "usage: e -s|-a [-c] <old> <new> <file>\n";
+        const char *u = "usage: e -s|-a [-c] [-t TEST_CMD] <old> <new> <file>\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -1052,5 +1254,15 @@ int cmd_e(int argc, char **argv) {
     out_u64(&ob, (uint64_t)count);
     out_str(&ob, "x)\n");
     out_flush(&ob);
+
+    /* Compound `-t "<test_cmd>"`: run verification immediately in the same turn! */
+    if (test_cmd && test_cmd[0]) {
+        char *targv[4];
+        targv[0] = "t";
+        targv[1] = "sh";
+        targv[2] = "-c";
+        targv[3] = (char *)test_cmd;
+        return cmd_t(4, targv);
+    }
     return 0;
 }
