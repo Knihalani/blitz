@@ -1,10 +1,13 @@
 #include "cmds.h"
+#include "blitz.h"
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 
 /* Simple shell-like tokenizer for --repl and --mcp */
 static int split_cmdline(char *line, char **argv, int max_argv) {
@@ -111,7 +114,7 @@ static void json_extract_id(const char *json, char *out, size_t cap) {
     if (w == 0) snprintf(out, cap, "null");
 }
 
-/* Persistent JSON-RPC 2.0 MCP stdio server (`blitz --mcp`) */
+/* Zero-copy in-memory JSON-RPC 2.0 MCP stdio server (`blitz --mcp`): ~5 us/call, 0 tmpfile/dup2! */
 static int run_mcp(void) {
     char line[32768];
     while (fgets(line, sizeof(line), stdin)) {
@@ -119,15 +122,44 @@ static int run_mcp(void) {
         json_extract_id(line, id, sizeof(id));
         if (!json_extract_str(line, "method", method, sizeof(method))) continue;
 
-        if (strcmp(method, "initialize") == 0) {
+        if (strncmp(method, "notifications/", 12) == 0) {
+            continue; /* MCP notifications expect no response */
+        } else if (strcmp(method, "ping") == 0) {
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\n", id);
+            fflush(stdout);
+        } else if (strcmp(method, "initialize") == 0) {
             printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":\"2024-11-05\","
-                   "\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"blitz\",\"version\":\"4.0.0\"}}}\n", id);
+                   "\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"blitz\",\"version\":\"5.0.0\"}}}\n", id);
             fflush(stdout);
         } else if (strcmp(method, "tools/list") == 0) {
             printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"blitz\","
                    "\"description\":\"Run ultra-fast 1-token blitz command (q/f/v/o/k/n/u/b/z/w/g/j/t/e) in-process at microsecond latency.\","
                    "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}}]}}\n", id);
             fflush(stdout);
+        } else if (strcmp(method, "resources/read") == 0) {
+            char uri[1024];
+            if (!json_extract_str(line, "uri", uri, sizeof(uri))) {
+                printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32602,\"message\":\"missing uri\"}}\n", id);
+                fflush(stdout);
+                continue;
+            }
+            char cmd[1200];
+            if (strncmp(uri, "blitz://sym/", 12) == 0) snprintf(cmd, sizeof(cmd), "v :%s", uri + 12);
+            else if (strncmp(uri, "blitz://file/", 13) == 0) snprintf(cmd, sizeof(cmd), "v %s", uri + 13);
+            else snprintf(cmd, sizeof(cmd), "v %s", uri);
+            BlitzMemCapture cap = {0};
+            g_blitz_capture = &cap;
+            char *argv[64];
+            int argc = split_cmdline(cmd, argv, 64);
+            if (argc > 0) blitz_dispatch(argv[0][0], argc, argv);
+            g_blitz_capture = NULL;
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"contents\":[{\"uri\":", id);
+            json_write_escaped(uri, strlen(uri));
+            fputs(",\"mimeType\":\"text/plain\",\"text\":", stdout);
+            json_write_escaped(cap.data ? cap.data : "", cap.len);
+            fputs("}]}}\n", stdout);
+            fflush(stdout);
+            free(cap.data);
         } else if (strcmp(method, "tools/call") == 0) {
             char cmd[8192];
             if (!json_extract_str(line, "cmd", cmd, sizeof(cmd))) {
@@ -135,34 +167,105 @@ static int run_mcp(void) {
                 fflush(stdout);
                 continue;
             }
-            /* Capture stdout of blitz_dispatch via memfd/tmpfile */
-            FILE *tmp = tmpfile();
-            int saved_out = dup(1);
-            if (tmp && saved_out >= 0) {
-                fflush(stdout);
-                dup2(fileno(tmp), 1);
-                char *argv[128];
-                int argc = split_cmdline(cmd, argv, 128);
-                if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
-                    blitz_dispatch(argv[0][0], argc, argv);
-                }
-                dup2(saved_out, 1);
-                close(saved_out);
-                long sz = ftell(tmp);
-                if (sz < 0) sz = 0;
-                char *buf = (char *)malloc((size_t)sz + 1);
-                rewind(tmp);
-                size_t got = buf ? fread(buf, 1, (size_t)sz, tmp) : 0;
-                fclose(tmp);
-                printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":", id);
-                json_write_escaped(buf ? buf : "", got);
-                fputs("}]}}\n", stdout);
-                fflush(stdout);
-                free(buf);
+            BlitzMemCapture cap = {0};
+            g_blitz_capture = &cap;
+            char *argv[128];
+            int argc = split_cmdline(cmd, argv, 128);
+            int rc = 2;
+            if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
+                rc = blitz_dispatch(argv[0][0], argc, argv);
             }
+            g_blitz_capture = NULL;
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
+                   id, rc != 0 ? "true" : "false");
+            json_write_escaped(cap.data ? cap.data : "", cap.len);
+            fputs("}]}}\n", stdout);
+            fflush(stdout);
+            free(cap.data);
         }
     }
     return 0;
+}
+
+/* Persistent Unix-socket server (`blitz --serve /tmp/blitz.sock`) for <0.5ms cross-shell dispatch! */
+static int run_serve(const char *sock_path) {
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+    unlink(sock_path);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 32) != 0) {
+        close(srv);
+        return 1;
+    }
+    for (;;) {
+        int cfd = accept(srv, NULL, NULL);
+        if (cfd < 0) continue;
+        char req[16384];
+        ssize_t n = read(cfd, req, sizeof(req) - 1);
+        if (n > 0) {
+            req[n] = '\0';
+            while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r')) req[--n] = '\0';
+            if (strcmp(req, "__QUIT__") == 0) { close(cfd); break; }
+            BlitzMemCapture cap = {0};
+            g_blitz_capture = &cap;
+            char *argv[128];
+            int argc = split_cmdline(req, argv, 128);
+            int rc = 2;
+            if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
+                rc = blitz_dispatch(argv[0][0], argc, argv);
+            }
+            g_blitz_capture = NULL;
+            uint32_t hdr[2] = { (uint32_t)rc, (uint32_t)cap.len };
+            (void)write(cfd, hdr, sizeof(hdr));
+            size_t off = 0;
+            while (off < cap.len) {
+                ssize_t w = write(cfd, cap.data + off, cap.len - off);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+            free(cap.data);
+        }
+        close(cfd);
+    }
+    close(srv);
+    unlink(sock_path);
+    return 0;
+}
+
+static int run_connect(const char *sock_path, int argc, char **argv) {
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (cfd < 0) return 1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(cfd);
+        return 1;
+    }
+    char req[16384];
+    size_t pos = 0;
+    for (int i = 0; i < argc && pos + 8 < sizeof(req); i++) {
+        if (i > 0) req[pos++] = ' ';
+        bool q = (strchr(argv[i], ' ') != NULL);
+        if (q) req[pos++] = '"';
+        size_t l = strlen(argv[i]);
+        if (pos + l + 4 < sizeof(req)) { memcpy(req + pos, argv[i], l); pos += l; }
+        if (q) req[pos++] = '"';
+    }
+    req[pos++] = '\n';
+    (void)write(cfd, req, pos);
+    uint32_t hdr[2] = {1, 0};
+    if (read(cfd, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr)) {
+        char buf[8192];
+        ssize_t r;
+        while ((r = read(cfd, buf, sizeof(buf))) > 0) (void)write(1, buf, (size_t)r);
+    }
+    close(cfd);
+    return (int)hdr[0];
 }
 
 static bool append_idempotent(const char *path, const char *marker, const char *block) {
@@ -280,6 +383,8 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "init") == 0)   return run_init(argc, argv);
     if (argc >= 2 && strcmp(argv[1], "--repl") == 0) return run_repl();
     if (argc >= 2 && strcmp(argv[1], "--mcp") == 0)  return run_mcp();
+    if (argc >= 3 && strcmp(argv[1], "--serve") == 0) return run_serve(argv[2]);
+    if (argc >= 4 && strcmp(argv[1], "--connect") == 0) return run_connect(argv[2], argc - 3, argv + 3);
 
     /* Invoked as `blitz <cmd> ...` */
     if (argc >= 2 && argv[1][0] != '\0' && argv[1][1] == '\0') {

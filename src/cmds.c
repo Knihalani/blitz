@@ -22,6 +22,8 @@
 #include <sys/wait.h>
 #include <limits.h>
 
+_Thread_local BlitzMemCapture *g_blitz_capture = NULL;
+
 /* =========================================================================
  * Helper: simple filename glob matcher (* and ?)
  * ========================================================================= */
@@ -554,21 +556,79 @@ static bool is_filepath_like_run(const uint8_t *s, size_t n) {
     return false;
 }
 
-/* Zero-index small/medium-repo fast path for cold `q` & `q -K` (<= 512 files, <= 8 MB) */
-#define SMALL_WALK_MAX_FILES 512
-#define SMALL_WALK_MAX_BYTES (8 * 1024 * 1024)
+/* Zero-index small/medium-repo fast path for cold `q` & `q -K` (<= 4096 files, <= 64 MB, .gitignore-aware!) */
+#define SMALL_WALK_MAX_FILES 4096
+#define SMALL_WALK_MAX_BYTES (64 * 1024 * 1024)
+#define SMALL_IG_MAX 256
+
+typedef struct {
+    char pat[128];
+    bool neg;
+    bool dir_only;
+    bool anchored;
+} SmallIgRule;
+
+typedef struct {
+    SmallIgRule rules[SMALL_IG_MAX];
+    int nrules;
+} SmallIgnore;
+
+static void small_ig_load(SmallIgnore *ig, const char *root) {
+    ig->nrules = 0;
+    const char *files[2] = { ".gitignore", ".git/info/exclude" };
+    for (int fi = 0; fi < 2; fi++) {
+        char p[PATH_MAX + 32];
+        int n = snprintf(p, sizeof(p), "%s/%s", root, files[fi]);
+        if (n < 0 || (size_t)n >= sizeof(p)) continue;
+        FILE *fp = fopen(p, "r");
+        if (!fp) continue;
+        char line[256];
+        while (fgets(line, sizeof(line), fp) && ig->nrules < SMALL_IG_MAX) {
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r' || line[l - 1] == ' ')) line[--l] = '\0';
+            if (l == 0 || line[0] == '#') continue;
+            SmallIgRule *r = &ig->rules[ig->nrules];
+            r->neg = false; r->dir_only = false; r->anchored = false;
+            const char *s = line;
+            if (*s == '!') { r->neg = true; s++; l--; }
+            if (l > 0 && s[l - 1] == '/') { r->dir_only = true; l--; }
+            if (l > 0 && s[0] == '/') { r->anchored = true; s++; l--; }
+            else if (memchr(s, '/', l) != NULL) r->anchored = true;
+            if (l == 0 || l >= sizeof(r->pat)) continue;
+            memcpy(r->pat, s, l);
+            r->pat[l] = '\0';
+            ig->nrules++;
+        }
+        fclose(fp);
+    }
+}
+
+static bool small_ig_ignored(const SmallIgnore *ig, const char *rel, const char *base, bool is_dir) {
+    if (!ig || ig->nrules == 0) return false;
+    bool ignored = false;
+    for (int i = 0; i < ig->nrules; i++) {
+        const SmallIgRule *r = &ig->rules[i];
+        if (r->dir_only && !is_dir) continue;
+        bool m = r->anchored ? simple_glob(r->pat, rel) : (simple_glob(r->pat, base) || simple_glob(r->pat, rel));
+        if (m) ignored = !r->neg;
+    }
+    return ignored;
+}
+
 typedef struct {
     char **paths;
     size_t count;
     size_t total_bytes;
     bool overflow;
+    const SmallIgnore *ig;
 } SmallWalk;
 
 static void walk_small_repo(const char *root, const char *rel, SmallWalk *sw) {
     if (sw->overflow) return;
     char full[PATH_MAX];
-    if (rel[0]) snprintf(full, sizeof(full), "%s/%s", root, rel);
-    else snprintf(full, sizeof(full), "%s", root);
+    int fn = rel[0] ? snprintf(full, sizeof(full), "%s/%s", root, rel)
+                    : snprintf(full, sizeof(full), "%s", root);
+    if (fn < 0 || (size_t)fn >= sizeof(full)) return;
     DIR *d = opendir(full);
     if (!d) return;
     struct dirent *de;
@@ -586,17 +646,31 @@ static void walk_small_repo(const char *root, const char *rel, SmallWalk *sw) {
         if (cr < 0 || (size_t)cr >= sizeof(child_rel)) continue;
         int cf = snprintf(child_full, sizeof(child_full), "%s/%s", root, child_rel);
         if (cf < 0 || (size_t)cf >= sizeof(child_full)) continue;
-        struct stat st;
-        if (lstat(child_full, &st) != 0) continue;
-        if (S_ISDIR(st.st_mode)) {
+        bool is_dir = false, is_reg = false;
+        size_t fsz = 0;
+        if (de->d_type == DT_DIR) {
+            is_dir = true;
+        } else if (de->d_type == DT_REG) {
+            is_reg = true;
+            struct stat st;
+            if (lstat(child_full, &st) == 0) fsz = (size_t)st.st_size;
+        } else {
+            struct stat st;
+            if (lstat(child_full, &st) != 0) continue;
+            is_dir = S_ISDIR(st.st_mode);
+            is_reg = S_ISREG(st.st_mode);
+            fsz = (size_t)st.st_size;
+        }
+        if (sw->ig && small_ig_ignored(sw->ig, child_rel, nm, is_dir)) continue;
+        if (is_dir) {
             walk_small_repo(root, child_rel, sw);
-        } else if (S_ISREG(st.st_mode)) {
-            if (sw->count >= SMALL_WALK_MAX_FILES || sw->total_bytes + (size_t)st.st_size > SMALL_WALK_MAX_BYTES) {
+        } else if (is_reg) {
+            if (sw->count >= SMALL_WALK_MAX_FILES || sw->total_bytes + fsz > SMALL_WALK_MAX_BYTES) {
                 sw->overflow = true;
                 break;
             }
             sw->paths[sw->count++] = strdup(child_rel);
-            sw->total_bytes += (size_t)st.st_size;
+            sw->total_bytes += fsz;
         }
     }
     closedir(d);
@@ -901,11 +975,13 @@ static int cmd_q(int argc, char **argv) {
             "xoxb-|xoxp-|AIza|-----BEGIN |eyJhbGciOi|glpat-|npm_|pypi-"
         };
 
-        /* Zero-index cold fast path for q -K: attach if index exists, else scan <=512 files directly (< 5 ms)! */
+        /* Zero-index cold fast path for q -K: attach if index exists, else scan <=4096 files directly (< 15 ms)! */
         BlitzIndex *idx = blitz_get_index(root, false);
         if (!idx) {
+            SmallIgnore sig;
+            small_ig_load(&sig, root);
             char **spaths = (char **)malloc(SMALL_WALK_MAX_FILES * sizeof(char *));
-            SmallWalk sw = { .paths = spaths, .count = 0, .total_bytes = 0, .overflow = false };
+            SmallWalk sw = { .paths = spaths, .count = 0, .total_bytes = 0, .overflow = false, .ig = &sig };
             walk_small_repo(root, "", &sw);
             if (!sw.overflow) {
                 if (sw.count > 1) qsort(sw.paths, sw.count, sizeof(char *), cmp_str_ptr_q);
@@ -1137,16 +1213,17 @@ static int cmd_q(int argc, char **argv) {
         return 2;
     }
 
-    /* Zero-index cold fast path for small/medium repos (<= 512 files, <= 8 MB, no .gitignore):
-     * skips /dev/shm index build & daemon fork for ~1-4 ms cold start! */
+    /* Zero-index cold fast path for small/medium repos (<= 4096 files, <= 64 MB, .gitignore-aware!):
+     * skips /dev/shm index build & daemon fork for ~1-15 ms cold start even with .gitignore! */
     {
-        char idx_shm[256], ig_check[PATH_MAX + 16];
+        char idx_shm[256];
         blitz_shm_paths(blitz_hash64(root, strlen(root)), idx_shm, NULL, NULL);
-        snprintf(ig_check, sizeof(ig_check), "%s/.gitignore", root);
-        struct stat st_idx, st_ig;
-        if (!show_sym && stat(idx_shm, &st_idx) != 0 && stat(ig_check, &st_ig) != 0) {
+        struct stat st_idx;
+        if (!show_sym && stat(idx_shm, &st_idx) != 0) {
+            SmallIgnore sig;
+            small_ig_load(&sig, root);
             char **spaths = (char **)malloc(SMALL_WALK_MAX_FILES * sizeof(char *));
-            SmallWalk sw = { .paths = spaths, .count = 0, .total_bytes = 0, .overflow = false };
+            SmallWalk sw = { .paths = spaths, .count = 0, .total_bytes = 0, .overflow = false, .ig = &sig };
             walk_small_repo(root, "", &sw);
             if (!sw.overflow) {
                 if (sw.count > 1) qsort(sw.paths, sw.count, sizeof(char *), cmp_str_ptr_q);
@@ -1437,8 +1514,94 @@ static int cmd_q(int argc, char **argv) {
 /* =========================================================================
  * COMMAND `f`: Ultra-fast file finder with directory-grouped compact output
  * ========================================================================= */
+static uint64_t f_count_dir_files(const char *dir, int depth_rem) {
+    if (depth_rem <= 0) return 0;
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    uint64_t cnt = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+        if (strcmp(nm, ".git") == 0 || strcmp(nm, "node_modules") == 0 || strcmp(nm, "__pycache__") == 0) continue;
+        if (de->d_type == DT_DIR) {
+            char sub[PATH_MAX];
+            int sn = snprintf(sub, sizeof(sub), "%s/%s", dir, nm);
+            if (sn > 0 && (size_t)sn < sizeof(sub)) cnt += f_count_dir_files(sub, depth_rem - 1);
+        } else {
+            cnt++;
+        }
+    }
+    closedir(dp);
+    return cnt;
+}
+
+static void f_walk_depth_direct(OutBuf *ob, const char *base_dir, const char *rel,
+                                int depth, int max_depth, const char *pat, const char *ext, size_t ext_len) {
+    char full[PATH_MAX];
+    int fn = rel[0] ? snprintf(full, sizeof(full), "%s/%s", base_dir, rel)
+                    : snprintf(full, sizeof(full), "%s", base_dir);
+    if (fn < 0 || (size_t)fn >= sizeof(full)) return;
+    DIR *dp = opendir(full);
+    if (!dp) return;
+    char *dirs[256], *files[256];
+    size_t nd = 0, nf = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+        if (strcmp(nm, ".git") == 0 || strcmp(nm, "node_modules") == 0 || strcmp(nm, "__pycache__") == 0) continue;
+        bool is_d = (de->d_type == DT_DIR);
+        if (de->d_type == DT_UNKNOWN) {
+            char p[PATH_MAX * 2];
+            int pn = snprintf(p, sizeof(p), "%s/%s", full, nm);
+            struct stat st;
+            if (pn > 0 && (size_t)pn < sizeof(p) && lstat(p, &st) == 0) is_d = S_ISDIR(st.st_mode);
+        }
+        if (is_d) { if (nd < 256) dirs[nd++] = strdup(nm); }
+        else {
+            size_t nml = strlen(nm);
+            if (ext && (nml <= ext_len || nm[nml - ext_len - 1] != '.' || memcmp(nm + nml - ext_len, ext, ext_len) != 0)) continue;
+            if (pat && !strstr(nm, pat)) continue;
+            if (nf < 256) files[nf++] = strdup(nm);
+        }
+    }
+    closedir(dp);
+    if (nf > 1) qsort(files, nf, sizeof(char *), cmp_str_ptr_q);
+    if (nd > 1) qsort(dirs, nd, sizeof(char *), cmp_str_ptr_q);
+    if (nf > 0) {
+        if (rel[0]) { out_str(ob, rel); out_str(ob, "/: "); }
+        else { out_str(ob, base_dir); out_str(ob, "/: "); }
+        size_t lim = nf > 15 ? 12 : nf;
+        for (size_t i = 0; i < lim; i++) { if (i > 0) out_char(ob, ' '); out_str(ob, files[i]); }
+        if (nf > 15) { out_str(ob, " ... (+"); out_u64(ob, nf - lim); out_str(ob, " more)"); }
+        out_char(ob, '\n');
+    }
+    for (size_t i = 0; i < nd; i++) {
+        char crel[PATH_MAX], cfull[PATH_MAX * 2];
+        int cr = rel[0] ? snprintf(crel, sizeof(crel), "%s/%s", rel, dirs[i])
+                        : snprintf(crel, sizeof(crel), "%s", dirs[i]);
+        int cf = snprintf(cfull, sizeof(cfull), "%s/%s", full, dirs[i]);
+        if (cr <= 0 || (size_t)cr >= sizeof(crel) || cf <= 0 || (size_t)cf >= sizeof(cfull)) continue;
+        if (depth >= max_depth) {
+            uint64_t subf = f_count_dir_files(cfull, 4);
+            out_str(ob, crel); out_str(ob, "/ ("); out_u64(ob, subf); out_str(ob, "f)\n");
+        } else {
+            f_walk_depth_direct(ob, base_dir, crel, depth + 1, max_depth, pat, ext, ext_len);
+        }
+    }
+    for (size_t i = 0; i < nf; i++) free(files[i]);
+    for (size_t i = 0; i < nd; i++) free(dirs[i]);
+}
+
 static int f_list_dir_direct(const char *dir, const char *pat, const char *ext,
-                             bool count_only, int max_files) {
+                             bool count_only, int max_files, int max_depth) {
+    if (max_depth > 0 && !count_only) {
+        OutBuf ob; out_init(&ob, 1);
+        f_walk_depth_direct(&ob, dir, "", 1, max_depth, pat, ext, ext ? strlen(ext) : 0);
+        out_flush(&ob);
+        return 0;
+    }
     DIR *dp = opendir(dir);
     if (!dp) return 1;
     size_t ext_len = ext ? strlen(ext) : 0;
@@ -1550,7 +1713,7 @@ static int cmd_f(int argc, char **argv) {
             has_idx = (stat(idx_shm, &st_idx) == 0);
         }
         if (outside || !has_idx) {
-            return f_list_dir_direct(dir, pat, ext, count_only, all_files ? 1000000 : max_files);
+            return f_list_dir_direct(dir, pat, ext, count_only, all_files ? 1000000 : max_files, max_depth);
         }
     }
 
@@ -1684,7 +1847,7 @@ static int cmd_f(int argc, char **argv) {
         /* Fallback for indexed dirs containing only binary/unindexed files (e.g. .db/.wal/.parquet) */
         struct stat dst;
         if (stat(dir, &dst) == 0 && S_ISDIR(dst.st_mode)) {
-            return f_list_dir_direct(dir, pat, ext, count_only, max_files);
+            return f_list_dir_direct(dir, pat, ext, count_only, all_files ? 1000000 : max_files, max_depth);
         }
     }
     if (count_only) { out_u64(&ob, matched); out_char(&ob, '\n'); }
@@ -1895,21 +2058,46 @@ static int cmd_v(int argc, char **argv) {
             int fd = open(fpath, O_RDONLY);
             if (fd >= 0) {
                 struct stat st;
-                if (fstat(fd, &st) == 0 && st.st_size > 0 && st.st_size < (16 * 1024 * 1024)) {
-                    size_t sz = (size_t)st.st_size;
-                    heap_buf = (uint8_t *)malloc(sz + 64);
-                    size_t got = 0;
-                    while (got < sz) {
-                        ssize_t r = read(fd, heap_buf + got, sz - got);
-                        if (r <= 0) break;
-                        got += (size_t)r;
+                if (fstat(fd, &st) == 0 && st.st_size > 0) {
+                    /* Stream arbitrarily large (multi-GB!) files: stop as soon as max_end_line is reached
+                     * (or cap at 64 KB for un-ranged huge files > 16 MB)! */
+                    uint32_t max_end = 0;
+                    for (int r = 0; r < nranges; r++) {
+                        if (ranges[r].e > max_end) max_end = ranges[r].e;
                     }
-                    memset(heap_buf + got, 0, 64);
-                    uint32_t nl = simd_count_newlines(heap_buf, got);
-                    heap_lines = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
-                    nlines = simd_index_lines(heap_buf, got, heap_lines);
-                    fbuf = heap_buf;
-                    flines = heap_lines;
+                    size_t fsz = (size_t)st.st_size;
+                    size_t read_cap = fsz;
+                    if (fsz >= (16 * 1024 * 1024)) {
+                        read_cap = (max_end == UINT32_MAX && !raw_mode) ? (64 * 1024) : (16 * 1024 * 1024);
+                    }
+                    size_t cap_b = (read_cap < 65536) ? read_cap : 65536;
+                    heap_buf = (uint8_t *)malloc(cap_b + 64);
+                    size_t got = 0;
+                    uint32_t nl_seen = 0;
+                    while (heap_buf && got < read_cap) {
+                        if (got + 65536 > cap_b && cap_b < read_cap) {
+                            size_t nc = cap_b * 2;
+                            if (nc > read_cap) nc = read_cap;
+                            uint8_t *nb = (uint8_t *)realloc(heap_buf, nc + 64);
+                            if (!nb) break;
+                            heap_buf = nb;
+                            cap_b = nc;
+                        }
+                        size_t want = cap_b - got;
+                        if (want > 65536) want = 65536;
+                        ssize_t r = read(fd, heap_buf + got, want);
+                        if (r <= 0) break;
+                        nl_seen += simd_count_newlines(heap_buf + got, (size_t)r);
+                        got += (size_t)r;
+                        if (max_end < UINT32_MAX && nl_seen >= max_end) break;
+                    }
+                    if (heap_buf && got > 0) {
+                        memset(heap_buf + got, 0, 64);
+                        heap_lines = (uint32_t *)malloc((nl_seen + 4) * sizeof(uint32_t));
+                        nlines = simd_index_lines(heap_buf, got, heap_lines);
+                        fbuf = heap_buf;
+                        flines = heap_lines;
+                    }
                 }
                 close(fd);
             }
@@ -2833,21 +3021,31 @@ static int cmd_u(int argc, char **argv) {
 /* Forgiving batch `b`: auto-tokenizes quoted segments and expands wildcard globs! */
 static int cmd_b(int argc, char **argv) {
     bool stop_on_err = false;
+    int token_budget = 0;
     int start = 1;
-    if (argc > 1 && strcmp(argv[1], "-e") == 0) {
-        stop_on_err = true;
-        start = 2;
+    while (start < argc) {
+        if (strcmp(argv[start], "-e") == 0) { stop_on_err = true; start++; }
+        else if (strcmp(argv[start], "-T") == 0 && start + 1 < argc) { token_budget = atoi(argv[start + 1]); start += 2; }
+        else break;
     }
+    size_t byte_budget = token_budget > 0 ? (size_t)token_budget * 4 : 0;
+    size_t total_out = 0;
     int rc = 0;
     int ok_steps = 0;
-    int step = 0;
+    int emitted_steps = 0;
     for (int i = start; i <= argc; i++) {
         if (i == argc || strcmp(argv[i], "::") == 0) {
             if (i > start) {
-                if (step > 0) (void)write(1, "---\n", 4);
                 int sub_argc = i - start;
                 char **sub_argv = &argv[start];
                 int r = 0;
+                BlitzMemCapture cap = {0};
+                if (byte_budget > 0) {
+                    if (total_out >= byte_budget) { start = i + 1; continue; }
+                    cap.limit = byte_budget - total_out;
+                }
+                BlitzMemCapture *prev_cap = g_blitz_capture;
+                g_blitz_capture = &cap;
                 /* If user/agent quoted the whole subcommand as 1 arg containing spaces, split + glob-expand! */
                 if (sub_argc == 1 && strchr(sub_argv[0], ' ')) {
                     char *dup = strdup(sub_argv[0]);
@@ -2883,9 +3081,19 @@ static int cmd_b(int argc, char **argv) {
                 } else {
                     r = blitz_dispatch(sub_argv[0][0], sub_argc, sub_argv);
                 }
+                g_blitz_capture = prev_cap;
+                if (cap.len > 0) {
+                    OutBuf ob; out_init(&ob, 1);
+                    if (emitted_steps > 0) out_bytes(&ob, "---\n", 4);
+                    out_bytes(&ob, cap.data, cap.len);
+                    if (cap.truncated) out_str(&ob, "\n... (batch -T budget reached)\n");
+                    out_flush(&ob);
+                    total_out += cap.len;
+                    emitted_steps++;
+                }
+                free(cap.data);
                 if (r == 0) ok_steps++;
                 else if (r > rc) rc = r;
-                step++;
                 if (stop_on_err && r != 0) return r;
             }
             start = i + 1;

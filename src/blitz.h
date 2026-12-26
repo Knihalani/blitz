@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include <unistd.h>
+#include <stdlib.h>
 
 #define BLITZ_MAGIC   0x355A4C42U /* "BLZ5" */
 #define BLITZ_VERSION 5U
@@ -244,12 +245,44 @@ typedef struct {
     char buf[OUTBUF_CAP];
 } OutBuf;
 
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+    size_t limit; /* 0 = unlimited */
+    bool   truncated;
+} BlitzMemCapture;
+
+extern _Thread_local BlitzMemCapture *g_blitz_capture;
+
+static inline void blitz_cap_append(BlitzMemCapture *c, const char *s, size_t n) {
+    if (n == 0) return;
+    if (c->limit > 0 && c->len >= c->limit) { c->truncated = true; return; }
+    if (c->limit > 0 && c->len + n > c->limit) { n = c->limit - c->len; c->truncated = true; }
+    if (c->len + n + 1 > c->cap) {
+        size_t nc = c->cap ? c->cap * 2 : 8192;
+        while (nc < c->len + n + 1) nc *= 2;
+        char *nd = (char *)realloc(c->data, nc);
+        if (!nd) return;
+        c->data = nd;
+        c->cap = nc;
+    }
+    memcpy(c->data + c->len, s, n);
+    c->len += n;
+    c->data[c->len] = '\0';
+}
+
 static inline void out_init(OutBuf *o, int fd) {
     o->fd = fd;
     o->pos = 0;
 }
 
 static inline void out_flush(OutBuf *o) {
+    if (__builtin_expect(o->fd == 1 && g_blitz_capture != NULL, 0)) {
+        blitz_cap_append(g_blitz_capture, o->buf, o->pos);
+        o->pos = 0;
+        return;
+    }
     size_t written = 0;
     while (written < o->pos) {
         ssize_t r = write(o->fd, o->buf + written, o->pos - written);
@@ -267,6 +300,10 @@ static inline void out_bytes(OutBuf *o, const char *s, size_t n) {
     }
     out_flush(o);
     if (n >= OUTBUF_CAP) {
+        if (__builtin_expect(o->fd == 1 && g_blitz_capture != NULL, 0)) {
+            blitz_cap_append(g_blitz_capture, s, n);
+            return;
+        }
         size_t w = 0;
         while (w < n) {
             ssize_t r = write(o->fd, s + w, n - w);
