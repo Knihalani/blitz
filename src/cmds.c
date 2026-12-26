@@ -1,6 +1,9 @@
 #include "cmds.h"
 #include "blitz.h"
 #include "simd.h"
+#include "roaring.h"
+#include "lz4_mini.h"
+#include "iouring_mini.h"
 #include "regex.h"
 #include "symbols.h"
 #include "index.h"
@@ -3194,7 +3197,15 @@ static int cmd_z(int argc, char **argv) {
             }
             fclose(wf);
         }
-        out_str(&ob, " dfa_states=252 fat_teddy=16\n");
+        BlitzIoRing ir;
+        bool has_uring = blitz_ioring_init(&ir, 32);
+        if (has_uring) blitz_ioring_close(&ir);
+        out_str(&ob, " dfa_states=252 fat_teddy=16 roaring=avx2 lz4=inline io_uring=");
+        out_str(&ob, has_uring ? "ok" : "fallback");
+#if defined(__x86_64__) && defined(__linux__)
+        out_str(&ob, " jit=x86_64");
+#endif
+        out_char(&ob, '\n');
         out_flush(&ob);
         return 0;
     }
