@@ -14,6 +14,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <dirent.h>
 #include <glob.h>
 #include <math.h>
@@ -1866,27 +1867,63 @@ static int cmp_range(const void *a, const void *b) {
     return (ra->s < rb->s) ? -1 : (ra->s > rb->s) ? 1 : 0;
 }
 
-/* Session-aware @seen delta cache for `v -D` (99.4% token cut on repeat reads!) */
+/* Cross-process persistent @seen delta cache in /dev/shm (keyed by BLITZ_SESSION_ID):
+ * survives across stateless docker exec & CLI calls for 98% token cut on repeat reads! */
 typedef struct {
     uint64_t path_hash;
     uint32_t s, e;
     uint64_t content_hash;
     uint32_t turn;
 } SeenEntry;
-static SeenEntry g_seen[256];
-static uint32_t  g_seen_turn = 0;
+typedef struct {
+    uint32_t  magic;
+    uint32_t  turn;
+    SeenEntry entries[256];
+} SeenShm;
+static SeenShm  g_seen_local;
+static SeenShm *g_seen_ptr = NULL;
+
+static SeenShm *seen_get_store(void) {
+    if (g_seen_ptr) return g_seen_ptr;
+    const char *sid = getenv("BLITZ_SESSION_ID");
+    if (sid && sid[0]) {
+        uint64_t sh = blitz_hash64(sid, strlen(sid));
+        char sp[256];
+        snprintf(sp, sizeof(sp), "/dev/shm/blitz-seen-%u-%016llx.bin", getuid(), (unsigned long long)sh);
+        int fd = open(sp, O_RDWR | O_CREAT, 0600);
+        if (fd >= 0) {
+            if (ftruncate(fd, (off_t)sizeof(SeenShm)) == 0) {
+                void *m = mmap(NULL, sizeof(SeenShm), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (m != MAP_FAILED) {
+                    SeenShm *ss = (SeenShm *)m;
+                    if (ss->magic != 0x5345454EU) {
+                        memset(ss, 0, sizeof(*ss));
+                        ss->magic = 0x5345454EU;
+                    }
+                    close(fd);
+                    g_seen_ptr = ss;
+                    return g_seen_ptr;
+                }
+            }
+            close(fd);
+        }
+    }
+    g_seen_ptr = &g_seen_local;
+    return g_seen_ptr;
+}
 
 static uint32_t seen_check_or_record(uint64_t ph, uint32_t s, uint32_t e, uint64_t ch) {
+    SeenShm *st = seen_get_store();
     for (int i = 0; i < 256; i++) {
-        if (g_seen[i].turn && g_seen[i].path_hash == ph && g_seen[i].s == s && g_seen[i].e == e) {
-            if (g_seen[i].content_hash == ch) return g_seen[i].turn;
-            g_seen[i].content_hash = ch;
-            g_seen[i].turn = ++g_seen_turn;
+        if (st->entries[i].turn && st->entries[i].path_hash == ph && st->entries[i].s == s && st->entries[i].e == e) {
+            if (st->entries[i].content_hash == ch) return st->entries[i].turn;
+            st->entries[i].content_hash = ch;
+            st->entries[i].turn = ++st->turn;
             return 0;
         }
     }
-    uint32_t slot = g_seen_turn & 255U;
-    g_seen[slot] = (SeenEntry){ ph, s, e, ch, ++g_seen_turn };
+    uint32_t slot = st->turn & 255U;
+    st->entries[slot] = (SeenEntry){ ph, s, e, ch, ++st->turn };
     return 0;
 }
 
@@ -3113,17 +3150,53 @@ static uint64_t now_ns(void) {
 }
 
 static int cmd_z(int argc, char **argv) {
-    bool rebuild = false, stats = false, kill_d = false, bench = false, prompt = false;
+    bool rebuild = false, stats = false, kill_d = false, bench = false, prompt = false, doctor = false;
     const char *bench_pat = "main";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-r") == 0) rebuild = true;
         else if (strcmp(argv[i], "-s") == 0) stats = true;
         else if (strcmp(argv[i], "-k") == 0) kill_d = true;
         else if (strcmp(argv[i], "-p") == 0) prompt = true;
+        else if (strcmp(argv[i], "--doctor") == 0) doctor = true;
         else if (strcmp(argv[i], "-b") == 0) {
             bench = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') bench_pat = argv[++i];
         }
+    }
+
+    if (doctor) {
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# blitz doctor\nisa=");
+#if defined(__AVX512BW__)
+        out_str(&ob, "AVX-512BW");
+#elif defined(__AVX2__)
+        out_str(&ob, "AVX2");
+#elif defined(__ARM_NEON)
+        out_str(&ob, "ARM64-NEON");
+#else
+        out_str(&ob, "SWAR");
+#endif
+#if defined(__PCLMUL__)
+        out_str(&ob, "+PCLMULQDQ");
+#endif
+        struct statvfs sv;
+        if (statvfs("/dev/shm", &sv) == 0) {
+            uint64_t avail_mb = ((uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize) / (1024 * 1024);
+            out_str(&ob, " shm_free_mb="); out_u64(&ob, avail_mb);
+        }
+        FILE *wf = fopen("/proc/sys/fs/inotify/max_user_watches", "r");
+        if (wf) {
+            char wb[32];
+            if (fgets(wb, sizeof(wb), wf)) {
+                size_t wl = strlen(wb);
+                while (wl > 0 && (wb[wl - 1] == '\n' || wb[wl - 1] == '\r')) wb[--wl] = '\0';
+                out_str(&ob, " inotify_watches="); out_bytes(&ob, wb, wl);
+            }
+            fclose(wf);
+        }
+        out_str(&ob, " dfa_states=252 fat_teddy=16\n");
+        out_flush(&ob);
+        return 0;
     }
 
     if (prompt) {

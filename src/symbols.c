@@ -86,18 +86,26 @@ static uint32_t find_brace_end(const uint8_t *buf, size_t len,
     int depth = 0;
     bool seen_open = false;
     uint32_t cur_line = start_line_0;
-    uint32_t max_scan_lines = 400;
+    uint32_t max_scan_lines = 2000;
     uint32_t end_limit = (start_line_0 + max_scan_lines < num_lines) ? start_line_0 + max_scan_lines : num_lines;
     size_t byte_limit = line_starts[end_limit];
     if (byte_limit > len) byte_limit = len;
 
     bool in_str = false;
+    bool in_block_comment = false;
     uint8_t quote = 0;
     for (size_t i = off; i < byte_limit; i++) {
         uint8_t c = buf[i];
         if (c == '\n') {
             cur_line++;
-            if (!seen_open && cur_line > start_line_0 + 4) return start_line_0 + 1;
+            if (!seen_open && !in_block_comment && cur_line > start_line_0 + 6) return start_line_0 + 1;
+            continue;
+        }
+        if (in_block_comment) {
+            if (c == '*' && i + 1 < byte_limit && buf[i + 1] == '/') {
+                in_block_comment = false;
+                i++;
+            }
             continue;
         }
         if (in_str) {
@@ -105,10 +113,15 @@ static uint32_t find_brace_end(const uint8_t *buf, size_t len,
             if (c == quote) in_str = false;
             continue;
         }
-        if (c == '"' || c == '\'') { in_str = true; quote = c; continue; }
+        if (c == '"' || c == '\'' || c == '`') { in_str = true; quote = c; continue; }
         if (c == '/' && i + 1 < byte_limit && buf[i + 1] == '/') {
             while (i < byte_limit && buf[i] != '\n') i++;
             if (i < byte_limit && buf[i] == '\n') cur_line++;
+            continue;
+        }
+        if (c == '/' && i + 1 < byte_limit && buf[i + 1] == '*') {
+            in_block_comment = true;
+            i++;
             continue;
         }
         if (c == '{') {

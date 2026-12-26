@@ -1071,10 +1071,52 @@ int cmd_j(int argc, char **argv) {
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) { close(fd); return 1; }
     size_t sz = (size_t)st.st_size;
-    char *buf = (char *)malloc(sz + 1);
+
+    /* Native read-only binary format peek (SQLite3 & Parquet) — never opens DB in write mode or corrupts -wal! */
+    uint8_t magic[16] = {0};
+    ssize_t mr = pread(fd, magic, sizeof(magic), 0);
+    if (mr >= 16 && memcmp(magic, "SQLite format 3\0", 16) == 0) {
+        uint8_t hdr100[100] = {0};
+        (void)pread(fd, hdr100, sizeof(hdr100), 0);
+        uint32_t page_sz = ((uint32_t)hdr100[16] << 8) | hdr100[17];
+        if (page_sz == 1) page_sz = 65536;
+        uint32_t pages = ((uint32_t)hdr100[28] << 24) | ((uint32_t)hdr100[29] << 16) | ((uint32_t)hdr100[30] << 8) | hdr100[31];
+        close(fd);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# sqlite3 (read-only) "); out_str(&ob, fpath);
+        out_str(&ob, " bytes="); out_u64(&ob, sz);
+        out_str(&ob, " page_sz="); out_u64(&ob, page_sz);
+        out_str(&ob, " pages="); out_u64(&ob, pages);
+        out_str(&ob, " journal="); out_str(&ob, hdr100[18] == 2 ? "WAL" : "rollback");
+        out_char(&ob, '\n');
+        out_flush(&ob);
+        return 0;
+    }
+    if (mr >= 4 && memcmp(magic, "PAR1", 4) == 0) {
+        uint8_t tail[8] = {0};
+        uint32_t meta_len = 0;
+        if (sz >= 12 && pread(fd, tail, 8, (off_t)(sz - 8)) == 8 && memcmp(tail + 4, "PAR1", 4) == 0) {
+            meta_len = (uint32_t)tail[0] | ((uint32_t)tail[1] << 8) | ((uint32_t)tail[2] << 16) | ((uint32_t)tail[3] << 24);
+        }
+        close(fd);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# parquet (read-only) "); out_str(&ob, fpath);
+        out_str(&ob, " bytes="); out_u64(&ob, sz);
+        out_str(&ob, " footer_bytes="); out_u64(&ob, meta_len);
+        out_char(&ob, '\n');
+        out_flush(&ob);
+        return 0;
+    }
+
+    /* Streaming 64 KB cap for huge schema-peek files (> 16 MB) when no full-file tally/filter requested! */
+    size_t read_lim = sz;
+    if (sz > (16 * 1024 * 1024) && !tally_key && !where_arg && !qpath) {
+        read_lim = 64 * 1024;
+    }
+    char *buf = (char *)malloc(read_lim + 1);
     size_t got = 0;
-    while (got < sz) {
-        ssize_t r = read(fd, buf + got, sz - got);
+    while (got < read_lim) {
+        ssize_t r = read(fd, buf + got, read_lim - got);
         if (r <= 0) break;
         got += (size_t)r;
     }
@@ -1639,6 +1681,25 @@ int cmd_q_bm25f(const char *query, const char *dir_prefix, int max_files, int to
 /* =========================================================================
  * COMMAND `e`: Surgical 1-Token In-Place Editor (`e -s|-a [-c] OLD NEW FILE`)
  * ========================================================================= */
+/* Crash-safe atomic write: write to temp file, preserve mode via fchmod, atomic rename() */
+static bool atomic_write_file(const char *fpath, const char *data, size_t len, mode_t mode) {
+    char tmp[PATH_MAX + 64];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.blitz.%d.tmp", fpath, (int)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof(tmp)) return false;
+    int wfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, mode ? mode : 0644);
+    if (wfd < 0) return false;
+    if (mode) (void)fchmod(wfd, mode);
+    size_t wr = 0;
+    while (wr < len) {
+        ssize_t r = write(wfd, data + wr, len - wr);
+        if (r <= 0) { close(wfd); unlink(tmp); return false; }
+        wr += (size_t)r;
+    }
+    close(wfd);
+    if (rename(tmp, fpath) != 0) { unlink(tmp); return false; }
+    return true;
+}
+
 static bool check_bracket_delta(const char *old_s, size_t ol, const char *new_s, size_t nl) {
     int ob = 0, nb = 0, op = 0, np = 0, os = 0, ns = 0;
     for (size_t i = 0; i < ol; i++) {
@@ -1712,10 +1773,8 @@ int cmd_e(int argc, char **argv) {
         memcpy(out + o, new_s, nlen); o += nlen;
         if (add_nl) out[o++] = '\n';
         memcpy(out + o, buf + b1, got - b1); o += (got - b1);
-        int wfd = open(fpath, O_WRONLY | O_TRUNC);
-        if (wfd < 0) { free(out); free(ls); free(buf); return 1; }
-        size_t wr = 0; while (wr < o) { ssize_t r = write(wfd, out + wr, o - wr); if (r <= 0) break; wr += (size_t)r; }
-        close(wfd); free(out); free(ls);
+        if (!atomic_write_file(fpath, out, o, st.st_mode & 07777)) { free(out); free(ls); free(buf); return 1; }
+        free(out); free(ls);
         OutBuf ob; out_init(&ob, 1);
         out_str(&ob, "OK "); out_str(&ob, fpath); out_char(&ob, ':'); out_u64(&ob, rs); out_char(&ob, '-'); out_u64(&ob, re); out_char(&ob, '\n');
         out_flush(&ob);
@@ -1723,8 +1782,7 @@ int cmd_e(int argc, char **argv) {
             char *targv[4] = { "t", "sh", "-c", (char *)test_cmd };
             int trc = cmd_t(4, targv);
             if (trc != 0 && rollback_on_fail) {
-                int rfd = open(fpath, O_WRONLY | O_TRUNC);
-                if (rfd >= 0) { size_t rw = 0; while (rw < got) { ssize_t r = write(rfd, buf + rw, got - rw); if (r <= 0) break; rw += (size_t)r; } close(rfd); }
+                (void)atomic_write_file(fpath, buf, got, st.st_mode & 07777);
                 OutBuf rob; out_init(&rob, 2); out_str(&rob, "ROLLED BACK "); out_str(&rob, fpath); out_char(&rob, '\n'); out_flush(&rob);
             }
             free(buf); return trc;
@@ -1807,15 +1865,7 @@ int cmd_e(int argc, char **argv) {
         return 0;
     }
 
-    int wfd = open(fpath, O_WRONLY | O_TRUNC);
-    if (wfd < 0) { free(buf); free(out); return 1; }
-    size_t wr = 0;
-    while (wr < o) {
-        ssize_t r = write(wfd, out + wr, o - wr);
-        if (r <= 0) break;
-        wr += (size_t)r;
-    }
-    close(wfd);
+    if (!atomic_write_file(fpath, out, o, st.st_mode & 07777)) { free(buf); free(out); return 1; }
     free(out);
 
     OutBuf ob;
@@ -1838,16 +1888,7 @@ int cmd_e(int argc, char **argv) {
         targv[3] = (char *)test_cmd;
         int trc = cmd_t(4, targv);
         if (trc != 0 && rollback_on_fail) {
-            int rfd = open(fpath, O_WRONLY | O_TRUNC);
-            if (rfd >= 0) {
-                size_t rw = 0;
-                while (rw < got) {
-                    ssize_t r = write(rfd, buf + rw, got - rw);
-                    if (r <= 0) break;
-                    rw += (size_t)r;
-                }
-                close(rfd);
-            }
+            (void)atomic_write_file(fpath, buf, got, st.st_mode & 07777);
             OutBuf rob;
             out_init(&rob, 2);
             out_str(&rob, "ROLLED BACK "); out_str(&rob, fpath); out_char(&rob, '\n');
