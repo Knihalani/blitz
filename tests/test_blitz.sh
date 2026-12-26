@@ -327,9 +327,9 @@ else
 fi
 python3 -c "open('$COLD_DIR/huge.py','w').write(''.join(f'var_{i} = {i} # padding comment line\n' for i in range(600)))"
 if v "$COLD_DIR/huge.py" | grep -q "lines omitted"; then
-    PASS=$((PASS + 1)); echo "  [PASS] v auto-caps huge un-ranged files at 16KB safety budget"
+    PASS=$((PASS + 1)); echo "  [PASS] v auto-caps huge un-ranged files at 4.8KB safety budget"
 else
-    FAIL=$((FAIL + 1)); echo "  [FAIL] v auto-caps huge un-ranged files at 16KB safety budget"
+    FAIL=$((FAIL + 1)); echo "  [FAIL] v auto-caps huge un-ranged files at 4.8KB safety budget"
 fi
 printf '#!/bin/sh\r\necho hi\r\n' > "$COLD_DIR/crlf.sh"
 e -L 1-2 $'#!/bin/bash\necho fixed' "$COLD_DIR/crlf.sh" >/dev/null
@@ -337,6 +337,40 @@ if grep -q "echo fixed" "$COLD_DIR/crlf.sh"; then
     PASS=$((PASS + 1)); echo "  [PASS] e -L multiline replacement on CRLF file"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] e -L multiline replacement on CRLF file"
+fi
+# Native C j -g -S multi-file JSONL group-by + sum
+printf '{"user":"alice","amt":10.5}\n{"user":"bob","amt":20}\n' > "$COLD_DIR/a.jsonl"
+printf '{"user":"alice","amt":5.5}\n{"user":"carol","amt":3}\n' > "$COLD_DIR/b.jsonl"
+JGRP=$(j -g user -S amt "$COLD_DIR/a.jsonl" "$COLD_DIR/b.jsonl")
+if echo "$JGRP" | grep -q "bob	1	20" && echo "$JGRP" | grep -q "alice	2	16"; then
+    PASS=$((PASS + 1)); echo "  [PASS] j -g -S multi-file JSONL group-by + sum"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] j -g -S multi-file JSONL group-by + sum"
+fi
+# f directory-factored auto-cap on 50-file directory
+mkdir -p "$COLD_DIR/manylogs"
+for k in $(seq -w 1 50); do echo "ok" > "$COLD_DIR/manylogs/2025-08-${k}.log"; done
+FOUT=$(f "$COLD_DIR/manylogs")
+if echo "$FOUT" | grep -q "(+33 of 50"; then
+    PASS=$((PASS + 1)); echo "  [PASS] f dir-factored auto-cap on 50-file dir"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] f dir-factored auto-cap on 50-file dir"
+fi
+# q -K zero-index cold fast path + precision-first (no heuristic bloat when confirmed found)
+mkdir -p "$COLD_DIR/sec"
+printf 'AWS="AKIA1234567890ABCDEF"\ntoken="AbCdEf1234567890GhIjKlMnOpQrSt"\n' > "$COLD_DIR/sec/app.py"
+QKOUT=$(cd "$COLD_DIR/sec" && q -K)
+if echo "$QKOUT" | grep -q "AKIA1234567890ABCDEF" && ! echo "$QKOUT" | grep -q "# heuristic-secrets"; then
+    PASS=$((PASS + 1)); echo "  [PASS] q -K zero-index cold fast path + precision-first"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] q -K zero-index cold fast path + precision-first"
+fi
+# Multi-file v in one call
+MVOUT=$(v "$COLD_DIR/a.jsonl:1-1" "$COLD_DIR/b.jsonl:1-1")
+if echo "$MVOUT" | grep -q "alice" && echo "$MVOUT" | grep -q "5.5"; then
+    PASS=$((PASS + 1)); echo "  [PASS] v multi-file range view in one call"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] v multi-file range view in one call"
 fi
 rm -rf "$COLD_DIR"
 

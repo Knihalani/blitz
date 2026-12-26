@@ -831,28 +831,238 @@ static bool j_extract_obj_field(const char *s, size_t os, size_t oe, const char 
     return false;
 }
 
+typedef struct {
+    char    *key;
+    uint64_t hash;
+    uint64_t count;
+    double   sum;
+    double   min_v;
+    double   max_v;
+} JGrpSlot;
+
+static int cmp_jgrp_desc(const void *a, const void *b) {
+    const JGrpSlot *ga = (const JGrpSlot *)a;
+    const JGrpSlot *gb = (const JGrpSlot *)b;
+    if (gb->sum != ga->sum) return (gb->sum > ga->sum) ? 1 : -1;
+    if (gb->count != ga->count) return (gb->count > ga->count) ? 1 : -1;
+    return strcmp(ga->key, gb->key);
+}
+
+static int cmp_jgrp_cnt_desc(const void *a, const void *b) {
+    const JGrpSlot *ga = (const JGrpSlot *)a;
+    const JGrpSlot *gb = (const JGrpSlot *)b;
+    if (gb->count != ga->count) return (gb->count > ga->count) ? 1 : -1;
+    return strcmp(ga->key, gb->key);
+}
+
+/* Extract scalar value of `"key": value` from a single JSONL line into dst; returns true if found. */
+static bool jsonl_extract_field(const char *line, size_t llen, const char *needle, size_t nlen,
+                                char *dst, size_t dcap) {
+    const char *p = (const char *)memmem(line, llen, needle, nlen);
+    if (!p) return false;
+    p += nlen;
+    const char *end = line + llen;
+    while (p < end && (*p == ' ' || *p == '\t' || *p == ':')) p++;
+    if (p >= end) return false;
+    size_t out = 0;
+    if (*p == '"') {
+        p++;
+        while (p < end && *p != '"' && out + 1 < dcap) {
+            if (*p == '\\' && p + 1 < end) p++;
+            dst[out++] = *p++;
+        }
+    } else {
+        while (p < end && *p != ',' && *p != '}' && *p != ']' && *p != ' ' && *p != '\t' && out + 1 < dcap) {
+            dst[out++] = *p++;
+        }
+    }
+    dst[out] = '\0';
+    return out > 0;
+}
+
+static int cmd_j_groupby(const char *grp_key, const char *sum_key, int top_n,
+                         const char **files, int nfiles) {
+    size_t cap = 4096, used = 0;
+    JGrpSlot *tab = (JGrpSlot *)calloc(cap, sizeof(JGrpSlot));
+    uint64_t total_rows = 0;
+    double grand_sum = 0.0;
+
+    char gneedle[132], sneedle[132];
+    int gnlen = snprintf(gneedle, sizeof(gneedle), "\"%s\"", grp_key);
+    int snlen = sum_key ? snprintf(sneedle, sizeof(sneedle), "\"%s\"", sum_key) : 0;
+
+    for (int fi = 0; fi < nfiles; fi++) {
+        const char *fp = files[fi];
+        size_t flen = strlen(fp);
+        bool is_csv = (flen >= 4 && (strcasecmp(fp + flen - 4, ".csv") == 0 || strcasecmp(fp + flen - 4, ".tsv") == 0));
+        char delim = (flen >= 4 && strcasecmp(fp + flen - 4, ".tsv") == 0) ? '\t' : ',';
+
+        FILE *f = fopen(fp, "rb");
+        if (!f) continue;
+        static char iobuf[65536];
+        setvbuf(f, iobuf, _IOFBF, sizeof(iobuf));
+
+        int gcol = -1, scol = -1;
+        char line[16384];
+        if (is_csv) {
+            if (!fgets(line, sizeof(line), f)) { fclose(f); continue; }
+            size_t hl = strlen(line);
+            while (hl > 0 && (line[hl - 1] == '\n' || line[hl - 1] == '\r')) line[--hl] = '\0';
+            int c = 0;
+            for (char *p = line; p; c++) {
+                char *d = strchr(p, delim);
+                if (d) *d = '\0';
+                if (strcmp(p, grp_key) == 0) gcol = c;
+                if (sum_key && strcmp(p, sum_key) == 0) scol = c;
+                p = d ? d + 1 : NULL;
+            }
+            if (gcol < 0) { fclose(f); continue; }
+        }
+
+        while (fgets(line, sizeof(line), f)) {
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) ll--;
+            if (ll == 0) continue;
+
+            char gval[128], sval[64];
+            bool has_g = false;
+            double dv = 0.0;
+
+            if (is_csv) {
+                int col = 0; size_t cs = 0;
+                for (size_t k = 0; k <= ll; k++) {
+                    if (k == ll || line[k] == delim) {
+                        size_t vl = k - cs;
+                        if (col == gcol) {
+                            if (vl >= sizeof(gval)) vl = sizeof(gval) - 1;
+                            memcpy(gval, line + cs, vl); gval[vl] = '\0';
+                            has_g = (vl > 0);
+                        }
+                        if (scol >= 0 && col == scol) {
+                            if (vl >= sizeof(sval)) vl = sizeof(sval) - 1;
+                            memcpy(sval, line + cs, vl); sval[vl] = '\0';
+                            dv = strtod(sval, NULL);
+                        }
+                        col++; cs = k + 1;
+                    }
+                }
+            } else {
+                has_g = jsonl_extract_field(line, ll, gneedle, (size_t)gnlen, gval, sizeof(gval));
+                if (has_g && sum_key && jsonl_extract_field(line, ll, sneedle, (size_t)snlen, sval, sizeof(sval))) {
+                    dv = strtod(sval, NULL);
+                }
+            }
+            if (!has_g) continue;
+            total_rows++;
+            grand_sum += dv;
+
+            if (used * 2 >= cap) {
+                size_t ncap = cap * 2;
+                JGrpSlot *ntab = (JGrpSlot *)calloc(ncap, sizeof(JGrpSlot));
+                for (size_t i = 0; i < cap; i++) {
+                    if (!tab[i].key) continue;
+                    size_t sl = (size_t)(tab[i].hash & (ncap - 1));
+                    while (ntab[sl].key) sl = (sl + 1) & (ncap - 1);
+                    ntab[sl] = tab[i];
+                }
+                free(tab);
+                tab = ntab; cap = ncap;
+            }
+            size_t gl = strlen(gval);
+            uint64_t h = blitz_hash64(gval, gl);
+            size_t sl = (size_t)(h & (cap - 1));
+            while (tab[sl].key) {
+                if (tab[sl].hash == h && strcmp(tab[sl].key, gval) == 0) {
+                    tab[sl].count++;
+                    tab[sl].sum += dv;
+                    if (dv < tab[sl].min_v) tab[sl].min_v = dv;
+                    if (dv > tab[sl].max_v) tab[sl].max_v = dv;
+                    goto next_row;
+                }
+                sl = (sl + 1) & (cap - 1);
+            }
+            tab[sl] = (JGrpSlot){ strdup(gval), h, 1, dv, dv, dv };
+            used++;
+            next_row:;
+        }
+        fclose(f);
+    }
+
+    JGrpSlot *arr = (JGrpSlot *)malloc((used + 1) * sizeof(JGrpSlot));
+    size_t na = 0;
+    for (size_t i = 0; i < cap; i++) {
+        if (tab[i].key) arr[na++] = tab[i];
+    }
+    free(tab);
+    if (na > 1) qsort(arr, na, sizeof(JGrpSlot), sum_key ? cmp_jgrp_desc : cmp_jgrp_cnt_desc);
+
+    OutBuf ob;
+    out_init(&ob, 1);
+    char hbuf[256];
+    if (sum_key) {
+        snprintf(hbuf, sizeof(hbuf), "# groupby %s sum(%s): %llu rows, %zu groups, total=%.6g\n",
+                 grp_key, sum_key, (unsigned long long)total_rows, na, grand_sum);
+    } else {
+        snprintf(hbuf, sizeof(hbuf), "# groupby %s: %llu rows, %zu groups\n",
+                 grp_key, (unsigned long long)total_rows, na);
+    }
+    out_str(&ob, hbuf);
+    size_t show = (top_n > 0 && (size_t)top_n < na) ? (size_t)top_n : (na < 20 ? na : 20);
+    for (size_t i = 0; i < show; i++) {
+        if (sum_key) {
+            snprintf(hbuf, sizeof(hbuf), "%s\t%llu\t%.6g\n", arr[i].key, (unsigned long long)arr[i].count, arr[i].sum);
+        } else {
+            snprintf(hbuf, sizeof(hbuf), "%s\t%llu\n", arr[i].key, (unsigned long long)arr[i].count);
+        }
+        out_str(&ob, hbuf);
+    }
+    if (na > show) {
+        out_str(&ob, "... (+"); out_u64(&ob, na - show); out_str(&ob, " more groups, use -n N)\n");
+    }
+    out_flush(&ob);
+    for (size_t i = 0; i < na; i++) free(arr[i].key);
+    free(arr);
+    return total_rows > 0 ? 0 : 1;
+}
+
 int cmd_j(int argc, char **argv) {
-    int max_depth = 2, max_rows = 5;
+    int max_depth = 2, max_rows = 5, top_n = 20;
     const char *tally_key = NULL;
+    const char *grp_key = NULL;
+    const char *sum_key = NULL;
     const char *cols_arg = NULL;
     const char *where_arg = NULL;
-    const char *fpath = NULL;
+    const char *files[256];
+    int nfiles = 0;
     const char *qpath = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (a[0] == '-' && a[1] == 'd') max_depth = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "2"));
         else if (a[0] == '-' && a[1] == 'm') max_rows = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "5"));
+        else if (a[0] == '-' && a[1] == 'n') top_n = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "20"));
         else if (a[0] == '-' && a[1] == 't') tally_key = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
+        else if (a[0] == '-' && a[1] == 'g') grp_key = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
+        else if (a[0] == '-' && a[1] == 'S') sum_key = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
         else if (a[0] == '-' && a[1] == 's') cols_arg = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
         else if (a[0] == '-' && a[1] == 'w') where_arg = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
-        else if (!fpath) fpath = a;
-        else if (!qpath) qpath = a;
+        else {
+            struct stat pst;
+            if (nfiles == 0 || grp_key || stat(a, &pst) == 0) {
+                if (nfiles < 256) files[nfiles++] = a;
+            } else if (!qpath) {
+                qpath = a;
+            }
+        }
     }
-    if (!fpath) {
-        const char *u = "usage: j [-d N] [-t key] [-w col=val] [-s k1,k2] [-m N] <file.json|jsonl|csv|tsv> [dot.path]\n";
+    if (nfiles == 0) {
+        const char *u = "usage: j [-d N] [-t key] [-g col [-S sumcol] [-n N]] [-w col=val] [-s k1,k2] [-m N] <file...> [dot.path]\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
+    if (grp_key) {
+        return cmd_j_groupby(grp_key, sum_key, top_n, files, nfiles);
+    }
+    const char *fpath = files[0];
 
     int fd = open(fpath, O_RDONLY);
     if (fd < 0) return 1;
@@ -1212,24 +1422,28 @@ int cmd_t(int argc, char **argv) {
             }
         }
     } else {
-        out_str(&ob, "FAIL (exit ");
+        out_str(&ob, "FAIL (rc=");
         out_u64(&ob, (uint64_t)rc);
         out_str(&ob, ", ");
         out_u64(&ob, nlines);
-        out_str(&ob, " lines -> filtered)\n");
-        size_t emitted = 0;
-        for (size_t i = 0; i < nlines && emitted < 80; i++) {
+        out_str(&ob, "L)\n");
+        size_t emitted = 0, emitted_bytes = 0;
+        for (size_t i = 0; i < nlines && emitted < 35 && emitted_bytes < 1600; i++) {
             const char *l = lines[i];
             if (!l[0]) continue;
+            if ((l[0] == '=' && l[1] == '=' && l[2] == '=') || (l[0] == '-' && l[1] == '-' && l[2] == '-')) continue;
             bool keep = (strstr(l, "FAIL") || strstr(l, "ERROR") || strstr(l, "error:") ||
                          strstr(l, "Error") || strstr(l, "AssertionError") || strstr(l, "assert") ||
                          strstr(l, "panic:") || strstr(l, "Expected") || strstr(l, "Received") ||
                          strstr(l, "expected") || strstr(l, "actual") || strstr(l, "failed") ||
-                         l[0] == 'E' || l[0] == '>' || (i + 3 >= nlines));
+                         l[0] == 'E' || l[0] == '>' || (i + 2 >= nlines));
             if (keep) {
-                out_str(&ob, l);
+                size_t ll = strlen(l);
+                if (ll > 140) ll = 140;
+                out_bytes(&ob, l, ll);
                 out_char(&ob, '\n');
                 emitted++;
+                emitted_bytes += ll + 1;
             }
         }
     }
