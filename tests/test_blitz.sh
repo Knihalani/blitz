@@ -372,6 +372,103 @@ if echo "$MVOUT" | grep -q "alice" && echo "$MVOUT" | grep -q "5.5"; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] v multi-file range view in one call"
 fi
+
+# Phase 1-4 Moonshot Regression Tests
+# 1. Streaming v on >16 MB file (previously returned rc=1!)
+python3 -c "f=open('$COLD_DIR/huge20m.csv','w'); f.write('a,b,c\n'); c='1,hello_world_row,99.9\n'*1000; [f.write(c) for _ in range(850)]; f.close()"
+HVOUT=$(v "$COLD_DIR/huge20m.csv:1-3")
+if echo "$HVOUT" | grep -q "a,b,c" && echo "$HVOUT" | grep -q "hello_world_row"; then
+    PASS=$((PASS + 1)); echo "  [PASS] streaming v on 19MB+ file (:1-3)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] streaming v on 19MB+ file (:1-3)"
+fi
+# 2. Recursive zero-index f -d 2
+mkdir -p "$COLD_DIR/tree/sub/deep" && echo "x" > "$COLD_DIR/tree/sub/deep/f.txt"
+FDOUT=$(f -d 2 "$COLD_DIR/tree")
+if echo "$FDOUT" | grep -q "sub/deep/ (1f)"; then
+    PASS=$((PASS + 1)); echo "  [PASS] recursive zero-index f -d 2"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] recursive zero-index f -d 2"
+fi
+# 3. .gitignore-aware zero-index cold q (with .gitignore present!)
+mkdir -p "$COLD_DIR/igrepo"
+printf '*.ignored\n!keep.ignored\n' > "$COLD_DIR/igrepo/.gitignore"
+echo "NEEDLE_IG" > "$COLD_DIR/igrepo/drop.ignored"
+echo "NEEDLE_IG" > "$COLD_DIR/igrepo/keep.ignored"
+echo "NEEDLE_IG" > "$COLD_DIR/igrepo/ok.txt"
+IGOUT=$(cd "$COLD_DIR/igrepo" && q -l NEEDLE_IG)
+if echo "$IGOUT" | grep -q "ok.txt" && echo "$IGOUT" | grep -q "keep.ignored" && ! echo "$IGOUT" | grep -q "drop.ignored"; then
+    PASS=$((PASS + 1)); echo "  [PASS] .gitignore-aware zero-index cold q (with !negation)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] .gitignore-aware zero-index cold q (with !negation)"
+fi
+# 4. Bounded {m,n} regex in FastRe + 252-state LazyDfa parity vs rg
+B_MN=$(q -c '[0-9]{4}-[0-9]{2}' src | awk '{print $1}')
+R_MN=$(rg -c --no-heading '[0-9]{4}-[0-9]{2}' src | awk -F: '{s+=$NF} END {print s+0}')
+if [ "$B_MN" = "$R_MN" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] bounded {m,n} regex parity with rg ($B_MN)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] bounded {m,n} regex parity with rg (blitz=$B_MN rg=$R_MN)"
+fi
+# 5. 16-bucket Fat Teddy single-pass alternation parity vs rg
+B_FT=$(q -c 'AKIA|ASIA|ghp_|gho_|github_pat_|hf_|sk-proj-|sk-ant-|xoxb-|xoxp-|AIza|-----BEGIN ' src | awk '{print $1}')
+R_FT=$(rg -c --no-heading 'AKIA|ASIA|ghp_|gho_|github_pat_|hf_|sk-proj-|sk-ant-|xoxb-|xoxp-|AIza|-----BEGIN ' src | awk -F: '{s+=$NF} END {print s+0}')
+if [ "$B_FT" = "$R_FT" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] 16-bucket Fat Teddy alternation parity with rg ($B_FT)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] 16-bucket Fat Teddy alternation parity with rg (blitz=$B_FT rg=$R_FT)"
+fi
+# 6. Zero-copy in-memory MCP (ping + notifications + tools/call isError)
+MCPOUT=$(printf '{"jsonrpc":"2.0","method":"notifications/initialized"}\n{"jsonrpc":"2.0","id":7,"method":"ping"}\n{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"blitz","arguments":{"cmd":"z --doctor"}}}\n' | ./bin/blitz --mcp)
+if echo "$MCPOUT" | grep -q '"id":7' && echo "$MCPOUT" | grep -q '"isError":false' && echo "$MCPOUT" | grep -q 'dfa_states=252'; then
+    PASS=$((PASS + 1)); echo "  [PASS] zero-copy in-memory MCP 2024-11-05 (ping + tools/call)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] zero-copy in-memory MCP 2024-11-05"
+fi
+# 7. Persistent Unix-socket server (--serve / --connect)
+SOCK="$COLD_DIR/b.sock"
+./bin/blitz --serve "$SOCK" &
+SPID=$!
+sleep 0.1
+SRVOUT=$(./bin/blitz --connect "$SOCK" z --doctor)
+./bin/blitz --connect "$SOCK" __QUIT__ >/dev/null 2>&1 || true
+wait "$SPID" 2>/dev/null || true
+if echo "$SRVOUT" | grep -q "fat_teddy=16"; then
+    PASS=$((PASS + 1)); echo "  [PASS] persistent Unix-socket --serve / --connect"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] persistent Unix-socket --serve / --connect"
+fi
+# 8. Cross-process persistent /dev/shm @seen cache
+SID="test_seen_$$"
+S1=$(BLITZ_SESSION_ID="$SID" ./bin/blitz v -D Makefile:1-4)
+S2=$(BLITZ_SESSION_ID="$SID" ./bin/blitz v -D Makefile:1-4)
+if echo "$S2" | grep -q "@seen:t1"; then
+    PASS=$((PASS + 1)); echo "  [PASS] cross-process /dev/shm @seen dedup across CLI calls"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] cross-process /dev/shm @seen dedup across CLI calls"
+fi
+# 9. b -T dynamic token governor
+BTOUT=$(b -T 30 "v Makefile:1-25" :: "v src/blitz.h:1-25")
+if [ "${#BTOUT}" -le 220 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] b -T dynamic batch token governor (${#BTOUT}B)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] b -T dynamic batch token governor (${#BTOUT}B)"
+fi
+# 10. Read-only native SQLite3 header peek (zero WAL corruption)
+python3 -c "import sqlite3; c=sqlite3.connect('$COLD_DIR/ro.db'); c.execute('PRAGMA journal_mode=WAL'); c.execute('CREATE TABLE t(a INT)'); c.commit(); c.close()"
+SQLOUT=$(j "$COLD_DIR/ro.db")
+if echo "$SQLOUT" | grep -q "sqlite3 (read-only)" && echo "$SQLOUT" | grep -q "journal=WAL"; then
+    PASS=$((PASS + 1)); echo "  [PASS] read-only native SQLite3 j peek (WAL safe)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] read-only native SQLite3 j peek"
+fi
+# 11. z --doctor self-diagnostics
+DOCOUT=$(z --doctor)
+if echo "$DOCOUT" | grep -q "dfa_states=252" && echo "$DOCOUT" | grep -q "fat_teddy=16"; then
+    PASS=$((PASS + 1)); echo "  [PASS] z --doctor self-diagnostics"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] z --doctor self-diagnostics"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""
