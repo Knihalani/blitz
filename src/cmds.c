@@ -49,17 +49,14 @@ static void compute_cwd_prefix(const char *root, const char *arg_path, char *out
     char base_rel[PATH_MAX];
     base_rel[0] = '\0';
     if (strncmp(cwd, root, rlen) == 0 && cwd[rlen] == '/') {
-        strncpy(base_rel, cwd + rlen + 1, sizeof(base_rel) - 1);
-        base_rel[sizeof(base_rel) - 1] = '\0';
+        snprintf(base_rel, sizeof(base_rel), "%s", cwd + rlen + 1);
     }
 
     if (!arg_path || arg_path[0] == '\0' || strcmp(arg_path, ".") == 0) {
-        strncpy(out_pref, base_rel, cap - 1);
-        out_pref[cap - 1] = '\0';
+        snprintf(out_pref, cap, "%s", base_rel);
     } else if (arg_path[0] == '/') {
         if (strncmp(arg_path, root, rlen) == 0 && arg_path[rlen] == '/') {
-            strncpy(out_pref, arg_path + rlen + 1, cap - 1);
-            out_pref[cap - 1] = '\0';
+            snprintf(out_pref, cap, "%s", arg_path + rlen + 1);
         }
     } else {
         const char *ap = arg_path;
@@ -821,6 +818,14 @@ static void *q_pool_worker(void *arg) {
     return NULL;
 }
 
+static void q_pool_prepare(void) {
+    pthread_mutex_lock(&g_qpool_mu);
+}
+
+static void q_pool_parent(void) {
+    pthread_mutex_unlock(&g_qpool_mu);
+}
+
 static void q_pool_after_fork(void) {
     pthread_mutex_init(&g_qpool_mu, NULL);
     pthread_cond_init(&g_qpool_cv_go, NULL);
@@ -839,7 +844,7 @@ static void q_pool_run(int nproc, const BlitzIndex *idx, const char *pat_str,
     if (g_qpool_n == 0) {
         static bool atfork_reg = false;
         if (!atfork_reg) {
-            pthread_atfork(NULL, NULL, q_pool_after_fork);
+            pthread_atfork(q_pool_prepare, q_pool_parent, q_pool_after_fork);
             atfork_reg = true;
         }
         g_qpool_n = nproc;

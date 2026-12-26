@@ -377,6 +377,8 @@ int blitz_run_daemon(const char *root, uint64_t root_hash) {
             break;
         }
         if (n == 0) break; /* idle timeout */
+        struct stat rst;
+        if (stat(ds.root, &rst) != 0) break; /* repo root deleted: exit cleanly */
 
         for (int i = 0; i < n; i++) {
             int fd = events[i].data.fd;

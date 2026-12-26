@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
@@ -66,18 +67,44 @@ bool blitz_find_root(const char *start_dir, char *out_root, size_t cap) {
     }
 
     /* Not in a git repo: use start_dir / cwd */
-    strncpy(cached_cur, cur, sizeof(cached_cur) - 1);
-    strncpy(cached_root, cur, sizeof(cached_root) - 1);
-    strncpy(out_root, cur, cap - 1);
-    out_root[cap - 1] = '\0';
+    snprintf(cached_cur, sizeof(cached_cur), "%s", cur);
+    snprintf(cached_root, sizeof(cached_root), "%s", cur);
+    snprintf(out_root, cap, "%s", cur);
     return true;
+}
+
+static const char *blitz_shm_dir(void) {
+    static char dir[128] = "";
+    if (dir[0]) return dir;
+    const char *override = getenv("BLITZ_SHM_DIR");
+    if (override && override[0]) {
+        snprintf(dir, sizeof(dir), "%s", override);
+        return dir;
+    }
+    struct statvfs sv;
+    /* Use /dev/shm if writable and >= 32 MB free; otherwise fall back to XDG_RUNTIME_DIR or /tmp (avoids 64MB Docker cliff!) */
+    if (statvfs("/dev/shm", &sv) == 0 && access("/dev/shm", W_OK) == 0) {
+        uint64_t avail = (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
+        if (avail >= (32ULL * 1024 * 1024)) {
+            snprintf(dir, sizeof(dir), "/dev/shm");
+            return dir;
+        }
+    }
+    const char *xdg = getenv("XDG_RUNTIME_DIR");
+    if (xdg && xdg[0] && access(xdg, W_OK) == 0) {
+        snprintf(dir, sizeof(dir), "%s", xdg);
+        return dir;
+    }
+    snprintf(dir, sizeof(dir), "/tmp");
+    return dir;
 }
 
 void blitz_shm_paths(uint64_t root_hash, char *idx_path, char *delta_path, char *sock_path) {
     uid_t uid = getuid();
-    if (idx_path)   snprintf(idx_path,   256, "/dev/shm/blitz-%u-%016llx.idx",   uid, (unsigned long long)root_hash);
-    if (delta_path) snprintf(delta_path, 256, "/dev/shm/blitz-%u-%016llx.delta", uid, (unsigned long long)root_hash);
-    if (sock_path)  snprintf(sock_path,  256, "/dev/shm/blitz-%u-%016llx.sock",  uid, (unsigned long long)root_hash);
+    const char *base = blitz_shm_dir();
+    if (idx_path)   snprintf(idx_path,   256, "%s/blitz-%u-%016llx.idx",   base, uid, (unsigned long long)root_hash);
+    if (delta_path) snprintf(delta_path, 256, "%s/blitz-%u-%016llx.delta", base, uid, (unsigned long long)root_hash);
+    if (sock_path)  snprintf(sock_path,  256, "%s/blitz-%u-%016llx.sock",  base, uid, (unsigned long long)root_hash);
 }
 
 /* =========================================================================

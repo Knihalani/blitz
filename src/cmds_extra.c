@@ -14,6 +14,8 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <spawn.h>
+extern char **environ;
 #include <limits.h>
 
 /* =========================================================================
@@ -1375,35 +1377,56 @@ int cmd_t(int argc, char **argv) {
         return 2;
     }
 
-    char cmd[4096];
-    size_t pos = 0;
-    for (int i = 1; i < argc && pos + 8 < sizeof(cmd); i++) {
-        if (i > 1) cmd[pos++] = ' ';
-        const char *a = argv[i];
-        bool need_q = (strchr(a, ' ') != NULL || strchr(a, '*') != NULL);
-        if (need_q) cmd[pos++] = '\'';
-        size_t al = strlen(a);
-        if (pos + al + 16 < sizeof(cmd)) { memcpy(cmd + pos, a, al); pos += al; }
-        if (need_q) cmd[pos++] = '\'';
-    }
-    memcpy(cmd + pos, " 2>&1", 6);
+    /* Direct posix_spawn + pipe (zero /bin/sh when argv is simple, bounded 4096-line buffer!) */
+    int pfd[2];
+    if (pipe(pfd) != 0) return 1;
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addclose(&fa, pfd[0]);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 1);
+    posix_spawn_file_actions_adddup2(&fa, pfd[1], 2);
+    posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-    FILE *fp = popen(cmd, "r");
-    if (!fp) return 1;
+    bool need_shell = (argc == 2 && (strchr(argv[1], ' ') || strchr(argv[1], '|') || strchr(argv[1], '&') || strchr(argv[1], ';')));
+    pid_t pid = -1;
+    int sp_rc;
+    if (need_shell) {
+        char *sh_argv[4] = { "sh", "-c", argv[1], NULL };
+        sp_rc = posix_spawnp(&pid, "sh", &fa, NULL, sh_argv, environ);
+    } else {
+        sp_rc = posix_spawnp(&pid, argv[1], &fa, NULL, &argv[1], environ);
+    }
+    posix_spawn_file_actions_destroy(&fa);
+    close(pfd[1]);
+    if (sp_rc != 0) { close(pfd[0]); return 127; }
+
+    FILE *fp = fdopen(pfd[0], "r");
+    if (!fp) { close(pfd[0]); waitpid(pid, NULL, 0); return 1; }
 
     char **lines = NULL;
     size_t nlines = 0, cap = 0;
+    const size_t MAX_BUF_LINES = 4096;
     char raw[4096], clean[4096];
     while (fgets(raw, sizeof(raw), fp)) {
         size_t cl = strip_ansi(raw, strlen(raw), clean);
         while (cl > 0 && (clean[cl - 1] == '\n' || clean[cl - 1] == ' ' || clean[cl - 1] == '\t')) clean[--cl] = '\0';
-        if (nlines >= cap) {
-            cap = cap ? cap * 2 : 256;
-            lines = (char **)realloc(lines, cap * sizeof(char *));
+        if (nlines < MAX_BUF_LINES) {
+            if (nlines >= cap) {
+                cap = cap ? cap * 2 : 256;
+                if (cap > MAX_BUF_LINES) cap = MAX_BUF_LINES;
+                lines = (char **)realloc(lines, cap * sizeof(char *));
+            }
+            lines[nlines++] = strdup(clean);
+        } else {
+            /* Keep first 256 lines + rolling tail of last 3840 lines (zero unbounded RAM on huge build logs!) */
+            free(lines[256]);
+            memmove(&lines[256], &lines[257], (MAX_BUF_LINES - 257) * sizeof(char *));
+            lines[MAX_BUF_LINES - 1] = strdup(clean);
         }
-        lines[nlines++] = strdup(clean);
     }
-    int status = pclose(fp);
+    fclose(fp);
+    int status = 0;
+    waitpid(pid, &status, 0);
     int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
 
     OutBuf ob;
