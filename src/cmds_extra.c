@@ -14,7 +14,11 @@
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/ioctl.h>
 #include <sys/wait.h>
+#ifndef FICLONE
+#define FICLONE _IOW(0x94, 9, int)
+#endif
 #include <spawn.h>
 extern char **environ;
 #include <limits.h>
@@ -1911,8 +1915,48 @@ static bool check_bracket_delta(const char *old_s, size_t ol, const char *new_s,
     return (ob == nb && op == np && os == ns);
 }
 
+/* Frontier 6: CoW reflink clone (FICLONE O(1) on Btrfs/XFS, transparent copy fallback on ext4/tmpfs) */
+static bool cow_clone_file(const char *src, const char *dst) {
+    int sfd = open(src, O_RDONLY);
+    if (sfd < 0) return false;
+    struct stat st;
+    if (fstat(sfd, &st) != 0) { close(sfd); return false; }
+    int dfd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 07777);
+    if (dfd < 0) { close(sfd); return false; }
+    if (ioctl(dfd, FICLONE, sfd) == 0) {
+        close(dfd); close(sfd);
+        return true;
+    }
+    char buf[65536];
+    ssize_t r;
+    while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+        ssize_t w = 0;
+        while (w < r) {
+            ssize_t k = write(dfd, buf + w, (size_t)(r - w));
+            if (k <= 0) { close(dfd); close(sfd); unlink(dst); return false; }
+            w += k;
+        }
+    }
+    close(dfd); close(sfd);
+    return true;
+}
+
+static void undo_snap_path(const char *fpath, char *out, size_t cap) {
+    char rp[PATH_MAX];
+    const char *p = realpath(fpath, rp) ? rp : fpath;
+    uint64_t h = blitz_hash64(p, strlen(p));
+    snprintf(out, cap, "/dev/shm/blitz-undo-%u-%016llx.snap", getuid(), (unsigned long long)h);
+}
+
+static void save_undo_snapshot(const char *fpath) {
+    char sp[256];
+    undo_snap_path(fpath, sp, sizeof(sp));
+    (void)cow_clone_file(fpath, sp);
+}
+
 int cmd_e(int argc, char **argv) {
     bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false, dry_run = false;
+    bool snap_mode = false, undo_mode = false, sandbox_mode = false, commit_sb = false, discard_sb = false, rename_mode = false;
     const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL, *line_range = NULL;
 
     for (int i = 1; i < argc; i++) {
@@ -1924,10 +1968,134 @@ int cmd_e(int argc, char **argv) {
         else if (strcmp(a, "-c") == 0 || strcmp(a, "--check") == 0) { syntax_check = true; }
         else if (strcmp(a, "-r") == 0 || strcmp(a, "--rollback") == 0) { rollback_on_fail = true; }
         else if (strcmp(a, "-t") == 0 && i + 1 < argc) { test_cmd = argv[++i]; }
+        else if (strcmp(a, "--snap") == 0) { snap_mode = true; }
+        else if (strcmp(a, "--undo") == 0) { undo_mode = true; }
+        else if (strcmp(a, "--sandbox") == 0) { sandbox_mode = true; }
+        else if (strcmp(a, "--commit") == 0) { commit_sb = true; }
+        else if (strcmp(a, "--discard") == 0) { discard_sb = true; }
+        else if (strcmp(a, "--rename") == 0) { rename_mode = true; }
+        else if (rename_mode && !old_s) old_s = a;
+        else if (rename_mode && !new_s) new_s = a;
         else if (line_range && !new_s) new_s = a;
         else if (sub_mode && !old_s) old_s = a;
         else if (sub_mode && !new_s) new_s = a;
         else if (!fpath) fpath = a;
+    }
+
+    /* Frontier 6: Snapshot / Undo (`e --snap FILE` / `e --undo FILE`) */
+    if (snap_mode && fpath) {
+        save_undo_snapshot(fpath);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "SNAP "); out_str(&ob, fpath); out_char(&ob, '\n'); out_flush(&ob);
+        return 0;
+    }
+    if (undo_mode && fpath) {
+        char sp[256];
+        undo_snap_path(fpath, sp, sizeof(sp));
+        if (!cow_clone_file(sp, fpath)) return 1;
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "UNDONE "); out_str(&ob, fpath); out_char(&ob, '\n'); out_flush(&ob);
+        return 0;
+    }
+    /* Frontier 6: Speculative CoW Sandbox (`e --sandbox FILE` / `--commit FILE` / `--discard FILE`) */
+    if ((sandbox_mode || commit_sb || discard_sb) && fpath) {
+        char sb[PATH_MAX + 32];
+        snprintf(sb, sizeof(sb), "%s.blitz.sandbox", fpath);
+        OutBuf ob; out_init(&ob, 1);
+        if (sandbox_mode) {
+            if (!cow_clone_file(fpath, sb)) return 1;
+            out_str(&ob, "SANDBOX "); out_str(&ob, sb); out_char(&ob, '\n'); out_flush(&ob);
+            return 0;
+        }
+        if (commit_sb) {
+            save_undo_snapshot(fpath);
+            if (rename(sb, fpath) != 0) return 1;
+            out_str(&ob, "COMMITTED "); out_str(&ob, fpath); out_char(&ob, '\n'); out_flush(&ob);
+            return 0;
+        }
+        unlink(sb);
+        out_str(&ob, "DISCARDED "); out_str(&ob, sb); out_char(&ob, '\n'); out_flush(&ob);
+        return 0;
+    }
+    /* Frontier 6: Project-Wide Whole-Word Atomic Rename (`e --rename [-n] OLD NEW [dir]`) */
+    if (rename_mode && old_s && new_s) {
+        char root[PATH_MAX];
+        if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+        BlitzIndex *idx = blitz_get_index(root, true);
+        if (!idx) return 2;
+        BlitzPattern pat;
+        if (!blitz_pattern_compile(&pat, old_s, true, false, true)) return 2;
+        uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
+        uint32_t lo = 0, hi = idx->hdr->num_files;
+        if (fpath && fpath[0]) blitz_path_prefix_range(idx, fpath, strlen(fpath), &lo, &hi);
+        int32_t nc = blitz_query_chunks(idx, &pat, lo, hi, cands);
+        size_t ol = strlen(old_s), nl = strlen(new_s);
+        int files_changed = 0, total_hits = 0;
+        uint32_t last_fid = UINT32_MAX;
+        for (int32_t ci = 0; ci < nc; ci++) {
+            uint32_t fid = idx->chunks[cands[ci]].file_id;
+            if (fid == last_fid || blitz_is_tombstoned(idx, fid)) continue;
+            last_fid = fid;
+            const FileEntry *fe = &idx->files[fid];
+            char full[PATH_MAX];
+            snprintf(full, sizeof(full), "%s/%.*s", root, (int)fe->path_len, idx->paths + fe->path_off);
+            int fd = open(full, O_RDONLY);
+            if (fd < 0) continue;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) { close(fd); continue; }
+            size_t sz = (size_t)st.st_size;
+            char *buf = (char *)malloc(sz + 1);
+            ssize_t got = read(fd, buf, sz);
+            close(fd);
+            if (got <= 0) { free(buf); continue; }
+            size_t ocap = (size_t)got + 1024;
+            char *out = (char *)malloc(ocap);
+            size_t o = 0, p = 0;
+            int hits = 0;
+            while (p < (size_t)got) {
+                const uint8_t *h = simd_memmem((const uint8_t *)(buf + p), (size_t)got - p, (const uint8_t *)old_s, ol);
+                if (!h) {
+                    size_t rem = (size_t)got - p;
+                    if (o + rem >= ocap) { ocap = (o + rem) * 2; out = (char *)realloc(out, ocap); }
+                    memcpy(out + o, buf + p, rem); o += rem;
+                    break;
+                }
+                size_t pos = (size_t)(h - (const uint8_t *)buf);
+                bool lok = (pos == 0) || !is_word_char((uint8_t)buf[pos - 1]);
+                bool rok = (pos + ol >= (size_t)got) || !is_word_char((uint8_t)buf[pos + ol]);
+                if (lok && rok) {
+                    size_t pre = pos - p;
+                    if (o + pre + nl + 16 >= ocap) { ocap = (o + pre + nl + 16) * 2; out = (char *)realloc(out, ocap); }
+                    memcpy(out + o, buf + p, pre); o += pre;
+                    memcpy(out + o, new_s, nl); o += nl;
+                    p = pos + ol;
+                    hits++;
+                } else {
+                    size_t adv = (pos - p) + 1;
+                    if (o + adv >= ocap) { ocap = (o + adv) * 2; out = (char *)realloc(out, ocap); }
+                    memcpy(out + o, buf + p, adv); o += adv;
+                    p += adv;
+                }
+            }
+            if (hits > 0) {
+                if (!dry_run) {
+                    save_undo_snapshot(full);
+                    (void)atomic_write_file(full, out, o, st.st_mode & 07777);
+                }
+                files_changed++;
+                total_hits += hits;
+            }
+            free(out); free(buf);
+        }
+        free(cands);
+        blitz_pattern_free(&pat);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, dry_run ? "DRY-RENAME " : "RENAMED ");
+        out_str(&ob, old_s); out_str(&ob, " -> "); out_str(&ob, new_s);
+        out_str(&ob, " ("); out_u64(&ob, (uint64_t)files_changed); out_str(&ob, " files, ");
+        out_u64(&ob, (uint64_t)total_hits); out_str(&ob, " hits)\n");
+        out_flush(&ob);
+        return files_changed > 0 ? 0 : 1;
     }
 
     if (line_range && new_s && fpath) {
@@ -2061,6 +2229,7 @@ int cmd_e(int argc, char **argv) {
         return 0;
     }
 
+    save_undo_snapshot(fpath);
     if (!atomic_write_file(fpath, out, o, st.st_mode & 07777)) { free(buf); free(out); return 1; }
     free(out);
 
