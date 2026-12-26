@@ -243,8 +243,9 @@ static void walk_dir(const char *root, const char *rel, const IgnoreList *il, Fi
         } else if (de->d_type == DT_REG) {
             is_reg = true;
         } else if (de->d_type == DT_UNKNOWN) {
-            char full[PATH_MAX];
-            snprintf(full, sizeof(full), "%s/%s", root, child_rel);
+            char full[PATH_MAX * 2];
+            int n = snprintf(full, sizeof(full), "%s/%s", root, child_rel);
+            if (n < 0 || (size_t)n >= sizeof(full)) continue;
             struct stat st;
             if (lstat(full, &st) != 0) continue;
             if (S_ISDIR(st.st_mode)) is_dir = true;

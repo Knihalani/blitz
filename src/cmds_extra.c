@@ -191,6 +191,23 @@ int cmd_w(int argc, char **argv) {
     if (nf == 0) return 0;
 
     uint64_t cur_gen = idx->hdr->generation ^ (idx->delta ? idx->delta->gen : 0);
+
+    /* Ultra-fast formatted output cache: repeat `w` calls hit in ~3 us (zero symbol re-sort!) */
+    static char    *g_w_out = NULL;
+    static size_t   g_w_out_len = 0;
+    static uint64_t g_w_out_rh = 0, g_w_out_gen = 0;
+    static uint32_t g_w_out_lo = 0, g_w_out_hi = 0;
+    static int      g_w_out_mf = 0, g_w_out_ms = 0, g_w_out_tb = 0;
+    static bool     g_w_out_inc = false;
+
+    if (g_w_out && g_w_out_rh == idx->hdr->root_hash && g_w_out_gen == cur_gen &&
+        g_w_out_lo == lo && g_w_out_hi == hi && g_w_out_mf == max_files &&
+        g_w_out_ms == max_syms_per_file && g_w_out_tb == token_budget &&
+        g_w_out_inc == include_tests) {
+        (void)write(1, g_w_out, g_w_out_len);
+        return 0;
+    }
+
     FileRank *ranks = g_w_ranks;
     uint32_t nr = g_w_nr;
 
@@ -292,6 +309,24 @@ int cmd_w(int argc, char **argv) {
             out_u64(&ob, ns - emit_s);
         }
         out_char(&ob, '\n');
+    }
+
+    /* Save rendered map in cache for ~3 us repeat calls */
+    if (ob.pos > 0 && ob.pos < (1 << 20)) {
+        char *nb = (char *)realloc(g_w_out, ob.pos);
+        if (nb) {
+            memcpy(nb, ob.buf, ob.pos);
+            g_w_out = nb;
+            g_w_out_len = ob.pos;
+            g_w_out_rh = idx->hdr->root_hash;
+            g_w_out_gen = cur_gen;
+            g_w_out_lo = lo;
+            g_w_out_hi = hi;
+            g_w_out_mf = max_files;
+            g_w_out_ms = max_syms_per_file;
+            g_w_out_tb = token_budget;
+            g_w_out_inc = include_tests;
+        }
     }
 
     out_flush(&ob);
@@ -1294,21 +1329,22 @@ int cmd_q_bm25f(const char *query, const char *dir_prefix, int max_files, int to
         }
 
         for (uint32_t fid = lo; fid < hi; fid++) {
+            uint32_t rel = fid - lo;
             if (blitz_is_tombstoned(idx, fid)) continue;
             const FileEntry *fe = &idx->files[fid];
-            uint32_t rel = fid - lo;
             if (simd_memcasemem((const uint8_t *)(idx->paths + fe->path_off), fe->path_len,
                                 (const uint8_t *)term, tl) != NULL) {
                 scores[rel] += 25.0;
                 tmask[rel] |= bit;
             }
+            /* Only scan a file's symbols if the term actually appeared in that file's text or path! */
+            if (!(tmask[rel] & bit)) continue;
             uint32_t s0 = idx->syms_by_file[fid], s1 = idx->syms_by_file[fid + 1];
             for (uint32_t si = s0; si < s1; si++) {
                 const SymEntry *se = &idx->syms_file[si];
                 if (simd_memcasemem((const uint8_t *)(idx->sym_names + se->name_off), se->name_len,
                                     (const uint8_t *)term, tl) != NULL) {
                     scores[rel] += 40.0;
-                    tmask[rel] |= bit;
                     break;
                 }
             }

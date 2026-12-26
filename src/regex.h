@@ -32,16 +32,18 @@ typedef struct {
     uint8_t target;
 } FastReIns;
 
-#define LAZY_DFA_MAX_STATES 256
-#define LAZY_DFA_DEAD       0xFFFFU
-#define LAZY_DFA_UNKNOWN    0xFFFEU
+#define LAZY_DFA_MAX_STATES 126
+#define LAZY_DFA_DEAD       0xFFU
+#define LAZY_DFA_UNKNOWN    0xFEU
 
 typedef struct {
     __uint128_t states[LAZY_DFA_MAX_STATES];
-    uint16_t    trans[LAZY_DFA_MAX_STATES][256];
+    uint8_t     trans[LAZY_DFA_MAX_STATES][256];
     uint8_t     accept[LAZY_DFA_MAX_STATES];
-    uint16_t    nstates;
-    uint16_t    start_state;
+    uint8_t     nstates;
+    uint8_t     start_state;
+    uint8_t     prefix[16];
+    uint8_t     prefix_len;
     bool        overflowed;
 } LazyDfa;
 

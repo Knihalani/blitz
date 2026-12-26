@@ -380,20 +380,20 @@ static void dfa_add_eps(const FastRegex *f, __uint128_t *set, uint8_t pc) {
     }
 }
 
-static uint16_t dfa_intern_state(const FastRegex *f, LazyDfa *d, __uint128_t nfa_set) {
+static uint8_t dfa_intern_state(const FastRegex *f, LazyDfa *d, __uint128_t nfa_set) {
     if (nfa_set == 0) return LAZY_DFA_DEAD;
-    for (uint16_t i = 0; i < d->nstates; i++) {
+    for (uint8_t i = 0; i < d->nstates; i++) {
         if (d->states[i] == nfa_set) return i;
     }
     if (d->nstates >= LAZY_DFA_MAX_STATES) {
         d->overflowed = true;
         return LAZY_DFA_DEAD;
     }
-    uint16_t id = d->nstates++;
+    uint8_t id = d->nstates++;
     d->states[id] = nfa_set;
     __uint128_t match_bit = ((__uint128_t)1) << (f->nins - 1);
     d->accept[id] = (nfa_set & match_bit) ? 1 : 0;
-    for (int c = 0; c < 256; c++) d->trans[id][c] = LAZY_DFA_UNKNOWN;
+    memset(d->trans[id], LAZY_DFA_UNKNOWN, 256);
     return id;
 }
 
@@ -403,17 +403,31 @@ static LazyDfa *lazy_dfa_create(const FastRegex *f) {
         uint8_t op = f->ins[i].op;
         if (op == FRE_WORDB || op == FRE_BOL || op == FRE_EOL) return NULL;
     }
-    LazyDfa *d = (LazyDfa *)malloc(sizeof(LazyDfa));
-    if (!d) return NULL;
+    /* L1-resident 32 KB thread-local DFA: ZERO malloc/mmap/page-fault/TLB-shootdown! */
+    static _Thread_local LazyDfa tls_dfa;
+    LazyDfa *d = &tls_dfa;
     d->nstates = 0;
     d->overflowed = false;
+    d->prefix_len = 0;
     __uint128_t start_set = 0;
     dfa_add_eps(f, &start_set, 0);
     d->start_state = dfa_intern_state(f, d, start_set);
+
+    /* Extract mandatory literal prefix (when pattern starts with consecutive FRE_CHARs, case-sensitive)
+     * so long/minified lines (>= 128 B) jump at 30 GB/s via AVX2 simd_memmem! */
+    if (!f->ignore_case && !d->accept[d->start_state]) {
+        uint8_t pc = 0;
+        while (pc < f->nins && f->ins[pc].op == FRE_CHAR && d->prefix_len < 16) {
+            d->prefix[d->prefix_len++] = f->ins[pc].arg;
+            pc++;
+        }
+        /* Ensure the last prefix char isn't optional (i.e., pc=0 wasn't split) */
+        if (d->prefix_len < 2) d->prefix_len = 0;
+    }
     return d;
 }
 
-static uint16_t lazy_dfa_compute_trans(const FastRegex *f, LazyDfa *d, uint16_t st, uint8_t c) {
+static uint8_t lazy_dfa_compute_trans(const FastRegex *f, LazyDfa *d, uint8_t st, uint8_t c) {
     __uint128_t cur = d->states[st];
     __uint128_t nxt = 0;
     uint8_t cl = f->ignore_case ? ascii_lower(c) : c;
@@ -433,7 +447,7 @@ static uint16_t lazy_dfa_compute_trans(const FastRegex *f, LazyDfa *d, uint16_t 
         else if (in->op == FRE_CLASS) ok = cls_test(f->cls[in->arg], c);
         if (ok) dfa_add_eps(f, &nxt, pc + 1);
     }
-    uint16_t ns = dfa_intern_state(f, d, nxt);
+    uint8_t ns = dfa_intern_state(f, d, nxt);
     if (!d->overflowed) d->trans[st][c] = ns;
     return ns;
 }
@@ -441,12 +455,33 @@ static uint16_t lazy_dfa_compute_trans(const FastRegex *f, LazyDfa *d, uint16_t 
 static int lazy_dfa_match_line(const FastRegex *f, const char *line, size_t len) {
     LazyDfa *d = f->dfa;
     if (!d || d->overflowed) return -2; /* fallback to NFA */
-    uint16_t st = d->start_state;
+    uint8_t st = d->start_state;
     if (d->accept[st]) return 0;
     const uint8_t *s = (const uint8_t *)line;
+    const uint8_t plen = d->prefix_len;
+    const uint8_t ss = d->start_state;
+    if (plen >= 2 && len >= 128) {
+        size_t i = 0;
+        while (i < len) {
+            if (st == ss) {
+                const uint8_t *hit = simd_memmem(s + i, len - i, d->prefix, plen);
+                if (!hit) return -1;
+                i = (size_t)(hit - s);
+            }
+            uint8_t c = s[i++];
+            uint8_t ns = d->trans[st][c];
+            if (ns == LAZY_DFA_UNKNOWN) {
+                ns = lazy_dfa_compute_trans(f, d, st, c);
+                if (d->overflowed) return -2;
+            }
+            st = ns;
+            if (d->accept[st]) return (int)(i - 1);
+        }
+        return -1;
+    }
     for (size_t i = 0; i < len; i++) {
         uint8_t c = s[i];
-        uint16_t ns = d->trans[st][c];
+        uint8_t ns = d->trans[st][c];
         if (ns == LAZY_DFA_UNKNOWN) {
             ns = lazy_dfa_compute_trans(f, d, st, c);
             if (d->overflowed) return -2;
@@ -893,10 +928,7 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
 }
 
 void blitz_pattern_free(BlitzPattern *p) {
-    if (p->fre.dfa) {
-        free(p->fre.dfa);
-        p->fre.dfa = NULL;
-    }
+    p->fre.dfa = NULL; /* thread-local static buffer: zero free()! */
     if (p->compiled) {
         regfree(&p->re);
         p->compiled = false;

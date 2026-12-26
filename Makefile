@@ -1,8 +1,9 @@
 CC := gcc
 CFLAGS := -O3 -march=native -mtune=native -flto=auto -fno-plt -fomit-frame-pointer \
+          -fvisibility=hidden -fno-semantic-interposition -ffunction-sections -fdata-sections \
           -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -std=gnu11 \
           -D_GNU_SOURCE -pthread
-LDFLAGS := -O3 -march=native -flto=auto -pthread
+LDFLAGS := -O3 -march=native -flto=auto -Wl,--gc-sections -pthread
 
 SRCS := src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c
 HDRS := src/blitz.h src/simd.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h

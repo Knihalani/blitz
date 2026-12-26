@@ -576,10 +576,12 @@ static void walk_small_repo(const char *root, const char *rel, SmallWalk *sw) {
         if (strcmp(nm, ".git") == 0 || strcmp(nm, "node_modules") == 0 ||
             strcmp(nm, "__pycache__") == 0 || strcmp(nm, "target") == 0 ||
             strcmp(nm, ".venv") == 0 || strcmp(nm, "venv") == 0) continue;
-        char child_rel[PATH_MAX], child_full[PATH_MAX];
-        if (rel[0]) snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, nm);
-        else snprintf(child_rel, sizeof(child_rel), "%s", nm);
-        snprintf(child_full, sizeof(child_full), "%s/%s", root, child_rel);
+        char child_rel[PATH_MAX], child_full[PATH_MAX * 2];
+        int cr = rel[0] ? snprintf(child_rel, sizeof(child_rel), "%s/%s", rel, nm)
+                        : snprintf(child_rel, sizeof(child_rel), "%s", nm);
+        if (cr < 0 || (size_t)cr >= sizeof(child_rel)) continue;
+        int cf = snprintf(child_full, sizeof(child_full), "%s/%s", root, child_rel);
+        if (cf < 0 || (size_t)cf >= sizeof(child_full)) continue;
         struct stat st;
         if (lstat(child_full, &st) != 0) continue;
         if (S_ISDIR(st.st_mode)) {
@@ -600,7 +602,7 @@ static int cmp_str_ptr_q(const void *a, const void *b) {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
-/* Parallel worker for high-candidate count/files-only `q` queries */
+/* Persistent lock-step worker pool for parallel `q` (zero pthread_create/join overhead!) */
 typedef struct {
     const BlitzIndex *idx;
     const char *pat_str;
@@ -620,16 +622,25 @@ typedef struct {
     uint64_t matching_files;
     uint32_t *matched_fids;
     uint32_t matched_fids_cnt;
+    uint32_t matched_fids_cap;
+    LineHit *hb;
 } QParTask;
 
-static void *q_par_worker(void *arg) {
-    QParTask *t = (QParTask *)arg;
+static void q_par_exec(QParTask *t) {
     BlitzPattern lpat;
-    if (!blitz_pattern_compile(&lpat, t->pat_str, t->fixed_str, t->ignore_case, t->whole_word)) return NULL;
-    LineHit *hb = (LineHit *)malloc(8192 * sizeof(LineHit));
-    if (!hb) { blitz_pattern_free(&lpat); return NULL; }
-    uint32_t fcap = t->files_only ? 256 : 0;
-    if (fcap) t->matched_fids = (uint32_t *)malloc(fcap * sizeof(uint32_t));
+    if (!blitz_pattern_compile(&lpat, t->pat_str, t->fixed_str, t->ignore_case, t->whole_word)) return;
+    if (!t->hb) {
+        t->hb = (LineHit *)malloc(8192 * sizeof(LineHit));
+        if (!t->hb) { blitz_pattern_free(&lpat); return; }
+    }
+    LineHit *hb = t->hb;
+    t->matches = 0;
+    t->matching_files = 0;
+    t->matched_fids_cnt = 0;
+    if (t->files_only && !t->matched_fids) {
+        t->matched_fids_cap = 256;
+        t->matched_fids = (uint32_t *)malloc(t->matched_fids_cap * sizeof(uint32_t));
+    }
     uint32_t lim = t->files_only ? 1 : 8192;
 
     if (t->scan_all) {
@@ -647,7 +658,10 @@ static void *q_par_worker(void *arg) {
                 t->matches += nh;
                 t->matching_files++;
                 if (t->files_only) {
-                    if (t->matched_fids_cnt >= fcap) { fcap *= 2; t->matched_fids = (uint32_t *)realloc(t->matched_fids, fcap * sizeof(uint32_t)); }
+                    if (t->matched_fids_cnt >= t->matched_fids_cap) {
+                        t->matched_fids_cap = t->matched_fids_cap ? t->matched_fids_cap * 2 : 256;
+                        t->matched_fids = (uint32_t *)realloc(t->matched_fids, t->matched_fids_cap * sizeof(uint32_t));
+                    }
                     t->matched_fids[t->matched_fids_cnt++] = fid;
                 }
             }
@@ -685,15 +699,110 @@ static void *q_par_worker(void *arg) {
                 t->matches += nh;
                 t->matching_files++;
                 if (t->files_only) {
-                    if (t->matched_fids_cnt >= fcap) { fcap *= 2; t->matched_fids = (uint32_t *)realloc(t->matched_fids, fcap * sizeof(uint32_t)); }
+                    if (t->matched_fids_cnt >= t->matched_fids_cap) {
+                        t->matched_fids_cap = t->matched_fids_cap ? t->matched_fids_cap * 2 : 256;
+                        t->matched_fids = (uint32_t *)realloc(t->matched_fids, t->matched_fids_cap * sizeof(uint32_t));
+                    }
                     t->matched_fids[t->matched_fids_cnt++] = fid;
                 }
             }
         }
     }
-    free(hb);
     blitz_pattern_free(&lpat);
+}
+
+#define Q_POOL_MAX 8
+static pthread_mutex_t g_qpool_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_qpool_cv_go = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t  g_qpool_cv_done = PTHREAD_COND_INITIALIZER;
+static pthread_t       g_qpool_th[Q_POOL_MAX];
+static QParTask        g_qpool_tasks[Q_POOL_MAX];
+static int             g_qpool_n = 0;
+static uint64_t        g_qpool_epoch = 0;
+static int             g_qpool_remaining = 0;
+
+static void *q_pool_worker(void *arg) {
+    int tid = (int)(intptr_t)arg;
+    uint64_t seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_qpool_mu);
+        while (g_qpool_epoch == seen) {
+            pthread_cond_wait(&g_qpool_cv_go, &g_qpool_mu);
+        }
+        seen = g_qpool_epoch;
+        pthread_mutex_unlock(&g_qpool_mu);
+
+        q_par_exec(&g_qpool_tasks[tid]);
+
+        pthread_mutex_lock(&g_qpool_mu);
+        if (--g_qpool_remaining == 0) {
+            pthread_cond_signal(&g_qpool_cv_done);
+        }
+        pthread_mutex_unlock(&g_qpool_mu);
+    }
     return NULL;
+}
+
+static void q_pool_after_fork(void) {
+    pthread_mutex_init(&g_qpool_mu, NULL);
+    pthread_cond_init(&g_qpool_cv_go, NULL);
+    pthread_cond_init(&g_qpool_cv_done, NULL);
+    g_qpool_n = 0;
+    g_qpool_epoch = 0;
+    g_qpool_remaining = 0;
+}
+
+static void q_pool_run(int nproc, const BlitzIndex *idx, const char *pat_str,
+                       bool fixed, bool ignore_case, bool whole_word,
+                       const uint32_t *cands, int32_t ncands, bool scan_all,
+                       uint32_t file_lo, uint32_t file_hi,
+                       const char *glob_pat, bool files_only) {
+    if (nproc > Q_POOL_MAX) nproc = Q_POOL_MAX;
+    if (g_qpool_n == 0) {
+        static bool atfork_reg = false;
+        if (!atfork_reg) {
+            pthread_atfork(NULL, NULL, q_pool_after_fork);
+            atfork_reg = true;
+        }
+        g_qpool_n = nproc;
+        for (int t = 1; t < g_qpool_n; t++) {
+            pthread_create(&g_qpool_th[t], NULL, q_pool_worker, (void *)(intptr_t)t);
+            pthread_detach(g_qpool_th[t]);
+        }
+    }
+    int active = g_qpool_n;
+    for (int t = 0; t < active; t++) {
+        g_qpool_tasks[t].idx = idx;
+        g_qpool_tasks[t].pat_str = pat_str;
+        g_qpool_tasks[t].fixed_str = fixed;
+        g_qpool_tasks[t].ignore_case = ignore_case;
+        g_qpool_tasks[t].whole_word = whole_word;
+        g_qpool_tasks[t].cands = cands;
+        g_qpool_tasks[t].ncands = ncands;
+        g_qpool_tasks[t].scan_all = scan_all;
+        g_qpool_tasks[t].file_lo = file_lo;
+        g_qpool_tasks[t].file_hi = file_hi;
+        g_qpool_tasks[t].glob_pat = glob_pat;
+        g_qpool_tasks[t].files_only = files_only;
+        g_qpool_tasks[t].tid = t;
+        g_qpool_tasks[t].nthreads = active;
+    }
+    if (active > 1) {
+        pthread_mutex_lock(&g_qpool_mu);
+        g_qpool_remaining = active - 1;
+        g_qpool_epoch++;
+        pthread_cond_broadcast(&g_qpool_cv_go);
+        pthread_mutex_unlock(&g_qpool_mu);
+    }
+    /* Main thread executes shard 0 immediately (zero wake latency!) */
+    q_par_exec(&g_qpool_tasks[0]);
+    if (active > 1) {
+        pthread_mutex_lock(&g_qpool_mu);
+        while (g_qpool_remaining > 0) {
+            pthread_cond_wait(&g_qpool_cv_done, &g_qpool_mu);
+        }
+        pthread_mutex_unlock(&g_qpool_mu);
+    }
 }
 
 static int cmd_q(int argc, char **argv) {
@@ -1066,42 +1175,27 @@ static int cmd_q(int argc, char **argv) {
     size_t byte_budget = (token_budget > 0) ? (size_t)token_budget * 4 : 0;
     size_t emitted_bytes = 0;
 
-    /* Multi-threaded AVX2 parallel fast path for high-candidate count/files-only scans */
-    int nproc = (int)sysconf(_SC_NPROCESSORS_ONLN);
-    if (nproc > 8) nproc = 8;
+    /* Multi-threaded AVX2 parallel fast path via persistent fork-safe worker pool */
+    static int cached_nproc = 0;
+    if (cached_nproc == 0) {
+        cached_nproc = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        if (cached_nproc > Q_POOL_MAX) cached_nproc = Q_POOL_MAX;
+        if (cached_nproc < 1) cached_nproc = 1;
+    }
+    int nproc = cached_nproc;
     if (nproc >= 2 && (count_only || files_only) && max_matches == 0 &&
         ((scan_all && (file_hi - file_lo) >= 64) || (!scan_all && ncands >= 192))) {
-        pthread_t th[8];
-        QParTask tasks[8];
-        memset(tasks, 0, sizeof(tasks));
-        for (int t = 0; t < nproc; t++) {
-            tasks[t].idx = idx;
-            tasks[t].pat_str = pattern;
-            tasks[t].fixed_str = fixed;
-            tasks[t].ignore_case = ignore_case;
-            tasks[t].whole_word = whole_word;
-            tasks[t].cands = cands;
-            tasks[t].ncands = ncands;
-            tasks[t].scan_all = scan_all;
-            tasks[t].file_lo = file_lo;
-            tasks[t].file_hi = file_hi;
-            tasks[t].glob_pat = glob_pat;
-            tasks[t].files_only = files_only;
-            tasks[t].tid = t;
-            tasks[t].nthreads = nproc;
-            pthread_create(&th[t], NULL, q_par_worker, &tasks[t]);
-        }
-        for (int t = 0; t < nproc; t++) {
-            pthread_join(th[t], NULL);
-            total_matches += tasks[t].matches;
-            matching_files += tasks[t].matching_files;
-            if (files_only && tasks[t].matched_fids) {
-                for (uint32_t k = 0; k < tasks[t].matched_fids_cnt; k++) {
-                    const FileEntry *fe = &idx->files[tasks[t].matched_fids[k]];
+        q_pool_run(nproc, idx, pattern, fixed, ignore_case, whole_word,
+                   cands, ncands, scan_all, file_lo, file_hi, glob_pat, files_only);
+        for (int t = 0; t < g_qpool_n; t++) {
+            total_matches += g_qpool_tasks[t].matches;
+            matching_files += g_qpool_tasks[t].matching_files;
+            if (files_only && g_qpool_tasks[t].matched_fids) {
+                for (uint32_t k = 0; k < g_qpool_tasks[t].matched_fids_cnt; k++) {
+                    const FileEntry *fe = &idx->files[g_qpool_tasks[t].matched_fids[k]];
                     out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
                     out_char(&ob, '\n');
                 }
-                free(tasks[t].matched_fids);
             }
         }
     } else if (scan_all) {
@@ -2825,7 +2919,7 @@ static int cmd_z(int argc, char **argv) {
     }
 
     if (stats || !rebuild) {
-        char buf[512];
+        char buf[PATH_MAX + 256];
         snprintf(buf, sizeof(buf),
                  "root=%s files=%u chunks=%u lines=%u syms=%u tris=%u src=%.2fMB idx=%.2fMB delta=%u daemon=%s\n",
                  idx->root, idx->hdr->num_files, idx->hdr->num_chunks, idx->hdr->num_lines,

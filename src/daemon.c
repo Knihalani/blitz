@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "daemon.h"
 #include "index.h"
 #include "simd.h"
@@ -63,9 +66,10 @@ typedef struct {
 
 static void daemon_add_watch_recursive(DaemonState *ds, const char *rel) {
     if (ds->watch_cnt >= MAX_WATCHES) return;
-    char full[PATH_MAX];
-    if (rel[0]) snprintf(full, sizeof(full), "%s/%s", ds->root, rel);
-    else        snprintf(full, sizeof(full), "%s", ds->root);
+    char full[PATH_MAX * 2];
+    int fn = rel[0] ? snprintf(full, sizeof(full), "%s/%s", ds->root, rel)
+                    : snprintf(full, sizeof(full), "%s", ds->root);
+    if (fn < 0 || (size_t)fn >= sizeof(full)) return;
 
     uint32_t mask = IN_CLOSE_WRITE | IN_MODIFY | IN_MOVED_TO | IN_MOVED_FROM |
                     IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_ATTRIB;
@@ -89,16 +93,16 @@ static void daemon_add_watch_recursive(DaemonState *ds, const char *rel) {
         if (blitz_is_ignored_name(name, true)) continue;
         bool is_dir = (de->d_type == DT_DIR);
         if (de->d_type == DT_UNKNOWN) {
-            char sub[PATH_MAX];
-            snprintf(sub, sizeof(sub), "%s/%s", full, name);
+            char sub[PATH_MAX * 2 + 260];
+            int sn = snprintf(sub, sizeof(sub), "%s/%s", full, name);
             struct stat st;
-            if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
+            if (sn > 0 && (size_t)sn < sizeof(sub) && lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) is_dir = true;
         }
         if (is_dir) {
             char child[PATH_MAX];
-            if (rel[0]) snprintf(child, sizeof(child), "%s/%s", rel, name);
-            else        snprintf(child, sizeof(child), "%s", name);
-            daemon_add_watch_recursive(ds, child);
+            int cn = rel[0] ? snprintf(child, sizeof(child), "%s/%s", rel, name)
+                            : snprintf(child, sizeof(child), "%s", name);
+            if (cn > 0 && (size_t)cn < sizeof(child)) daemon_add_watch_recursive(ds, child);
         }
     }
     closedir(d);
@@ -149,8 +153,9 @@ static int32_t daemon_find_base_fid(const DaemonState *ds, const char *rel_path)
 static void daemon_update_file(DaemonState *ds, const char *rel_path) {
     if (!ds->delta || !ds->hdr) return;
 
-    char full[PATH_MAX];
-    snprintf(full, sizeof(full), "%s/%s", ds->root, rel_path);
+    char full[PATH_MAX * 2];
+    int fn = snprintf(full, sizeof(full), "%s/%s", ds->root, rel_path);
+    if (fn < 0 || (size_t)fn >= sizeof(full)) return;
 
     struct stat st;
     bool exists = (lstat(full, &st) == 0 && S_ISREG(st.st_mode));

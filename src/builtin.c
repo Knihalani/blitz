@@ -53,6 +53,7 @@ static int run_builtin(char cmd, const char *name, WORD_LIST *list) {
 #define DEFINE_BLITZ_BUILTIN(C, SHORT_DOC) \
     static int C##_builtin(WORD_LIST *list) { return run_builtin(#C[0], #C, list); } \
     static char *C##_doc[] = { SHORT_DOC, (char *)0 }; \
+    __attribute__((visibility("default"))) \
     struct builtin C##_struct = { #C, C##_builtin, BUILTIN_ENABLED, C##_doc, SHORT_DOC, (char *)0 };
 
 DEFINE_BLITZ_BUILTIN(q, "q [-iwFclS] [-C N] [-m N] [-T TOK] [-g GLOB] [-W N] [--raw] PATTERN [PATH]")
