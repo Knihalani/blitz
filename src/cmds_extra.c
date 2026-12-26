@@ -1,6 +1,7 @@
 #include "cmds.h"
 #include "blitz.h"
 #include "simd.h"
+#include "struct_idx.h"
 #include "index.h"
 #include "regex.h"
 #include "symbols.h"
@@ -799,38 +800,10 @@ static void j_summarize(JParse *jp, OutBuf *ob, int depth, int max_depth) {
     out_bytes(ob, jp->s + st, jp->pos - st);
 }
 
-/* Extract raw value of `"key": <val>` inside a JSON object slice `[os, oe)` */
+/* Extract value of `"key"` or nested dot-path `"a.b.c"` inside a JSON object slice `[os, oe)` */
 static bool j_extract_obj_field(const char *s, size_t os, size_t oe, const char *key,
                                 char *out, size_t cap) {
-    size_t klen = strlen(key);
-    JParse jp = { .s = s, .len = oe, .pos = os };
-    j_ws(&jp);
-    if (jp.pos >= jp.len || jp.s[jp.pos] != '{') return false;
-    jp.pos++;
-    while (jp.pos < jp.len && jp.s[jp.pos] != '}') {
-        j_ws(&jp);
-        if (jp.pos >= jp.len || jp.s[jp.pos] != '"') break;
-        size_t ks = jp.pos + 1;
-        j_skip_str(&jp);
-        size_t ke = jp.pos - 1;
-        j_ws(&jp);
-        if (jp.pos < jp.len && jp.s[jp.pos] == ':') jp.pos++;
-        j_ws(&jp);
-        size_t vs = jp.pos;
-        j_skip_val(&jp);
-        size_t ve = jp.pos;
-        if (ke - ks == klen && memcmp(jp.s + ks, key, klen) == 0) {
-            if (ve > vs + 1 && jp.s[vs] == '"' && jp.s[ve - 1] == '"') { vs++; ve--; }
-            size_t l = ve - vs;
-            if (l >= cap) l = cap - 1;
-            memcpy(out, jp.s + vs, l);
-            out[l] = '\0';
-            return true;
-        }
-        j_ws(&jp);
-        if (jp.pos < jp.len && jp.s[jp.pos] == ',') jp.pos++;
-    }
-    return false;
+    return sidx_json_get_path(s + os, oe - os, key, out, cap);
 }
 
 typedef struct {
@@ -931,27 +904,27 @@ static int cmd_j_groupby(const char *grp_key, const char *sum_key, int top_n,
             double dv = 0.0;
 
             if (is_csv) {
-                int col = 0; size_t cs = 0;
-                for (size_t k = 0; k <= ll; k++) {
-                    if (k == ll || line[k] == delim) {
-                        size_t vl = k - cs;
-                        if (col == gcol) {
-                            if (vl >= sizeof(gval)) vl = sizeof(gval) - 1;
-                            memcpy(gval, line + cs, vl); gval[vl] = '\0';
-                            has_g = (vl > 0);
-                        }
-                        if (scol >= 0 && col == scol) {
-                            if (vl >= sizeof(sval)) vl = sizeof(sval) - 1;
-                            memcpy(sval, line + cs, vl); sval[vl] = '\0';
-                            dv = strtod(sval, NULL);
-                        }
-                        col++; cs = k + 1;
-                    }
+                const char *cols[128]; size_t clens[128];
+                int nc = sidx_csv_split_row(line, ll, delim, cols, clens, 128);
+                if (gcol >= 0 && gcol < nc) {
+                    size_t vl = clens[gcol] < sizeof(gval) - 1 ? clens[gcol] : sizeof(gval) - 1;
+                    memcpy(gval, cols[gcol], vl); gval[vl] = '\0';
+                    has_g = (vl > 0);
+                }
+                if (scol >= 0 && scol < nc) {
+                    size_t vl = clens[scol] < sizeof(sval) - 1 ? clens[scol] : sizeof(sval) - 1;
+                    memcpy(sval, cols[scol], vl); sval[vl] = '\0';
+                    dv = strtod(sval, NULL);
                 }
             } else {
-                has_g = jsonl_extract_field(line, ll, gneedle, (size_t)gnlen, gval, sizeof(gval));
-                if (has_g && sum_key && jsonl_extract_field(line, ll, sneedle, (size_t)snlen, sval, sizeof(sval))) {
-                    dv = strtod(sval, NULL);
+                has_g = (strchr(grp_key, '.') != NULL)
+                    ? sidx_json_get_path(line, ll, grp_key, gval, sizeof(gval))
+                    : jsonl_extract_field(line, ll, gneedle, (size_t)gnlen, gval, sizeof(gval));
+                if (has_g && sum_key) {
+                    bool has_s = (strchr(sum_key, '.') != NULL)
+                        ? sidx_json_get_path(line, ll, sum_key, sval, sizeof(sval))
+                        : jsonl_extract_field(line, ll, sneedle, (size_t)snlen, sval, sizeof(sval));
+                    if (has_s) dv = strtod(sval, NULL);
                 }
             }
             if (!has_g) continue;
