@@ -1184,7 +1184,7 @@ static int cmd_q(int argc, char **argv) {
     }
     int nproc = cached_nproc;
     if (nproc >= 2 && (count_only || files_only) && max_matches == 0 &&
-        ((scan_all && (file_hi - file_lo) >= 64) || (!scan_all && ncands >= 192))) {
+        ((scan_all && (file_hi - file_lo) >= 128) || (!scan_all && ncands >= 600))) {
         q_pool_run(nproc, idx, pattern, fixed, ignore_case, whole_word,
                    cands, ncands, scan_all, file_lo, file_hi, glob_pat, files_only);
         for (int t = 0; t < g_qpool_n; t++) {
