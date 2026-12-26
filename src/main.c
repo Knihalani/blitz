@@ -1,5 +1,6 @@
 #include "cmds.h"
 #include "blitz.h"
+#include "shm_bus.h"
 #include <ctype.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -268,6 +269,76 @@ static int run_connect(const char *sock_path, int argc, char **argv) {
     return (int)hdr[0];
 }
 
+/* Frontier 4: Lock-free /dev/shm SPSC futex bus server & client */
+static int run_bus_serve(const char *name) {
+    BlitzShmBus *bus = blitz_bus_open(name, true);
+    if (!bus) return 1;
+    uint32_t seen = 0;
+    for (;;) {
+        while (__atomic_load_n(&bus->req_seq, __ATOMIC_ACQUIRE) == seen) {
+            bus_futex_wait(&bus->req_seq, seen);
+        }
+        seen = __atomic_load_n(&bus->req_seq, __ATOMIC_ACQUIRE);
+        uint32_t rlen = bus->req_len;
+        if (rlen >= BLITZ_BUS_REQ_CAP) rlen = BLITZ_BUS_REQ_CAP - 1;
+        bus->req_buf[rlen] = '\0';
+        if (strcmp(bus->req_buf, "__QUIT__") == 0) {
+            bus->resp_rc = 0; bus->resp_len = 0;
+            __atomic_store_n(&bus->resp_seq, seen, __ATOMIC_RELEASE);
+            bus_futex_wake(&bus->resp_seq);
+            break;
+        }
+        char *argv[64];
+        int argc = split_cmdline(bus->req_buf, argv, 64);
+        BlitzMemCapture cap = {0};
+        cap.limit = BLITZ_BUS_RESP_CAP - 1;
+        int rc = 0;
+        if (argc > 0 && argv[0][0]) {
+            g_blitz_capture = &cap;
+            rc = blitz_dispatch(argv[0][0], argc, argv);
+            g_blitz_capture = NULL;
+        }
+        uint32_t out_n = (uint32_t)(cap.len < BLITZ_BUS_RESP_CAP ? cap.len : BLITZ_BUS_RESP_CAP);
+        if (out_n > 0 && cap.data) memcpy(bus->resp_buf, cap.data, out_n);
+        bus->resp_rc = rc;
+        bus->resp_len = out_n;
+        free(cap.data);
+        __atomic_store_n(&bus->resp_seq, seen, __ATOMIC_RELEASE);
+        bus_futex_wake(&bus->resp_seq);
+    }
+    blitz_bus_close(bus);
+    char path[256];
+    snprintf(path, sizeof(path), "/dev/shm/blitz-bus-%u-%s.shm", getuid(), name);
+    unlink(path);
+    return 0;
+}
+
+static int run_bus_call(const char *name, int argc, char **argv) {
+    BlitzShmBus *bus = blitz_bus_open(name, false);
+    if (!bus) return 1;
+    size_t pos = 0;
+    for (int i = 0; i < argc && pos + 8 < BLITZ_BUS_REQ_CAP; i++) {
+        if (i > 0) bus->req_buf[pos++] = ' ';
+        bool q = (strchr(argv[i], ' ') != NULL);
+        if (q) bus->req_buf[pos++] = '"';
+        size_t l = strlen(argv[i]);
+        if (pos + l + 4 < BLITZ_BUS_REQ_CAP) { memcpy(bus->req_buf + pos, argv[i], l); pos += l; }
+        if (q) bus->req_buf[pos++] = '"';
+    }
+    bus->req_buf[pos] = '\0';
+    bus->req_len = (uint32_t)pos;
+    uint32_t next = __atomic_load_n(&bus->req_seq, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&bus->req_seq, next, __ATOMIC_RELEASE);
+    bus_futex_wake(&bus->req_seq);
+    while (__atomic_load_n(&bus->resp_seq, __ATOMIC_ACQUIRE) != next) {
+        bus_futex_wait(&bus->resp_seq, next - 1);
+    }
+    if (bus->resp_len > 0) (void)write(1, bus->resp_buf, bus->resp_len);
+    int rc = bus->resp_rc;
+    blitz_bus_close(bus);
+    return rc;
+}
+
 static bool append_idempotent(const char *path, const char *marker, const char *block) {
     FILE *fp = fopen(path, "r");
     if (fp) {
@@ -385,6 +456,8 @@ int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--mcp") == 0)  return run_mcp();
     if (argc >= 3 && strcmp(argv[1], "--serve") == 0) return run_serve(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "--connect") == 0) return run_connect(argv[2], argc - 3, argv + 3);
+    if (argc >= 3 && strcmp(argv[1], "--bus-serve") == 0) return run_bus_serve(argv[2]);
+    if (argc >= 4 && strcmp(argv[1], "--bus-call") == 0) return run_bus_call(argv[2], argc - 3, argv + 3);
 
     /* Invoked as `blitz <cmd> ...` */
     if (argc >= 2 && argv[1][0] != '\0' && argv[1][1] == '\0') {
