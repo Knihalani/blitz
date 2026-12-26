@@ -5,12 +5,23 @@ CFLAGS := -O3 -march=native -mtune=native -flto=auto -fno-plt -fomit-frame-point
           -D_GNU_SOURCE -pthread
 LDFLAGS := -O3 -march=native -flto=auto -Wl,--gc-sections -pthread
 
-SRCS := src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c
-HDRS := src/blitz.h src/simd.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
+SRCS := src/jit.c src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c
+HDRS := src/blitz.h src/simd.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
 
 CMDS := q f v o k n u b z w g j t e
 
-.PHONY: all clean install test bench
+.PHONY: all clean install test bench pgo
+
+pgo:
+	rm -rf /tmp/blitz-pgo bin && mkdir -p /tmp/blitz-pgo bin
+	$(CC) $(CFLAGS) -fprofile-generate=/tmp/blitz-pgo $(SRCS) src/main.c -o bin/blitz $(LDFLAGS) -fprofile-generate=/tmp/blitz-pgo
+	./bin/blitz q -c 'static\s+int\s+cmd_\w+' src >/dev/null || true
+	./bin/blitz q -c '[0-9]{4}-[0-9]{2}' src >/dev/null || true
+	./bin/blitz q -K src >/dev/null || true
+	./bin/blitz f -d 2 src >/dev/null || true
+	$(CC) $(CFLAGS) -fprofile-use=/tmp/blitz-pgo -fprofile-correction $(SRCS) src/main.c -o bin/blitz $(LDFLAGS) -fprofile-use=/tmp/blitz-pgo
+	strip -s bin/blitz
+	rm -rf /tmp/blitz-pgo
 
 all: bin/blitz bin/libblitz.so symlinks
 
