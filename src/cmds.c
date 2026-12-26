@@ -1930,6 +1930,29 @@ static uint32_t seen_check_or_record(uint64_t ph, uint32_t s, uint32_t e, uint64
     return 0;
 }
 
+/* Frontier 7: Fast bounded Levenshtein edit distance for 1-line "did you mean?" hints */
+static int fast_edit_dist(const char *a, size_t al, const char *b, size_t bl) {
+    if (al > 64 || bl > 64) return 99;
+    if ((al > bl ? al - bl : bl - al) > 3) return 99;
+    int prev[65], cur[65];
+    for (size_t j = 0; j <= bl; j++) prev[j] = (int)j;
+    for (size_t i = 1; i <= al; i++) {
+        cur[0] = (int)i;
+        int row_min = cur[0];
+        for (size_t j = 1; j <= bl; j++) {
+            int cost = (ascii_lower((uint8_t)a[i - 1]) == ascii_lower((uint8_t)b[j - 1])) ? 0 : 1;
+            int m = prev[j] + 1;
+            if (cur[j - 1] + 1 < m) m = cur[j - 1] + 1;
+            if (prev[j - 1] + cost < m) m = prev[j - 1] + cost;
+            cur[j] = m;
+            if (m < row_min) row_min = m;
+        }
+        if (row_min > 3) return 99;
+        memcpy(prev, cur, (bl + 1) * sizeof(int));
+    }
+    return prev[bl];
+}
+
 static int cmd_v(int argc, char **argv) {
     bool show_nums = false;
     bool skeleton = false;
@@ -1937,6 +1960,7 @@ static int cmd_v(int argc, char **argv) {
     bool compact_code = false;
     bool raw_mode = false;
     bool delta_seen = (getenv("BLITZ_DELTA") != NULL);
+    const char *for_query = NULL;
     int preview_edges = 0;
     int clip_w = 0;
     int token_budget = 0;
@@ -1952,6 +1976,7 @@ static int cmd_v(int argc, char **argv) {
     int shown = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--for") == 0 && i + 1 < argc) { for_query = argv[++i]; continue; }
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'n') show_nums = true;
@@ -2144,11 +2169,79 @@ static int cmd_v(int argc, char **argv) {
         }
 
         if (!fbuf || nlines == 0) {
+            /* Frontier 7: Actionable 1-line edit-distance "did you mean?" hint */
+            if (!idx) idx = blitz_get_index(root, false);
+            if (idx && fpath[0]) {
+                const char *base = strrchr(fpath, '/');
+                const char *qname = base ? base + 1 : fpath;
+                size_t ql = strlen(qname);
+                int best_d = 4;
+                uint32_t best_fid = UINT32_MAX;
+                for (uint32_t fid = 0; fid < idx->hdr->num_files; fid++) {
+                    if (blitz_is_tombstoned(idx, fid)) continue;
+                    const FileEntry *fe = &idx->files[fid];
+                    const char *p = idx->paths + fe->path_off;
+                    const char *pb = p + fe->dir_len;
+                    size_t pbl = fe->path_len - fe->dir_len;
+                    int d = fast_edit_dist(qname, ql, pb, pbl);
+                    if (d < best_d) { best_d = d; best_fid = fid; }
+                }
+                if (best_fid != UINT32_MAX) {
+                    const FileEntry *fe = &idx->files[best_fid];
+                    OutBuf eob; out_init(&eob, 2);
+                    out_str(&eob, "not found: "); out_str(&eob, fpath);
+                    out_str(&eob, " (did you mean "); out_bytes(&eob, idx->paths + fe->path_off, fe->path_len);
+                    out_str(&eob, "?)\n"); out_flush(&eob);
+                }
+            }
             free(heap_buf); free(heap_lines);
             continue;
         }
 
         shown++;
+
+        /* Frontier 7: Task-Conditioned Structural Span Pruning (`v --for "query" [-T 400] FILE`) */
+        if (for_query && for_query[0]) {
+            char qterms[8][48]; size_t qtl[8]; int nqt = 0;
+            const char *qp = for_query;
+            while (*qp && nqt < 8) {
+                while (*qp && !is_word_char((uint8_t)*qp)) qp++;
+                size_t l = 0;
+                while (*qp && is_word_char((uint8_t)*qp) && l < 47) qterms[nqt][l++] = (char)ascii_lower((uint8_t)*qp++);
+                if (l >= 2) { qterms[nqt][l] = '\0'; qtl[nqt++] = l; }
+            }
+            out_str(&ob, "# pruned "); out_str(&ob, fpath); out_str(&ob, " for=\""); out_str(&ob, for_query); out_str(&ob, "\"\n");
+            size_t bmax = token_budget > 0 ? (size_t)token_budget * 4 : 2000;
+            size_t bent = 0;
+            uint32_t last_emit = UINT32_MAX;
+            for (uint32_t ln = 0; ln < nlines && bent < bmax; ln++) {
+                uint32_t ls = flines[ln], le = flines[ln + 1];
+                while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                if (le == ls) continue;
+                bool rel = false;
+                for (int t = 0; t < nqt; t++) {
+                    if (simd_memcasemem(fbuf + ls, le - ls, (const uint8_t *)qterms[t], qtl[t])) { rel = true; break; }
+                }
+                if (rel) {
+                    uint32_t lo_l = ln > 0 ? ln - 1 : 0;
+                    uint32_t hi_l = ln + 1 < nlines ? ln + 1 : nlines - 1;
+                    if (last_emit != UINT32_MAX && lo_l > last_emit + 1) { out_str(&ob, "...\n"); bent += 4; }
+                    for (uint32_t k = lo_l; k <= hi_l && bent < bmax; k++) {
+                        if (last_emit != UINT32_MAX && k <= last_emit) continue;
+                        uint32_t ks = flines[k], ke = flines[k + 1];
+                        while (ke > ks && (fbuf[ke - 1] == '\n' || fbuf[ke - 1] == '\r')) ke--;
+                        size_t lead = 0; while (ks + lead < ke && (fbuf[ks + lead] == ' ' || fbuf[ks + lead] == '\t')) lead++;
+                        size_t cl = (ke - ks) - lead; if (cl > 140) cl = 140;
+                        out_u64(&ob, k + 1); out_char(&ob, k == ln ? '*' : ':');
+                        out_bytes(&ob, (const char *)(fbuf + ks + lead), cl); out_char(&ob, '\n');
+                        bent += cl + 8;
+                        last_emit = k;
+                    }
+                }
+            }
+            free(heap_buf); free(heap_lines);
+            continue;
+        }
 
         /* AST/Skeleton mode (-s): imports + symbol signatures + folded body line ranges (85-95% token savings!) */
         if (skeleton) {
@@ -3154,6 +3247,7 @@ static uint64_t now_ns(void) {
 
 static int cmd_z(int argc, char **argv) {
     bool rebuild = false, stats = false, kill_d = false, bench = false, prompt = false, doctor = false;
+    const char *frame_op = NULL, *frame_name = NULL;
     const char *bench_pat = "main";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-r") == 0) rebuild = true;
@@ -3161,10 +3255,40 @@ static int cmd_z(int argc, char **argv) {
         else if (strcmp(argv[i], "-k") == 0) kill_d = true;
         else if (strcmp(argv[i], "-p") == 0) prompt = true;
         else if (strcmp(argv[i], "--doctor") == 0) doctor = true;
+        else if (strcmp(argv[i], "--frame") == 0 && i + 1 < argc) {
+            frame_op = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != '-') frame_name = argv[++i];
+        }
         else if (strcmp(argv[i], "-b") == 0) {
             bench = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') bench_pat = argv[++i];
         }
+    }
+
+    /* Frontier 7: Subtask-scoped context frames (`z --frame push <name> | pop | list`) */
+    if (frame_op) {
+        char fp[256];
+        snprintf(fp, sizeof(fp), "/dev/shm/blitz-frames-%u.txt", getuid());
+        OutBuf ob; out_init(&ob, 1);
+        if (strcmp(frame_op, "push") == 0 && frame_name) {
+            FILE *f = fopen(fp, "a");
+            if (f) { fprintf(f, "%s\n", frame_name); fclose(f); }
+            out_str(&ob, "FRAME PUSH "); out_str(&ob, frame_name); out_char(&ob, '\n');
+        } else if (strcmp(frame_op, "pop") == 0) {
+            char lines[32][128]; int n = 0;
+            FILE *f = fopen(fp, "r");
+            if (f) { while (n < 32 && fgets(lines[n], sizeof(lines[n]), f)) n++; fclose(f); }
+            if (n > 0) n--;
+            f = fopen(fp, "w");
+            if (f) { for (int k = 0; k < n; k++) fputs(lines[k], f); fclose(f); }
+            out_str(&ob, "FRAME POP (depth="); out_u64(&ob, (uint64_t)n); out_str(&ob, ")\n");
+        } else {
+            FILE *f = fopen(fp, "r");
+            out_str(&ob, "# frames\n");
+            if (f) { char lb[128]; while (fgets(lb, sizeof(lb), f)) out_str(&ob, lb); fclose(f); }
+        }
+        out_flush(&ob);
+        return 0;
     }
 
     if (doctor) {
