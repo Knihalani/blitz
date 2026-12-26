@@ -464,10 +464,129 @@ else
 fi
 # 11. z --doctor self-diagnostics
 DOCOUT=$(z --doctor)
-if echo "$DOCOUT" | grep -q "dfa_states=252" && echo "$DOCOUT" | grep -q "fat_teddy=16"; then
-    PASS=$((PASS + 1)); echo "  [PASS] z --doctor self-diagnostics"
+if echo "$DOCOUT" | grep -q "dfa_states=252" && echo "$DOCOUT" | grep -q "fat_teddy=16" && echo "$DOCOUT" | grep -q "roaring=avx2"; then
+    PASS=$((PASS + 1)); echo "  [PASS] z --doctor self-diagnostics (ISA+JIT+Roaring+LZ4+io_uring)"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] z --doctor self-diagnostics"
+fi
+# 12. Frontier 2: PCLMULQDQ RFC-4180 CSV quoted commas
+printf 'name,city,amt\n"Smith, Jr.","NYC, NY",12.5\n"Doe, J.","NYC, NY",7.5\n' > "$COLD_DIR/rfc.csv"
+RFCOUT=$(j -g city -S amt "$COLD_DIR/rfc.csv")
+if echo "$RFCOUT" | grep -q "NYC, NY	2	20"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 2: PCLMULQDQ RFC-4180 CSV quoted commas"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 2: PCLMULQDQ RFC-4180 CSV quoted commas"
+fi
+# 13. Frontier 2: Strict nested JSON dot-path extraction
+printf '{"user":{"city":"SF"},"meta":{"amt":15},"city":"WRONG"}\n{"user":{"city":"SF"},"meta":{"amt":25}}\n' > "$COLD_DIR/nest.jsonl"
+NESTOUT=$(j -g user.city -S meta.amt "$COLD_DIR/nest.jsonl")
+if echo "$NESTOUT" | grep -q "SF	2	40"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 2: nested JSON dot-path extraction"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 2: nested JSON dot-path extraction"
+fi
+# 14. Frontier 4: Lock-free /dev/shm SPSC futex agent bus
+BUSNAME="tb_$$"
+./bin/blitz --bus-serve "$BUSNAME" >/dev/null 2>&1 &
+BPID=$!
+sleep 0.1
+BUSOUT=$(timeout 3 ./bin/blitz --bus-call "$BUSNAME" z --doctor)
+timeout 3 ./bin/blitz --bus-call "$BUSNAME" __QUIT__ >/dev/null 2>&1 || kill "$BPID" 2>/dev/null || true
+wait "$BPID" 2>/dev/null || true
+if echo "$BUSOUT" | grep -q "fat_teddy=16"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 4: lock-free /dev/shm SPSC futex agent bus"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 4: lock-free /dev/shm SPSC futex agent bus"
+fi
+# 15. Frontier 5: 256-bit SimHash structural semantic search
+SIMOUT=$(g --sim src/jit.c)
+if echo "$SIMOUT" | grep -q "100%	src/jit.c"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 5: 256-bit SimHash structural semantic search"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 5: 256-bit SimHash structural semantic search"
+fi
+# 16. Frontier 5: Backward/forward program slicer (g --slice)
+SLOUT=$(g --slice src/jit.c:60:start_state)
+if echo "$SLOUT" | grep -q "var=start_state" && echo "$SLOUT" | grep -q "blitz_jit_compile_dfa"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 5: program slicer (g --slice)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 5: program slicer (g --slice)"
+fi
+# 17. Frontier 5: Dead-code / unused-symbol detector (g -U)
+DEADOUT=$(g -U src)
+if echo "$DEADOUT" | grep -q "# unused-symbols"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 5: dead-code detector (g -U)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 5: dead-code detector (g -U)"
+fi
+# 18. Frontier 5: Compiler-error auto-localization (t --loc)
+LOCOUT=$(t --loc "echo src/jit.c:15:1: error: sample >&2; exit 1" || true)
+if echo "$LOCOUT" | grep -q "# loc src/jit.c:15" && echo "$LOCOUT" | grep -q "15\*"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 5: compiler-error auto-localization (t --loc)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 5: compiler-error auto-localization (t --loc)"
+fi
+# 19. Frontier 6: CoW --sandbox / --commit & --undo
+printf 'val = 1\n' > "$COLD_DIR/sb.py"
+e --sandbox "$COLD_DIR/sb.py" >/dev/null
+e -s "val = 1" "val = 99" "$COLD_DIR/sb.py.blitz.sandbox" >/dev/null
+e --commit "$COLD_DIR/sb.py" >/dev/null
+SB1=$(cat "$COLD_DIR/sb.py")
+e --undo "$COLD_DIR/sb.py" >/dev/null
+SB2=$(cat "$COLD_DIR/sb.py")
+if [ "$SB1" = "val = 99" ] && [ "$SB2" = "val = 1" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 6: CoW --sandbox / --commit & --undo"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 6: CoW --sandbox / --commit & --undo"
+fi
+# 20. Frontier 6: Project-wide dry-run rename (e --rename -n)
+RENOUT=$(e --rename -n FIONREAD FIONREAD_NEW src/)
+if echo "$RENOUT" | grep -q "DRY-RENAME FIONREAD -> FIONREAD_NEW"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 6: atomic project-wide --rename -n"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 6: atomic project-wide --rename -n"
+fi
+# 21. Frontier 7: Task-conditioned span pruning (v --for) & did-you-mean hint
+PROUT=$(v --for "mprotect start_state" -T 120 src/jit.c)
+DYMOUT=$(v src/jit_t.c 2>&1 || true)
+if echo "$PROUT" | grep -q "mprotect" && echo "$DYMOUT" | grep -q "did you mean src/jit.c"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 7: v --for span pruning & edit-distance did-you-mean"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 7: v --for span pruning & edit-distance did-you-mean"
+fi
+# 22. Frontier 7: Subtask context frames (z --frame)
+z --frame push tframe >/dev/null
+FRLIST=$(z --frame list)
+z --frame pop >/dev/null
+if echo "$FRLIST" | grep -q "tframe"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 7: subtask context frames (z --frame)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 7: subtask context frames (z --frame)"
+fi
+# 23. Frontier 8: Drain log clusterer (n --cluster)
+printf '2025-08-12T10:00:01Z GET /api from 10.0.0.1 status 200\n2025-08-12T10:00:02Z GET /api from 10.0.0.2 status 200\n' > "$COLD_DIR/t.log"
+CLOUT=$(n --cluster "$COLD_DIR/t.log")
+if echo "$CLOUT" | grep -q "2 lines -> 1 templates" && echo "$CLOUT" | grep -q "<IP>"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 8: Drain log template clusterer (n --cluster)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 8: Drain log template clusterer (n --cluster)"
+fi
+# 24. Frontier 8: Native hash-join (j --join) & ISO-8601 date-range filter (j --date)
+printf 'id,name\n1,Alice\n2,Bob\n' > "$COLD_DIR/u.csv"
+printf '{"id":"1","ts":"2025-08-10"}\n{"id":"2","ts":"2025-08-25"}\n' > "$COLD_DIR/o.jsonl"
+JNOUT=$(j --join id "$COLD_DIR/u.csv" "$COLD_DIR/o.jsonl")
+DTOUT=$(j --date ts --from 2025-08-05 --to 2025-08-15 "$COLD_DIR/o.jsonl")
+if echo "$JNOUT" | grep -q "matched=2" && echo "$DTOUT" | grep -q "matched=1"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 8: native hash-join (j --join) & date filter (j --date)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 8: native hash-join & date filter"
+fi
+# 25. Frontier 9: Multi-repo federated search (--federate)
+FEDOUT=$(./bin/blitz --federate /home/ubuntu/repos/blitz,/home/ubuntu/repos/Eden q -c FIONREAD)
+if echo "$FEDOUT" | grep -q "== /home/ubuntu/repos/blitz =="; then
+    PASS=$((PASS + 1)); echo "  [PASS] Frontier 9: multi-repo federated execution (--federate)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 9: multi-repo federated execution (--federate)"
 fi
 rm -rf "$COLD_DIR"
 

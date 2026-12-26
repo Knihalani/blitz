@@ -23,7 +23,13 @@ pgo:
 	strip -s bin/blitz
 	rm -rf /tmp/blitz-pgo
 
-all: bin/blitz bin/libblitz.so symlinks
+all: bin/blitz bin/libblitz.so bin/libblitz_core.a symlinks
+
+bin/libblitz_core.a: bin $(SRCS) $(HDRS)
+	@mkdir -p bin/obj
+	@for s in $(SRCS); do $(CC) $(CFLAGS) -fPIC -c $$s -o bin/obj/$$(basename $$s .c).o; done
+	ar rcs $@ bin/obj/*.o
+	rm -rf bin/obj
 
 bin:
 	mkdir -p bin

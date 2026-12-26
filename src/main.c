@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <limits.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -441,6 +442,36 @@ static int run_init(int argc, char **argv) {
     return 0;
 }
 
+/* Frontier 9: Multi-Repo Federated Execution (`blitz --federate dir1,dir2,... <cmd...>`) */
+static int run_federate(const char *dirs_csv, int argc, char **argv) {
+    if (argc <= 0) return 2;
+    char orig_cwd[PATH_MAX];
+    if (!getcwd(orig_cwd, sizeof(orig_cwd))) orig_cwd[0] = '\0';
+    char *copy = strdup(dirs_csv);
+    int any_ok = 0;
+    for (char *p = copy; p && *p; ) {
+        char *c = strchr(p, ',');
+        if (c) *c = '\0';
+        if (*p && chdir(p) == 0) {
+            BlitzMemCapture cap = {0};
+            g_blitz_capture = &cap;
+            int rc = blitz_dispatch(argv[0][0], argc, argv);
+            g_blitz_capture = NULL;
+            if (cap.len > 0 && cap.data) {
+                printf("== %s ==\n", p);
+                fwrite(cap.data, 1, cap.len, stdout);
+                fflush(stdout);
+            }
+            free(cap.data);
+            if (rc == 0) any_ok = 1;
+        }
+        p = c ? c + 1 : NULL;
+    }
+    if (orig_cwd[0]) (void)chdir(orig_cwd);
+    free(copy);
+    return any_ok ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *prog = argv[0];
     const char *slash = strrchr(prog, '/');
@@ -458,6 +489,7 @@ int main(int argc, char **argv) {
     if (argc >= 4 && strcmp(argv[1], "--connect") == 0) return run_connect(argv[2], argc - 3, argv + 3);
     if (argc >= 3 && strcmp(argv[1], "--bus-serve") == 0) return run_bus_serve(argv[2]);
     if (argc >= 4 && strcmp(argv[1], "--bus-call") == 0) return run_bus_call(argv[2], argc - 3, argv + 3);
+    if (argc >= 4 && strcmp(argv[1], "--federate") == 0) return run_federate(argv[2], argc - 3, argv + 3);
 
     /* Invoked as `blitz <cmd> ...` */
     if (argc >= 2 && argv[1][0] != '\0' && argv[1][1] == '\0') {
