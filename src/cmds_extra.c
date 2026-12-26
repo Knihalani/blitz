@@ -1178,6 +1178,109 @@ static int cmd_j_groupby(const char *grp_key, const char *sum_key, int top_n,
     return total_rows > 0 ? 0 : 1;
 }
 
+/* Frontier 8: Native hash-join (`j --join KEY fileA fileB`) for CSV/TSV & JSONL */
+typedef struct { char *key; char *row; uint64_t hash; } JoinSlot;
+
+static int cmd_j_join(const char *jkey, const char *fa, const char *fb, int max_rows) {
+    bool a_csv = (strlen(fa) >= 4 && (strcasecmp(fa + strlen(fa) - 4, ".csv") == 0 || strcasecmp(fa + strlen(fa) - 4, ".tsv") == 0));
+    bool b_csv = (strlen(fb) >= 4 && (strcasecmp(fb + strlen(fb) - 4, ".csv") == 0 || strcasecmp(fb + strlen(fb) - 4, ".tsv") == 0));
+    char da = (strlen(fa) >= 4 && strcasecmp(fa + strlen(fa) - 4, ".tsv") == 0) ? '\t' : ',';
+    char db = (strlen(fb) >= 4 && strcasecmp(fb + strlen(fb) - 4, ".tsv") == 0) ? '\t' : ',';
+
+    FILE *f2 = fopen(fb, "r");
+    if (!f2) return 1;
+    size_t cap = 1024, used = 0;
+    JoinSlot *tab = (JoinSlot *)calloc(cap, sizeof(JoinSlot));
+    char line[8192];
+    int bcol = -1;
+    if (b_csv && fgets(line, sizeof(line), f2)) {
+        const char *hc[128]; size_t hl[128];
+        int nh = sidx_csv_split_row(line, strlen(line), db, hc, hl, 128);
+        for (int c = 0; c < nh; c++) if (hl[c] == strlen(jkey) && memcmp(hc[c], jkey, hl[c]) == 0) { bcol = c; break; }
+    }
+    while (fgets(line, sizeof(line), f2)) {
+        size_t ll = strlen(line);
+        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+        if (ll == 0) continue;
+        char kv[256]; bool ok = false;
+        if (b_csv) {
+            const char *cols[128]; size_t cl[128];
+            int nc = sidx_csv_split_row(line, ll, db, cols, cl, 128);
+            if (bcol >= 0 && bcol < nc) {
+                size_t l = cl[bcol] < 255 ? cl[bcol] : 255;
+                memcpy(kv, cols[bcol], l); kv[l] = '\0'; ok = (l > 0);
+            }
+        } else {
+            ok = sidx_json_get_path(line, ll, jkey, kv, sizeof(kv));
+        }
+        if (!ok) continue;
+        if (used * 2 >= cap) {
+            size_t ncap = cap * 2;
+            JoinSlot *nt = (JoinSlot *)calloc(ncap, sizeof(JoinSlot));
+            for (size_t i = 0; i < cap; i++) if (tab[i].key) {
+                size_t sl = (size_t)(tab[i].hash & (ncap - 1));
+                while (nt[sl].key) sl = (sl + 1) & (ncap - 1);
+                nt[sl] = tab[i];
+            }
+            free(tab); tab = nt; cap = ncap;
+        }
+        uint64_t h = blitz_hash64(kv, strlen(kv));
+        size_t sl = (size_t)(h & (cap - 1));
+        while (tab[sl].key) sl = (sl + 1) & (cap - 1);
+        tab[sl] = (JoinSlot){ strdup(kv), strdup(line), h };
+        used++;
+    }
+    fclose(f2);
+
+    FILE *f1 = fopen(fa, "r");
+    if (!f1) { for (size_t i = 0; i < cap; i++) { free(tab[i].key); free(tab[i].row); } free(tab); return 1; }
+    int acol = -1;
+    if (a_csv && fgets(line, sizeof(line), f1)) {
+        const char *hc[128]; size_t hl[128];
+        int nh = sidx_csv_split_row(line, strlen(line), da, hc, hl, 128);
+        for (int c = 0; c < nh; c++) if (hl[c] == strlen(jkey) && memcmp(hc[c], jkey, hl[c]) == 0) { acol = c; break; }
+    }
+    OutBuf ob; out_init(&ob, 1);
+    out_str(&ob, "# join on "); out_str(&ob, jkey); out_char(&ob, '\n');
+    int matched = 0;
+    while (fgets(line, sizeof(line), f1)) {
+        size_t ll = strlen(line);
+        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+        if (ll == 0) continue;
+        char kv[256]; bool ok = false;
+        if (a_csv) {
+            const char *cols[128]; size_t cl[128];
+            int nc = sidx_csv_split_row(line, ll, da, cols, cl, 128);
+            if (acol >= 0 && acol < nc) {
+                size_t l = cl[acol] < 255 ? cl[acol] : 255;
+                memcpy(kv, cols[acol], l); kv[l] = '\0'; ok = (l > 0);
+            }
+        } else {
+            ok = sidx_json_get_path(line, ll, jkey, kv, sizeof(kv));
+        }
+        if (!ok) continue;
+        uint64_t h = blitz_hash64(kv, strlen(kv));
+        size_t sl = (size_t)(h & (cap - 1));
+        while (tab[sl].key) {
+            if (tab[sl].hash == h && strcmp(tab[sl].key, kv) == 0) {
+                if (matched < (max_rows > 0 ? max_rows : 20)) {
+                    out_str(&ob, kv); out_str(&ob, "\t| "); out_bytes(&ob, line, ll);
+                    out_str(&ob, " | "); out_str(&ob, tab[sl].row); out_char(&ob, '\n');
+                }
+                matched++;
+                break;
+            }
+            sl = (sl + 1) & (cap - 1);
+        }
+    }
+    fclose(f1);
+    out_str(&ob, "# matched="); out_u64(&ob, (uint64_t)matched); out_char(&ob, '\n');
+    out_flush(&ob);
+    for (size_t i = 0; i < cap; i++) { free(tab[i].key); free(tab[i].row); }
+    free(tab);
+    return matched > 0 ? 0 : 1;
+}
+
 int cmd_j(int argc, char **argv) {
     int max_depth = 2, max_rows = 5, top_n = 20;
     const char *tally_key = NULL;
@@ -1185,11 +1288,17 @@ int cmd_j(int argc, char **argv) {
     const char *sum_key = NULL;
     const char *cols_arg = NULL;
     const char *where_arg = NULL;
+    const char *join_key = NULL;
+    const char *date_col = NULL, *date_from = NULL, *date_to = NULL;
     const char *files[256];
     int nfiles = 0;
     const char *qpath = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--join") == 0 && i + 1 < argc) { join_key = argv[++i]; continue; }
+        if (strcmp(a, "--date") == 0 && i + 1 < argc) { date_col = argv[++i]; continue; }
+        if (strcmp(a, "--from") == 0 && i + 1 < argc) { date_from = argv[++i]; continue; }
+        if (strcmp(a, "--to") == 0 && i + 1 < argc) { date_to = argv[++i]; continue; }
         if (a[0] == '-' && a[1] == 'd') max_depth = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "2"));
         else if (a[0] == '-' && a[1] == 'm') max_rows = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "5"));
         else if (a[0] == '-' && a[1] == 'n') top_n = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "20"));
@@ -1200,7 +1309,7 @@ int cmd_j(int argc, char **argv) {
         else if (a[0] == '-' && a[1] == 'w') where_arg = a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : NULL);
         else {
             struct stat pst;
-            if (nfiles == 0 || grp_key || stat(a, &pst) == 0) {
+            if (nfiles == 0 || grp_key || join_key || stat(a, &pst) == 0) {
                 if (nfiles < 256) files[nfiles++] = a;
             } else if (!qpath) {
                 qpath = a;
@@ -1208,9 +1317,55 @@ int cmd_j(int argc, char **argv) {
         }
     }
     if (nfiles == 0) {
-        const char *u = "usage: j [-d N] [-t key] [-g col [-S sumcol] [-n N]] [-w col=val] [-s k1,k2] [-m N] <file...> [dot.path]\n";
+        const char *u = "usage: j [-d N] [-t key] [-g col [-S sumcol] [-n N]] [--join key A B] [--date col --from D1 --to D2] [-w col=val] [-s k1,k2] [-m N] <file...> [dot.path]\n";
         (void)write(2, u, strlen(u));
         return 2;
+    }
+    if (join_key && nfiles >= 2) {
+        return cmd_j_join(join_key, files[0], files[1], max_rows);
+    }
+    /* Native ISO-8601 date-range filter (`j --date ts --from 2025-08-01 --to 2025-08-15 FILE`) */
+    if (date_col && (date_from || date_to)) {
+        FILE *f = fopen(files[0], "r");
+        if (!f) return 1;
+        bool csv = (strlen(files[0]) >= 4 && (strcasecmp(files[0] + strlen(files[0]) - 4, ".csv") == 0 || strcasecmp(files[0] + strlen(files[0]) - 4, ".tsv") == 0));
+        char del = (strlen(files[0]) >= 4 && strcasecmp(files[0] + strlen(files[0]) - 4, ".tsv") == 0) ? '\t' : ',';
+        char line[8192];
+        int dcol = -1;
+        OutBuf ob; out_init(&ob, 1);
+        if (csv && fgets(line, sizeof(line), f)) {
+            const char *hc[128]; size_t hl[128];
+            int nh = sidx_csv_split_row(line, strlen(line), del, hc, hl, 128);
+            for (int c = 0; c < nh; c++) if (hl[c] == strlen(date_col) && memcmp(hc[c], date_col, hl[c]) == 0) { dcol = c; break; }
+        }
+        int matched = 0;
+        while (fgets(line, sizeof(line), f)) {
+            size_t ll = strlen(line);
+            while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+            if (ll == 0) continue;
+            char dv[64]; bool ok = false;
+            if (csv) {
+                const char *cols[128]; size_t cl[128];
+                int nc = sidx_csv_split_row(line, ll, del, cols, cl, 128);
+                if (dcol >= 0 && dcol < nc) {
+                    size_t l = cl[dcol] < 63 ? cl[dcol] : 63;
+                    memcpy(dv, cols[dcol], l); dv[l] = '\0'; ok = (l >= 10);
+                }
+            } else {
+                ok = sidx_json_get_path(line, ll, date_col, dv, sizeof(dv));
+            }
+            if (!ok) continue;
+            if (date_from && strncmp(dv, date_from, strlen(date_from)) < 0) continue;
+            if (date_to && strncmp(dv, date_to, strlen(date_to)) > 0) continue;
+            if (matched < (max_rows > 0 ? max_rows : 20)) {
+                out_bytes(&ob, line, ll); out_char(&ob, '\n');
+            }
+            matched++;
+        }
+        fclose(f);
+        out_str(&ob, "# date-range matched="); out_u64(&ob, (uint64_t)matched); out_char(&ob, '\n');
+        out_flush(&ob);
+        return matched > 0 ? 0 : 1;
     }
     if (grp_key) {
         return cmd_j_groupby(grp_key, sum_key, top_n, files, nfiles);

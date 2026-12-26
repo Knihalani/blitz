@@ -2720,8 +2720,107 @@ static int cmd_k(int argc, char **argv) {
 /* =========================================================================
  * COMMAND `n`: Multi-literal counter + first/last example in one pass
  * ========================================================================= */
+/* Frontier 8: Drain-style streaming log template clusterer (`n --cluster FILE...`) */
+typedef struct {
+    char    *tpl;
+    uint64_t hash;
+    uint64_t count;
+} LogCluster;
+
+static int cmp_log_cluster(const void *a, const void *b) {
+    const LogCluster *ca = (const LogCluster *)a, *cb = (const LogCluster *)b;
+    return (cb->count > ca->count) ? 1 : (cb->count < ca->count) ? -1 : 0;
+}
+
+static size_t drain_normalize_line(const char *s, size_t len, char *out, size_t cap) {
+    size_t o = 0, i = 0;
+    while (i < len && o + 8 < cap) {
+        if (s[i] == ' ' || s[i] == '\t') {
+            if (o > 0 && out[o - 1] != ' ') out[o++] = ' ';
+            while (i < len && (s[i] == ' ' || s[i] == '\t')) i++;
+            continue;
+        }
+        size_t ts = i;
+        bool has_digit = false, all_hex_dash = true;
+        int dots = 0;
+        while (i < len && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n') {
+            unsigned char c = (unsigned char)s[i];
+            if (isdigit(c)) has_digit = true;
+            if (c == '.') dots++;
+            if (!isxdigit(c) && c != '-' && c != ':' && c != '.' && c != '/' && c != 'T' && c != 'Z') all_hex_dash = false;
+            i++;
+        }
+        size_t tl = i - ts;
+        if (has_digit && all_hex_dash) {
+            const char *tok = (dots == 3 && tl >= 7 && tl <= 15) ? "<IP>" : (tl >= 8 ? "<TS/HEX>" : "<NUM>");
+            size_t kl = strlen(tok);
+            memcpy(out + o, tok, kl); o += kl;
+        } else {
+            size_t cp = tl < (cap - o - 1) ? tl : (cap - o - 1);
+            memcpy(out + o, s + ts, cp); o += cp;
+        }
+    }
+    out[o] = '\0';
+    return o;
+}
+
+static int run_n_cluster(int nfiles, const char **files) {
+    size_t cap = 1024, used = 0;
+    LogCluster *tab = (LogCluster *)calloc(cap, sizeof(LogCluster));
+    uint64_t total = 0;
+    char raw[4096], norm[256];
+    for (int fi = 0; fi < nfiles; fi++) {
+        FILE *f = fopen(files[fi], "r");
+        if (!f) continue;
+        while (fgets(raw, sizeof(raw), f)) {
+            size_t rl = strlen(raw);
+            while (rl > 0 && (raw[rl - 1] == '\n' || raw[rl - 1] == '\r')) rl--;
+            if (rl == 0) continue;
+            total++;
+            size_t nl = drain_normalize_line(raw, rl, norm, sizeof(norm));
+            uint64_t h = blitz_hash64(norm, nl);
+            if (used * 2 >= cap) {
+                size_t ncap = cap * 2;
+                LogCluster *nt = (LogCluster *)calloc(ncap, sizeof(LogCluster));
+                for (size_t k = 0; k < cap; k++) {
+                    if (!tab[k].tpl) continue;
+                    size_t sl = (size_t)(tab[k].hash & (ncap - 1));
+                    while (nt[sl].tpl) sl = (sl + 1) & (ncap - 1);
+                    nt[sl] = tab[k];
+                }
+                free(tab); tab = nt; cap = ncap;
+            }
+            size_t sl = (size_t)(h & (cap - 1));
+            while (tab[sl].tpl) {
+                if (tab[sl].hash == h && strcmp(tab[sl].tpl, norm) == 0) { tab[sl].count++; goto next_l; }
+                sl = (sl + 1) & (cap - 1);
+            }
+            tab[sl] = (LogCluster){ strdup(norm), h, 1 };
+            used++;
+            next_l:;
+        }
+        fclose(f);
+    }
+    LogCluster *arr = (LogCluster *)malloc((used + 1) * sizeof(LogCluster));
+    size_t na = 0;
+    for (size_t k = 0; k < cap; k++) if (tab[k].tpl) arr[na++] = tab[k];
+    free(tab);
+    if (na > 1) qsort(arr, na, sizeof(LogCluster), cmp_log_cluster);
+    OutBuf ob; out_init(&ob, 1);
+    out_str(&ob, "# log-clusters: "); out_u64(&ob, total); out_str(&ob, " lines -> ");
+    out_u64(&ob, na); out_str(&ob, " templates\n");
+    size_t show = na < 15 ? na : 15;
+    for (size_t i = 0; i < show; i++) {
+        out_u64(&ob, arr[i].count); out_char(&ob, '\t'); out_str(&ob, arr[i].tpl); out_char(&ob, '\n');
+    }
+    out_flush(&ob);
+    for (size_t i = 0; i < na; i++) free(arr[i].tpl);
+    free(arr);
+    return total > 0 ? 0 : 1;
+}
+
 static int cmd_n(int argc, char **argv) {
-    bool ignore_case = false, counts_only = false;
+    bool ignore_case = false, counts_only = false, cluster_mode = false;
     const char *terms_arg = NULL;
     const char *target = NULL;
 
@@ -2730,13 +2829,20 @@ static int cmd_n(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--cluster") == 0) { cluster_mode = true; continue; }
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'i') ignore_case = true;
                 else if (a[j] == 'c') counts_only = true;
             }
+        } else if (cluster_mode) {
+            if (n_files_arg < 256) files_argv[n_files_arg++] = a;
         } else if (!terms_arg) terms_arg = a;
         else if (n_files_arg < 256) files_argv[n_files_arg++] = a;
+    }
+
+    if (cluster_mode && n_files_arg > 0) {
+        return run_n_cluster(n_files_arg, files_argv);
     }
 
     if (!terms_arg) {
