@@ -9,6 +9,44 @@
 #ifdef __AVX2__
 #include <immintrin.h>
 #endif
+#ifdef __ARM_NEON
+#include <arm_neon.h>
+#endif
+
+/* SIMDJSON-style branchless 64-byte quote-mask prefix-XOR (PCLMULQDQ / SWAR):
+ * Given a 64-bit bitmask of unescaped quote positions, returns a 64-bit mask where
+ * bit i is 1 iff byte i is INSIDE a quoted string! */
+static inline uint64_t simd_prefix_xor(uint64_t quote_bits) {
+#if defined(__PCLMUL__)
+    __m128i v = _mm_set_epi64x(0, (long long)quote_bits);
+    __m128i ones = _mm_set1_epi8(-1);
+    return (uint64_t)_mm_cvtsi128_si64(_mm_clmulepi64_si128(v, ones, 0x00));
+#else
+    quote_bits ^= quote_bits << 1;
+    quote_bits ^= quote_bits << 2;
+    quote_bits ^= quote_bits << 4;
+    quote_bits ^= quote_bits << 8;
+    quote_bits ^= quote_bits << 16;
+    quote_bits ^= quote_bits << 32;
+    return quote_bits;
+#endif
+}
+
+/* Compute 64-bit bitmask of bytes equal to `ch` in a 64-byte block (AVX2 / NEON / SWAR) */
+static inline uint64_t simd_eq_mask64(const uint8_t *p, uint8_t ch) {
+#ifdef __AVX2__
+    __m256i v = _mm256_set1_epi8((char)ch);
+    uint32_t m0 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)p), v));
+    uint32_t m1 = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_loadu_si256((const __m256i *)(p + 32)), v));
+    return (uint64_t)m0 | ((uint64_t)m1 << 32);
+#else
+    uint64_t m = 0;
+    for (int i = 0; i < 64; i++) {
+        if (p[i] == ch) m |= (1ULL << i);
+    }
+    return m;
+#endif
+}
 
 /* English / source-code byte rarity table (lower = rarer) for optimal AVX2 anchor selection */
 static const uint8_t BYTE_FREQ[256] = {

@@ -6,7 +6,7 @@
 #include <stdbool.h>
 #include <regex.h>
 
-#define MAX_LIT_BRANCHES 8
+#define MAX_LIT_BRANCHES 16
 #define MAX_LITS_PER_BRANCH 8
 #define MAX_LIT_LEN 128
 
@@ -32,7 +32,7 @@ typedef struct {
     uint8_t target;
 } FastReIns;
 
-#define LAZY_DFA_MAX_STATES 126
+#define LAZY_DFA_MAX_STATES 252
 #define LAZY_DFA_DEAD       0xFFU
 #define LAZY_DFA_UNKNOWN    0xFEU
 
@@ -45,9 +45,10 @@ typedef struct {
     uint8_t     prefix[16];
     uint8_t     prefix_len;
     bool        overflowed;
+    uint8_t     flushes;
 } LazyDfa;
 
-/* AVX2 Teddy multi-literal SIMD matcher (up to 8 literal branches in 1 SIMD pass!) */
+/* AVX2 16-Pattern Fat Teddy multi-literal SIMD matcher (up to 16 literal branches in 1 SIMD pass!) */
 typedef struct {
     bool     valid;
     bool     ignore_case;
@@ -56,6 +57,7 @@ typedef struct {
     uint8_t  hi_mask0[16]; /* byte 0 high-nibble -> 8-bit bucket mask */
     uint8_t  lo_mask1[16]; /* byte 1 low-nibble -> 8-bit bucket mask */
     uint8_t  hi_mask1[16]; /* byte 1 high-nibble -> 8-bit bucket mask */
+    uint16_t bucket_lits[8]; /* bitmask of pattern indices (0..15) assigned to bucket 0..7 */
     char     lits[MAX_LIT_BRANCHES][MAX_LIT_LEN];
     char     lits_lo[MAX_LIT_BRANCHES][MAX_LIT_LEN];
     size_t   lens[MAX_LIT_BRANCHES];
@@ -69,9 +71,10 @@ typedef struct {
     bool      dfa_eligible;
     uint8_t   nins;
     uint8_t   ncls;
+    int8_t    dfa_slot;                /* 0..3 = TLS pool slot, -1 = heap */
     FastReIns ins[FAST_RE_MAX_INS];
     uint64_t  cls[FAST_RE_MAX_CLS][4]; /* 256-bit ASCII char class bitmaps */
-    LazyDfa  *dfa;                     /* lazily determinized 256-state DFA */
+    LazyDfa  *dfa;                     /* lazily determinized 252-state flush-on-overflow DFA */
 } FastRegex;
 
 typedef struct {

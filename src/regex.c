@@ -211,7 +211,81 @@ static void fre_parse_piece(FreParser *ps) {
                 fre_emit(ps, FRE_JMP, 0, (uint8_t)start);
             }
         } else if (q == '{') {
-            ps->err = true;
+            /* Bounded repeat unrolling: {m}, {m,n}, {m,} up to 32 copies */
+            size_t save_pos = ps->pos++;
+            int rmin = 0, rmax = -1;
+            bool has_min = false, has_comma = false;
+            while (ps->pos < ps->len && ps->p[ps->pos] >= '0' && ps->p[ps->pos] <= '9') {
+                rmin = rmin * 10 + (ps->p[ps->pos++] - '0');
+                has_min = true;
+            }
+            if (ps->pos < ps->len && ps->p[ps->pos] == ',') {
+                has_comma = true;
+                ps->pos++;
+                if (ps->pos < ps->len && ps->p[ps->pos] >= '0' && ps->p[ps->pos] <= '9') {
+                    rmax = 0;
+                    while (ps->pos < ps->len && ps->p[ps->pos] >= '0' && ps->p[ps->pos] <= '9') {
+                        rmax = rmax * 10 + (ps->p[ps->pos++] - '0');
+                    }
+                }
+            } else {
+                rmax = rmin;
+            }
+            if (!has_min || ps->pos >= ps->len || ps->p[ps->pos] != '}' ||
+                rmin < 0 || rmin > 32 || (rmax >= 0 && (rmax < rmin || rmax > 32))) {
+                ps->pos = save_pos;
+                ps->err = true;
+                return;
+            }
+            ps->pos++; /* consume '}' */
+            if (ps->pos < ps->len && ps->p[ps->pos] == '?') ps->pos++; /* lazy */
+            int end = ps->f->nins;
+            int alen = end - start;
+            if (alen <= 0) return;
+            /* Save single atom template */
+            FastReIns atom[64];
+            if (alen > 64) { ps->err = true; return; }
+            memcpy(atom, &ps->f->ins[start], (size_t)alen * sizeof(FastReIns));
+            ps->f->nins = (uint8_t)start; /* rewind and emit exact repeats */
+            /* Emit rmin mandatory copies */
+            for (int c = 0; c < rmin; c++) {
+                int base = ps->f->nins;
+                if (base + alen >= FAST_RE_MAX_INS) { ps->err = true; return; }
+                for (int k = 0; k < alen; k++) {
+                    FastReIns in = atom[k];
+                    if ((in.op == FRE_JMP || in.op == FRE_SPLIT) && in.target >= start)
+                        in.target = (uint8_t)(in.target - start + base);
+                    ps->f->ins[ps->f->nins++] = in;
+                }
+            }
+            if (has_comma && rmax < 0) {
+                /* {m,} -> append atom* */
+                int s0 = ps->f->nins;
+                if (s0 + alen + 2 >= FAST_RE_MAX_INS) { ps->err = true; return; }
+                fre_emit(ps, FRE_SPLIT, 0, (uint8_t)(s0 + alen + 2));
+                int base = ps->f->nins;
+                for (int k = 0; k < alen; k++) {
+                    FastReIns in = atom[k];
+                    if ((in.op == FRE_JMP || in.op == FRE_SPLIT) && in.target >= start)
+                        in.target = (uint8_t)(in.target - start + base);
+                    ps->f->ins[ps->f->nins++] = in;
+                }
+                fre_emit(ps, FRE_JMP, 0, (uint8_t)s0);
+            } else if (rmax > rmin) {
+                /* {m,n} -> append (n - m) optional copies */
+                for (int c = rmin; c < rmax; c++) {
+                    int s0 = ps->f->nins;
+                    if (s0 + alen + 1 >= FAST_RE_MAX_INS) { ps->err = true; return; }
+                    fre_emit(ps, FRE_SPLIT, 0, (uint8_t)(s0 + alen + 1));
+                    int base = ps->f->nins;
+                    for (int k = 0; k < alen; k++) {
+                        FastReIns in = atom[k];
+                        if ((in.op == FRE_JMP || in.op == FRE_SPLIT) && in.target >= start)
+                            in.target = (uint8_t)(in.target - start + base);
+                        ps->f->ins[ps->f->nins++] = in;
+                    }
+                }
+            }
         }
     }
 }
@@ -380,14 +454,27 @@ static void dfa_add_eps(const FastRegex *f, __uint128_t *set, uint8_t pc) {
     }
 }
 
+/* 4-slot thread-local LazyDfa pool: zero malloc/free AND zero aliasing across interleaved patterns! */
+#define TLS_DFA_SLOTS 4
+static _Thread_local LazyDfa g_tls_dfa_pool[TLS_DFA_SLOTS];
+static _Thread_local bool    g_tls_dfa_used[TLS_DFA_SLOTS];
+
 static uint8_t dfa_intern_state(const FastRegex *f, LazyDfa *d, __uint128_t nfa_set) {
     if (nfa_set == 0) return LAZY_DFA_DEAD;
     for (uint8_t i = 0; i < d->nstates; i++) {
         if (d->states[i] == nfa_set) return i;
     }
     if (d->nstates >= LAZY_DFA_MAX_STATES) {
-        d->overflowed = true;
-        return LAZY_DFA_DEAD;
+        /* Flush-and-rebuild cache up to 4 times before falling back to NFA */
+        if (d->flushes < 4) {
+            d->flushes++;
+            d->nstates = 1; /* keep start_state = 0 */
+            memset(d->trans[0], LAZY_DFA_UNKNOWN, 256);
+            if (d->states[0] == nfa_set) return 0;
+        } else {
+            d->overflowed = true;
+            return LAZY_DFA_DEAD;
+        }
     }
     uint8_t id = d->nstates++;
     d->states[id] = nfa_set;
@@ -397,17 +484,29 @@ static uint8_t dfa_intern_state(const FastRegex *f, LazyDfa *d, __uint128_t nfa_
     return id;
 }
 
-static LazyDfa *lazy_dfa_create(const FastRegex *f) {
+static LazyDfa *lazy_dfa_create(FastRegex *f) {
     /* Only eligible when no position-dependent assertions (\b, ^, $) */
     for (uint8_t i = 0; i < f->nins; i++) {
         uint8_t op = f->ins[i].op;
         if (op == FRE_WORDB || op == FRE_BOL || op == FRE_EOL) return NULL;
     }
-    /* L1-resident 32 KB thread-local DFA: ZERO malloc/mmap/page-fault/TLB-shootdown! */
-    static _Thread_local LazyDfa tls_dfa;
-    LazyDfa *d = &tls_dfa;
+    LazyDfa *d = NULL;
+    f->dfa_slot = -1;
+    for (int s = 0; s < TLS_DFA_SLOTS; s++) {
+        if (!g_tls_dfa_used[s]) {
+            g_tls_dfa_used[s] = true;
+            f->dfa_slot = (int8_t)s;
+            d = &g_tls_dfa_pool[s];
+            break;
+        }
+    }
+    if (!d) {
+        d = (LazyDfa *)malloc(sizeof(LazyDfa));
+        if (!d) return NULL;
+    }
     d->nstates = 0;
     d->overflowed = false;
+    d->flushes = 0;
     d->prefix_len = 0;
     __uint128_t start_set = 0;
     dfa_add_eps(f, &start_set, 0);
@@ -421,7 +520,6 @@ static LazyDfa *lazy_dfa_create(const FastRegex *f) {
             d->prefix[d->prefix_len++] = f->ins[pc].arg;
             pc++;
         }
-        /* Ensure the last prefix char isn't optional (i.e., pc=0 wasn't split) */
         if (d->prefix_len < 2) d->prefix_len = 0;
     }
     return d;
@@ -512,7 +610,9 @@ static void teddy_compile(TeddyMatcher *tm, const LitBranch *branches, int nb, b
         tm->lens[i] = l;
         if (l < tm->min_len) tm->min_len = l;
 
-        uint8_t bit = (uint8_t)(1U << i);
+        int bkt = i & 7;
+        uint8_t bit = (uint8_t)(1U << bkt);
+        tm->bucket_lits[bkt] |= (uint16_t)(1U << i);
         uint8_t b0 = (uint8_t)(ignore_case ? tm->lits_lo[i][0] : tm->lits[i][0]);
         uint8_t b1 = (uint8_t)(ignore_case ? tm->lits_lo[i][1] : tm->lits[i][1]);
         tm->lo_mask0[b0 & 0x0F] |= bit;
@@ -538,9 +638,15 @@ static void teddy_compile(TeddyMatcher *tm, const LitBranch *branches, int nb, b
 static inline bool teddy_verify_at(const TeddyMatcher *tm, const uint8_t *buf, size_t len,
                                    size_t pos, uint8_t cand_mask, bool whole_word,
                                    size_t *mlen_out) {
+    uint16_t lit_mask = 0;
     while (cand_mask) {
-        int b = __builtin_ctz((unsigned)cand_mask);
+        int bkt = __builtin_ctz((unsigned)cand_mask);
         cand_mask &= (uint8_t)(cand_mask - 1);
+        lit_mask |= tm->bucket_lits[bkt];
+    }
+    while (lit_mask) {
+        int b = __builtin_ctz((unsigned)lit_mask);
+        lit_mask &= (uint16_t)(lit_mask - 1);
         size_t l = tm->lens[b];
         if (pos + l > len) continue;
         bool eq = true;
@@ -928,7 +1034,15 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
 }
 
 void blitz_pattern_free(BlitzPattern *p) {
-    p->fre.dfa = NULL; /* thread-local static buffer: zero free()! */
+    if (p->fre.dfa) {
+        if (p->fre.dfa_slot >= 0 && p->fre.dfa_slot < TLS_DFA_SLOTS) {
+            g_tls_dfa_used[p->fre.dfa_slot] = false;
+        } else {
+            free(p->fre.dfa);
+        }
+        p->fre.dfa = NULL;
+        p->fre.dfa_slot = -1;
+    }
     if (p->compiled) {
         regfree(&p->re);
         p->compiled = false;
