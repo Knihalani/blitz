@@ -1262,6 +1262,63 @@ static int cmd_q(int argc, char **argv) {
 /* =========================================================================
  * COMMAND `f`: Ultra-fast file finder with directory-grouped compact output
  * ========================================================================= */
+static int f_list_dir_direct(const char *dir, const char *pat, const char *ext,
+                             bool count_only, int max_files) {
+    DIR *dp = opendir(dir);
+    if (!dp) return 1;
+    size_t ext_len = ext ? strlen(ext) : 0;
+    char **names = NULL;
+    size_t n_names = 0, cap = 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.' && (nm[1] == '\0' || (nm[1] == '.' && nm[2] == '\0'))) continue;
+        if (strcmp(nm, ".git") == 0) continue;
+        size_t nml = strlen(nm);
+        if (ext && (nml <= ext_len || nm[nml - ext_len - 1] != '.' ||
+                    memcmp(nm + nml - ext_len, ext, ext_len) != 0)) continue;
+        if (pat && !strstr(nm, pat)) continue;
+        if (n_names >= cap) { cap = cap ? cap * 2 : 64; names = (char **)realloc(names, cap * sizeof(char *)); }
+        names[n_names++] = strdup(nm);
+    }
+    closedir(dp);
+    if (n_names > 1) qsort(names, n_names, sizeof(char *), cmp_str_ptr_q);
+    OutBuf ob;
+    out_init(&ob, 1);
+    if (count_only) {
+        out_u64(&ob, n_names); out_char(&ob, '\n');
+    } else {
+        size_t lim = (max_files > 0) ? (size_t)max_files : 40;
+        size_t dlen = strlen(dir);
+        bool trail = (dlen > 0 && dir[dlen - 1] == '/');
+        if (n_names <= lim) {
+            for (size_t i = 0; i < n_names; i++) {
+                out_bytes(&ob, dir, dlen);
+                if (!trail) out_char(&ob, '/');
+                out_str(&ob, names[i]); out_char(&ob, '\n');
+            }
+        } else {
+            size_t head = 15, tail = 5;
+            for (size_t i = 0; i < head; i++) {
+                out_bytes(&ob, dir, dlen);
+                if (!trail) out_char(&ob, '/');
+                out_str(&ob, names[i]); out_char(&ob, '\n');
+            }
+            out_str(&ob, "... (+"); out_u64(&ob, n_names - head - tail);
+            out_str(&ob, " more of "); out_u64(&ob, n_names); out_str(&ob, " total; use -m N for all)\n");
+            for (size_t i = n_names - tail; i < n_names; i++) {
+                out_bytes(&ob, dir, dlen);
+                if (!trail) out_char(&ob, '/');
+                out_str(&ob, names[i]); out_char(&ob, '\n');
+            }
+        }
+    }
+    for (size_t i = 0; i < n_names; i++) free(names[i]);
+    free(names);
+    out_flush(&ob);
+    return 0;
+}
+
 static int cmd_f(int argc, char **argv) {
     bool count_only = false, one_per_line = false, ignore_case = true;
     int max_files = 0, max_depth = 0, token_budget = 0;
@@ -1300,61 +1357,22 @@ static int cmd_f(int argc, char **argv) {
         }
     }
 
-    /* Direct opendir fallback if dir is an absolute path outside repo root (sorted + auto-capped!) */
+    /* Zero-index fast path: if dir is outside repo root, OR no index exists yet for dir,
+     * list directly via opendir+qsort (< 0.3 ms, includes binary files like .db/.wal/.parquet)! */
     char root[PATH_MAX];
     bool has_root = blitz_find_root(NULL, root, sizeof(root));
-    if (dir && dir[0] == '/' && (!has_root || strncmp(dir, root, strlen(root)) != 0)) {
-        DIR *dp = opendir(dir);
-        if (!dp) return 1;
-        char **names = NULL;
-        size_t n_names = 0, cap = 0;
-        struct dirent *de;
-        while ((de = readdir(dp)) != NULL) {
-            if (de->d_name[0] == '.' && (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0'))) continue;
-            if (pat && !strstr(de->d_name, pat)) continue;
-            if (n_names >= cap) { cap = cap ? cap * 2 : 64; names = (char **)realloc(names, cap * sizeof(char *)); }
-            names[n_names++] = strdup(de->d_name);
+    if (dir) {
+        bool outside = (dir[0] == '/' && (!has_root || strncmp(dir, root, strlen(root)) != 0));
+        bool has_idx = false;
+        if (has_root) {
+            char idx_shm[256];
+            blitz_shm_paths(blitz_hash64(root, strlen(root)), idx_shm, NULL, NULL);
+            struct stat st_idx;
+            has_idx = (stat(idx_shm, &st_idx) == 0);
         }
-        closedir(dp);
-        /* Simple qsort alphabetically so date-prefixed logs show start..end cleanly */
-        for (size_t i = 0; i < n_names; i++) {
-            for (size_t j = i + 1; j < n_names; j++) {
-                if (strcmp(names[i], names[j]) > 0) { char *t = names[i]; names[i] = names[j]; names[j] = t; }
-            }
+        if (outside || !has_idx) {
+            return f_list_dir_direct(dir, pat, ext, count_only, max_files);
         }
-        OutBuf ob;
-        out_init(&ob, 1);
-        if (count_only) {
-            out_u64(&ob, n_names); out_char(&ob, '\n');
-        } else {
-            size_t lim = (max_files > 0) ? (size_t)max_files : 40;
-            if (n_names <= lim) {
-                for (size_t i = 0; i < n_names; i++) {
-                    out_str(&ob, dir);
-                    if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
-                    out_str(&ob, names[i]); out_char(&ob, '\n');
-                }
-            } else {
-                /* Show first 15 + summary + last 5 so date ranges / naming patterns are immediately obvious! */
-                size_t head = 15, tail = 5;
-                for (size_t i = 0; i < head; i++) {
-                    out_str(&ob, dir);
-                    if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
-                    out_str(&ob, names[i]); out_char(&ob, '\n');
-                }
-                out_str(&ob, "... (+"); out_u64(&ob, n_names - head - tail);
-                out_str(&ob, " more of "); out_u64(&ob, n_names); out_str(&ob, " total; use -m N for all)\n");
-                for (size_t i = n_names - tail; i < n_names; i++) {
-                    out_str(&ob, dir);
-                    if (dir[strlen(dir) - 1] != '/') out_char(&ob, '/');
-                    out_str(&ob, names[i]); out_char(&ob, '\n');
-                }
-            }
-        }
-        for (size_t i = 0; i < n_names; i++) free(names[i]);
-        free(names);
-        out_flush(&ob);
-        return n_names > 0 ? 0 : 1;
     }
 
     if (!has_root) return 2;
@@ -1482,6 +1500,13 @@ static int cmd_f(int argc, char **argv) {
     if (skipped > 0 && !count_only) {
         out_str(&ob, "... +"); out_u64(&ob, skipped); out_str(&ob, " more files (use -T 0 or -d 2)\n");
     }
+    if (matched == 0 && dir && !count_only) {
+        /* Fallback for indexed dirs containing only binary/unindexed files (e.g. .db/.wal/.parquet) */
+        struct stat dst;
+        if (stat(dir, &dst) == 0 && S_ISDIR(dst.st_mode)) {
+            return f_list_dir_direct(dir, pat, ext, count_only, max_files);
+        }
+    }
     if (count_only) { out_u64(&ob, matched); out_char(&ob, '\n'); }
     out_flush(&ob);
     return matched > 0 ? 0 : 1;
@@ -1534,7 +1559,8 @@ static int cmd_v(int argc, char **argv) {
 
     char root[PATH_MAX];
     blitz_find_root(NULL, root, sizeof(root));
-    BlitzIndex *idx = blitz_get_index(root, true);
+    /* Attach ONLY if an index already exists (zero cold-start cost for direct file reads!) */
+    BlitzIndex *idx = blitz_get_index(root, false);
 
     OutBuf ob;
     out_init(&ob, 1);
@@ -1562,6 +1588,9 @@ static int cmd_v(int argc, char **argv) {
         LineRange ranges[64];
         int nranges = 0;
 
+        if (colon && colon[1] != '\0' && !isdigit((unsigned char)colon[1])) {
+            if (!idx) idx = blitz_get_index(root, true);
+        }
         if (colon && colon[1] != '\0' && !isdigit((unsigned char)colon[1]) && idx) {
             /* Direct symbol-addressed view (`v :Symbol` or `v file:Symbol`)! */
             const char *sym_name = colon + 1;
@@ -1733,6 +1762,7 @@ static int cmd_v(int argc, char **argv) {
                 }
             }
 
+            if (!idx) idx = blitz_get_index(root, true);
             int32_t bfid = idx ? blitz_find_file(idx, rel) : -1;
             if (bfid >= 0 && !blitz_is_tombstoned(idx, (uint32_t)bfid)) {
                 uint32_t s0 = idx->syms_by_file[bfid];
@@ -1799,7 +1829,9 @@ static int cmd_v(int argc, char **argv) {
             if (e > s) { out_char(&ob, '-'); out_u64(&ob, e); }
             out_char(&ob, '\n');
 
-            size_t byte_budget = (token_budget > 0) ? (size_t)token_budget * 4 : 0;
+            /* Default safety cap (16 KB ~ 4000 tok) ONLY when no explicit range & no -T given */
+            size_t byte_budget = (token_budget > 0) ? (size_t)token_budget * 4 :
+                                 ((!colon && token_budget == 0 && e - s + 1 > 200) ? 16000 : 0);
             size_t emitted_range_bytes = 0;
             if (compact_code) {
                 /* Semantic-preserving code compaction: strip comments/blanks + 2sp->tab (-40% tokens!) */
@@ -1879,12 +1911,21 @@ static int cmd_v(int argc, char **argv) {
                 }
             } else {
                 for (uint32_t ln = s - 1; ln < e; ln++) {
+                    if (byte_budget > 0 && emitted_range_bytes >= byte_budget) {
+                        out_str(&ob, "... (+"); out_u64(&ob, e - ln);
+                        out_str(&ob, " lines omitted, use v "); out_str(&ob, fpath);
+                        out_char(&ob, ':'); out_u64(&ob, ln + 1); out_char(&ob, '-'); out_u64(&ob, e);
+                        out_str(&ob, ")\n");
+                        break;
+                    }
                     uint32_t ls = flines[ln], le = flines[ln + 1];
                     while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    size_t before = ob.pos;
                     if (show_nums) { out_u64(&ob, ln + 1); out_char(&ob, ':'); }
                     size_t skip = (min_indent > 0 && ls + min_indent <= le) ? min_indent : 0;
                     emit_line_clipped(&ob, (const char *)(fbuf + ls + skip), le - ls - skip, -1, clip_w);
                     out_char(&ob, '\n');
+                    emitted_range_bytes += (ob.pos >= before) ? (ob.pos - before) : (le - ls + 8);
                 }
             }
         }
@@ -2376,8 +2417,8 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
     uint32_t nentries = read_be32(buf + 8);
     if (ver != 2 && ver != 3) { munmap((void *)buf, sz); return false; }
 
-    /* Use our live in-RAM BLZ5 index + delta overlay to avoid lstat() on clean files! */
-    BlitzIndex *idx = blitz_get_index(root, true);
+    /* Attach to live index if already built (zero cold-start index build on `u`!) */
+    BlitzIndex *idx = blitz_get_index(root, false);
 
     /* In-process zero-lstat cache for clean `.git/index`!
      * When `.git/index` mtime is unchanged and inotify delta->count == 0,
@@ -2605,6 +2646,7 @@ static int cmd_b(int argc, char **argv) {
         start = 2;
     }
     int rc = 0;
+    int ok_steps = 0;
     int step = 0;
     for (int i = start; i <= argc; i++) {
         if (i == argc || strcmp(argv[i], "::") == 0) {
@@ -2648,13 +2690,15 @@ static int cmd_b(int argc, char **argv) {
                 } else {
                     r = blitz_dispatch(sub_argv[0][0], sub_argc, sub_argv);
                 }
-                if (r > rc) rc = r;
+                if (r == 0) ok_steps++;
+                else if (r > rc) rc = r;
                 step++;
                 if (stop_on_err && r != 0) return r;
             }
             start = i + 1;
         }
     }
+    if (!stop_on_err && ok_steps > 0) return 0;
     return rc;
 }
 

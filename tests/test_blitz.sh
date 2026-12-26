@@ -305,6 +305,41 @@ else
 fi
 rm -rf "$INIT_DIR"
 
+# Regression tests for zero-index cold start, binary-only f <root>, v auto-cap, forgiving b vs b -e, multiline e -L
+COLD_DIR=$(mktemp -d /tmp/blitz-cold-XXXXXX)
+mkdir -p "$COLD_DIR/binonly"
+printf 'SQLite format 3\x00\x00\x00' > "$COLD_DIR/binonly/main.db"
+printf '\x37\x7f\x06\x82\xff\xff' > "$COLD_DIR/binonly/main.db-wal"
+if (cd "$COLD_DIR/binonly" && f "$COLD_DIR/binonly" | grep -q "main.db-wal"); then
+    PASS=$((PASS + 1)); echo "  [PASS] f <root> lists binary-only directory without rc=1"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] f <root> lists binary-only directory without rc=1"
+fi
+if (cd "$COLD_DIR/binonly" && b "f $COLD_DIR/binonly" :: "v $COLD_DIR/binonly/missing.txt:1-5" >/dev/null 2>&1); then
+    PASS=$((PASS + 1)); echo "  [PASS] b forgiving mode returns 0 when at least one subcommand succeeds"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] b forgiving mode returns 0 when at least one subcommand succeeds"
+fi
+if ! (cd "$COLD_DIR/binonly" && b -e "v $COLD_DIR/binonly/missing.txt:1-5" :: "f $COLD_DIR/binonly" >/dev/null 2>&1); then
+    PASS=$((PASS + 1)); echo "  [PASS] b -e strict mode returns non-zero on first failure"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] b -e strict mode returns non-zero on first failure"
+fi
+python3 -c "open('$COLD_DIR/huge.py','w').write(''.join(f'var_{i} = {i} # padding comment line\n' for i in range(600)))"
+if v "$COLD_DIR/huge.py" | grep -q "lines omitted"; then
+    PASS=$((PASS + 1)); echo "  [PASS] v auto-caps huge un-ranged files at 16KB safety budget"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] v auto-caps huge un-ranged files at 16KB safety budget"
+fi
+printf '#!/bin/sh\r\necho hi\r\n' > "$COLD_DIR/crlf.sh"
+e -L 1-2 $'#!/bin/bash\necho fixed' "$COLD_DIR/crlf.sh" >/dev/null
+if grep -q "echo fixed" "$COLD_DIR/crlf.sh"; then
+    PASS=$((PASS + 1)); echo "  [PASS] e -L multiline replacement on CRLF file"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] e -L multiline replacement on CRLF file"
+fi
+rm -rf "$COLD_DIR"
+
 echo ""
 echo "RESULTS: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
