@@ -339,26 +339,132 @@ int cmd_w(int argc, char **argv) {
 /* =========================================================================
  * COMMAND `g`: Call-Graph (Callers + Callees) & Reverse-Import Impact (`-i`)
  * ========================================================================= */
+/* 256-bit SimHash structural signature for zero-weight semantic & clone search */
+static void compute_simhash256(const uint8_t *buf, size_t len, uint64_t sig[4]) {
+    int acc[256];
+    memset(acc, 0, sizeof(acc));
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && !is_word_char(buf[i])) i++;
+        size_t s = i;
+        while (i < len && is_word_char(buf[i])) i++;
+        size_t tl = i - s;
+        if (tl < 3 || tl > 48) continue;
+        uint64_t h0 = blitz_hash64((const char *)(buf + s), tl);
+        uint64_t h1 = h0 * 0x9E3779B97F4A7C15ULL ^ (h0 >> 29);
+        uint64_t h2 = h1 * 0xBF58476D1CE4E5B9ULL ^ (h1 >> 31);
+        uint64_t h3 = h2 * 0x94D049BB133111EBULL ^ (h2 >> 33);
+        uint64_t hv[4] = { h0, h1, h2, h3 };
+        for (int w = 0; w < 4; w++) {
+            uint64_t x = hv[w];
+            for (int b = 0; b < 64; b++) {
+                acc[(w << 6) + b] += ((x >> b) & 1ULL) ? 1 : -1;
+            }
+        }
+    }
+    for (int w = 0; w < 4; w++) {
+        uint64_t x = 0;
+        for (int b = 0; b < 64; b++) {
+            if (acc[(w << 6) + b] > 0) x |= (1ULL << b);
+        }
+        sig[w] = x;
+    }
+}
+
+static inline int simhash256_dist(const uint64_t a[4], const uint64_t b[4]) {
+    return __builtin_popcountll(a[0] ^ b[0]) + __builtin_popcountll(a[1] ^ b[1]) +
+           __builtin_popcountll(a[2] ^ b[2]) + __builtin_popcountll(a[3] ^ b[3]);
+}
+
+typedef struct { uint32_t fid; int dist; } SimHit;
+static int cmp_sim_hit(const void *a, const void *b) {
+    const SimHit *sa = (const SimHit *)a, *sb = (const SimHit *)b;
+    return (sa->dist != sb->dist) ? (sa->dist - sb->dist) : ((sa->fid < sb->fid) ? -1 : 1);
+}
+
 int cmd_g(int argc, char **argv) {
     bool import_mode = false;
     bool context_slice = false;
+    bool dead_mode = false;
+    const char *slice_spec = NULL;
+    const char *sim_file = NULL;
     int max_callers = 30;
     const char *target = NULL;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--slice") == 0 && i + 1 < argc) { slice_spec = argv[++i]; continue; }
+        if (strcmp(a, "--sim") == 0 && i + 1 < argc) { sim_file = argv[++i]; continue; }
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'i') import_mode = true;
                 else if (a[j] == 'c') context_slice = true;
+                else if (a[j] == 'U') dead_mode = true;
                 else if (a[j] == 'm') { max_callers = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "30")); break; }
             }
         } else if (!target) {
             target = a;
         }
     }
-    if (!target) {
-        const char *u = "usage: g [-i|-c] [-m N] <symbol|file>\n";
+
+    /* Frontier 5: Backward/Forward Program Slicer (`g --slice file:line:var`) */
+    if (slice_spec) {
+        char fpath[PATH_MAX], var[128];
+        const char *c1 = strchr(slice_spec, ':');
+        const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if (!c1 || !c2 || !c2[1]) return 2;
+        size_t fl = (size_t)(c1 - slice_spec);
+        if (fl >= sizeof(fpath)) fl = sizeof(fpath) - 1;
+        memcpy(fpath, slice_spec, fl); fpath[fl] = '\0';
+        uint32_t focus_ln = (uint32_t)atoi(c1 + 1);
+        snprintf(var, sizeof(var), "%s", c2 + 1);
+        int fd = open(fpath, O_RDONLY);
+        if (fd < 0) return 1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 8 * 1024 * 1024) { close(fd); return 1; }
+        size_t sz = (size_t)st.st_size;
+        char *buf = (char *)malloc(sz + 64);
+        size_t got = 0;
+        while (got < sz) { ssize_t r = read(fd, buf + got, sz - got); if (r <= 0) break; got += (size_t)r; }
+        close(fd);
+        memset(buf + got, 0, 64);
+        uint32_t nl = simd_count_newlines((const uint8_t *)buf, got);
+        uint32_t *ls = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
+        uint32_t nlines = simd_index_lines((const uint8_t *)buf, got, ls);
+        uint32_t w_lo = focus_ln > 60 ? focus_ln - 60 : 1;
+        uint32_t w_hi = focus_ln + 30 < nlines ? focus_ln + 30 : nlines;
+        size_t vlen = strlen(var);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# slice "); out_str(&ob, fpath); out_char(&ob, ':'); out_u64(&ob, focus_ln);
+        out_str(&ob, " var="); out_str(&ob, var); out_char(&ob, '\n');
+        int emitted = 0;
+        for (uint32_t ln = w_lo; ln <= w_hi && emitted < 40; ln++) {
+            uint32_t s0 = ls[ln - 1], e0 = ls[ln];
+            while (e0 > s0 && (buf[e0 - 1] == '\n' || buf[e0 - 1] == '\r')) e0--;
+            const char *lp = buf + s0; size_t ll = e0 - s0;
+            bool mentions = false;
+            const char *hit = lp;
+            while ((hit = (const char *)simd_memmem((const uint8_t *)hit, (size_t)((lp + ll) - hit), (const uint8_t *)var, vlen)) != NULL) {
+                bool lok = (hit == lp) || !is_word_char((uint8_t)hit[-1]);
+                bool rok = (hit + vlen >= lp + ll) || !is_word_char((uint8_t)hit[vlen]);
+                if (lok && rok) { mentions = true; break; }
+                hit++;
+            }
+            if (mentions || ln == focus_ln) {
+                out_u64(&ob, ln); out_char(&ob, ln == focus_ln ? '*' : ':');
+                size_t lead = 0; while (lead < ll && (lp[lead] == ' ' || lp[lead] == '\t')) lead++;
+                size_t cl = ll - lead; if (cl > 140) cl = 140;
+                out_bytes(&ob, lp + lead, cl); out_char(&ob, '\n');
+                emitted++;
+            }
+        }
+        out_flush(&ob);
+        free(ls); free(buf);
+        return emitted > 0 ? 0 : 1;
+    }
+
+    if (!target && !dead_mode && !sim_file) {
+        const char *u = "usage: g [-i|-c|-U|--slice f:L:var|--sim file] [-m N] <symbol|file>\n";
         (void)write(2, u, strlen(u));
         return 2;
     }
@@ -370,6 +476,74 @@ int cmd_g(int argc, char **argv) {
 
     OutBuf ob;
     out_init(&ob, 1);
+
+    /* Frontier 5: 256-Bit SimHash Structural Semantic & Clone Search (`g --sim file`) */
+    if (sim_file) {
+        int fd = open(sim_file, O_RDONLY);
+        if (fd < 0) return 1;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size <= 0 || st.st_size > 4 * 1024 * 1024) { close(fd); return 1; }
+        size_t sz = (size_t)st.st_size;
+        uint8_t *qbuf = (uint8_t *)malloc(sz);
+        ssize_t qr = read(fd, qbuf, sz);
+        close(fd);
+        uint64_t qsig[4];
+        compute_simhash256(qbuf, qr > 0 ? (size_t)qr : 0, qsig);
+        free(qbuf);
+        uint32_t nf = idx->hdr->num_files;
+        SimHit *hits = (SimHit *)malloc((nf + 1) * sizeof(SimHit));
+        uint32_t nh = 0;
+        for (uint32_t fid = 0; fid < nf; fid++) {
+            if (blitz_is_tombstoned(idx, fid)) continue;
+            const FileEntry *fe = &idx->files[fid];
+            if (fe->size < 32) continue;
+            uint64_t fsig[4];
+            compute_simhash256(idx->arena + fe->arena_off, fe->size, fsig);
+            hits[nh++] = (SimHit){ fid, simhash256_dist(qsig, fsig) };
+        }
+        qsort(hits, nh, sizeof(SimHit), cmp_sim_hit);
+        out_str(&ob, "# simhash256 similar to "); out_str(&ob, sim_file); out_char(&ob, '\n');
+        uint32_t show = nh < 10 ? nh : 10;
+        for (uint32_t i = 0; i < show; i++) {
+            const FileEntry *fe = &idx->files[hits[i].fid];
+            out_u64(&ob, (uint64_t)(100 - (hits[i].dist * 100) / 256));
+            out_str(&ob, "%\t");
+            out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
+            out_char(&ob, '\n');
+        }
+        free(hits);
+        out_flush(&ob);
+        return 0;
+    }
+
+    /* Frontier 5: Dead-Code / Unused-Symbol Detector (`g -U [dir]`) */
+    if (dead_mode) {
+        uint32_t n = idx->hdr->num_syms;
+        size_t plen = target ? strlen(target) : 0;
+        out_str(&ob, "# unused-symbols");
+        if (target) { out_char(&ob, ' '); out_str(&ob, target); }
+        out_char(&ob, '\n');
+        int found = 0;
+        for (uint32_t i = 0; i < n && found < max_callers; i++) {
+            const SymEntry *se = &idx->syms_by_hash[i];
+            if (blitz_is_tombstoned(idx, se->file_id)) continue;
+            if (se->name_len < 4) continue;
+            const FileEntry *fe = &idx->files[se->file_id];
+            const char *fp = idx->paths + fe->path_off;
+            if (plen > 0 && (fe->path_len < plen || memcmp(fp, target, plen) != 0)) continue;
+            if (is_test_or_doc_path(fp, fe->path_len)) continue;
+            const char *sname = idx->sym_names + se->name_off;
+            const IdentSlot *isl = blitz_ident_lookup(idx, sname, se->name_len);
+            if (!isl || (isl->file_df <= 1 && isl->df <= 1)) {
+                out_bytes(&ob, fp, fe->path_len); out_char(&ob, ':'); out_u64(&ob, se->start_line);
+                out_char(&ob, '\t'); out_bytes(&ob, sname, se->name_len);
+                out_char(&ob, '\n');
+                found++;
+            }
+        }
+        out_flush(&ob);
+        return 0;
+    }
 
     /* Causal blast-radius context slicer (`g -c SYMBOL`): definition body + top callers + covering tests in 1 call! */
     if (context_slice) {
@@ -1402,14 +1576,20 @@ int cmd_t(int argc, char **argv) {
     posix_spawn_file_actions_adddup2(&fa, pfd[1], 2);
     posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-    bool need_shell = (argc == 2 && (strchr(argv[1], ' ') || strchr(argv[1], '|') || strchr(argv[1], '&') || strchr(argv[1], ';')));
+    bool loc_mode = false;
+    int arg_off = 1;
+    if (argc >= 3 && strcmp(argv[1], "--loc") == 0) {
+        loc_mode = true;
+        arg_off = 2;
+    }
+    bool need_shell = (argc - arg_off == 1 && (strchr(argv[arg_off], ' ') || strchr(argv[arg_off], '|') || strchr(argv[arg_off], '&') || strchr(argv[arg_off], ';')));
     pid_t pid = -1;
     int sp_rc;
     if (need_shell) {
-        char *sh_argv[4] = { "sh", "-c", argv[1], NULL };
+        char *sh_argv[4] = { "sh", "-c", argv[arg_off], NULL };
         sp_rc = posix_spawnp(&pid, "sh", &fa, NULL, sh_argv, environ);
     } else {
-        sp_rc = posix_spawnp(&pid, argv[1], &fa, NULL, &argv[1], environ);
+        sp_rc = posix_spawnp(&pid, argv[arg_off], &fa, NULL, &argv[arg_off], environ);
     }
     posix_spawn_file_actions_destroy(&fa);
     close(pfd[1]);
@@ -1482,6 +1662,49 @@ int cmd_t(int argc, char **argv) {
                 out_char(&ob, '\n');
                 emitted++;
                 emitted_bytes += ll + 1;
+            }
+        }
+        /* Frontier 5: Compiler-error auto-localization (`t --loc CMD`): attach 5-line failing snippet! */
+        if (loc_mode) {
+            int attached = 0;
+            for (size_t i = 0; i < nlines && attached < 3; i++) {
+                const char *l = lines[i];
+                const char *c1 = strchr(l, ':');
+                if (!c1 || c1 == l || !isdigit((unsigned char)c1[1])) continue;
+                size_t fl = (size_t)(c1 - l);
+                if (fl >= PATH_MAX) continue;
+                char ef[PATH_MAX];
+                memcpy(ef, l, fl); ef[fl] = '\0';
+                uint32_t eln = (uint32_t)atoi(c1 + 1);
+                if (eln == 0) continue;
+                int efd = open(ef, O_RDONLY);
+                if (efd < 0) continue;
+                struct stat est;
+                if (fstat(efd, &est) == 0 && est.st_size > 0 && est.st_size < 2 * 1024 * 1024) {
+                    char *eb = (char *)malloc((size_t)est.st_size + 16);
+                    ssize_t er = read(efd, eb, (size_t)est.st_size);
+                    if (er > 0) {
+                        uint32_t enl = simd_count_newlines((const uint8_t *)eb, (size_t)er);
+                        uint32_t *els = (uint32_t *)malloc((enl + 3) * sizeof(uint32_t));
+                        uint32_t en = simd_index_lines((const uint8_t *)eb, (size_t)er, els);
+                        if (eln <= en) {
+                            uint32_t lo_l = eln > 2 ? eln - 2 : 1;
+                            uint32_t hi_l = eln + 2 <= en ? eln + 2 : en;
+                            out_str(&ob, "# loc "); out_str(&ob, ef); out_char(&ob, ':'); out_u64(&ob, eln); out_char(&ob, '\n');
+                            for (uint32_t k = lo_l; k <= hi_l; k++) {
+                                uint32_t s0 = els[k - 1], e0 = els[k];
+                                while (e0 > s0 && (eb[e0 - 1] == '\n' || eb[e0 - 1] == '\r')) e0--;
+                                out_u64(&ob, k); out_char(&ob, k == eln ? '*' : ':');
+                                out_bytes(&ob, eb + s0, (e0 - s0) > 120 ? 120 : (e0 - s0));
+                                out_char(&ob, '\n');
+                            }
+                            attached++;
+                        }
+                        free(els);
+                    }
+                    free(eb);
+                }
+                close(efd);
             }
         }
     }
