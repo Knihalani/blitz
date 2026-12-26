@@ -1,4 +1,5 @@
 #include "regex.h"
+#include "jit.h"
 #include "blitz.h"
 #include "simd.h"
 #include <stdlib.h>
@@ -558,6 +559,16 @@ static int lazy_dfa_match_line(const FastRegex *f, const char *line, size_t len)
     const uint8_t *s = (const uint8_t *)line;
     const uint8_t plen = d->prefix_len;
     const uint8_t ss = d->start_state;
+    /* Native x86_64 machine-code JIT DFA hot path */
+    if (plen < 2 || len < 128) {
+        BlitzJitDfaFn jfn = blitz_jit_get_dfa_runner(ss);
+        if (jfn) {
+            int jr = jfn(s, len, &d->trans[0][0], d->accept);
+            if (jr == 1) return 0;
+            if (jr == 0) return -1;
+            /* jr == -1: hit LAZY_DFA_UNKNOWN, fall through to materialize transition */
+        }
+    }
     if (plen >= 2 && len >= 128) {
         size_t i = 0;
         while (i < len) {
@@ -1082,7 +1093,42 @@ int blitz_pattern_match_line(const BlitzPattern *p, const char *line, size_t len
         return (int)(hit - (const uint8_t *)line);
     }
 
+    /* Mandatory Inner-Literal AVX2 Prefilter: reject non-matching lines at >30 GB/s */
+    if (p->num_branches == 1 && !p->ignore_case && p->branches[0].count > 0) {
+        int bi = p->branches[0].best_idx;
+        size_t blen = p->branches[0].lens[bi];
+        if (blen >= 2) {
+            if (!simd_memmem((const uint8_t *)line, len, (const uint8_t *)p->branches[0].lits[bi], blen))
+                return -1;
+        }
+    }
+
     if (p->fre.valid) {
+        /* AVX2 SIMD Leading Character-Class Prefilter (e.g. [0-9]{4}-[0-9]{2}) */
+        if (!p->fre.anchored_bol && p->fre.nins > 0 && p->fre.ins[0].op == FRE_CLASS && len >= 32) {
+            const uint64_t *bm = p->fre.cls[p->fre.ins[0].arg];
+            if (bm[0] == 0x03FF000000000000ULL && bm[1] == 0 && bm[2] == 0 && bm[3] == 0) {
+#ifdef __AVX2__
+                const __m256i vsub = _mm256_set1_epi8((char)('0' - 128));
+                const __m256i vlim = _mm256_set1_epi8((char)(10 - 128));
+                size_t k = 0;
+                bool any = false;
+                for (; k + 32 <= len; k += 32) {
+                    __m256i v = _mm256_loadu_si256((const __m256i *)(line + k));
+                    __m256i shifted = _mm256_sub_epi8(v, vsub);
+                    __m256i lt = _mm256_cmpgt_epi8(vlim, shifted);
+                    if (_mm256_movemask_epi8(lt)) { any = true; break; }
+                }
+                if (!any) {
+                    for (; k < len; k++) {
+                        uint8_t c = (uint8_t)line[k];
+                        if (c >= '0' && c <= '9') { any = true; break; }
+                    }
+                }
+                if (!any) return -1;
+#endif
+            }
+        }
         if (p->fre.dfa_eligible && p->fre.dfa && !p->fre.dfa->overflowed) {
             int d = lazy_dfa_match_line(&p->fre, line, len);
             if (d == -1) return -1;
