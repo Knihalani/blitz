@@ -60,6 +60,10 @@ typedef struct {
     int         py_pid;       /* persistent warm python3 worker pid (0 if not started) */
     int         py_in_fd;     /* pipe to worker stdin (-1 if closed) */
     int         py_out_fd;    /* pipe from worker stdout (-1 if closed) */
+
+    int         node_pid;     /* persistent warm node worker pid (0 if not started) */
+    int         node_in_fd;   /* pipe to node worker stdin (-1 if closed) */
+    int         node_out_fd;  /* pipe from node worker stdout (-1 if closed) */
 } BlitzShell;
 
 void blitz_shell_init(BlitzShell *sh);

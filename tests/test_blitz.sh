@@ -1152,6 +1152,18 @@ if echo "$SH_PT" | grep -q "FAILED" && ! echo "$SH_PT" | grep -q "test_ok PASSED
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] pytest -C / JIT2 ($SH_JIT2)"
 fi
+# 84. Wave 1: zero-fork POSIX builtins ([/test, dirname, basename, realpath, mkdir -p, touch, mv, seq, which, base64)
+SH_PB=$(./bin/blitz-sh -c "
+mkdir -p '$COLD_DIR/p1/p2' && touch '$COLD_DIR/p1/p2/a.txt' && mv '$COLD_DIR/p1/p2/a.txt' '$COLD_DIR/p1/p2/b.txt'
+if [ -f '$COLD_DIR/p1/p2/b.txt' ] && [ ! -f '$COLD_DIR/p1/p2/a.txt' ] && [ 10 -gt 2 ]; then
+    echo \"\$(basename \$(dirname '$COLD_DIR/p1/p2/b.txt')):\$(seq 1 3 | wc -l):\$(echo blitz | base64 | base64 -d)\"
+fi
+")
+if [ "$SH_PB" = "p2:3:blitz" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork POSIX builtins (test/[/dirname/basename/mkdir/mv/seq/base64)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: POSIX builtins ($SH_PB)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

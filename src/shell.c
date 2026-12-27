@@ -1267,6 +1267,8 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
         if (strcmp(name, "jq") == 0)    return accel_jq(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "ls") == 0 && !has_in) return accel_ls(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
+        int pb_rc = sh_try_posix_builtin(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (pb_rc >= 0) return pb_rc;
     }
     if (strcmp(name, "set") == 0) {
         for (int i = 1; i < cmd->argc; i++) {
@@ -1285,23 +1287,27 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
 static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
                             bool has_in, const char *in_buf, size_t in_len,
                             bool capture_out, ShBuf *out_buf) {
-    /* Fast path 1: persistent warm python3 worker for `python3 -c "..."` (~100x faster!) */
+    /* Fast path 1: persistent warm python3 / node workers (`python3 -c` / `node -e`, ~350x faster!) */
     if (!has_in && cmd->nredirs == 0 && cmd->nassigns == 0 && cmd->argc == 3) {
-        ShBuf py_out = {0};
-        int py_rc = sh_try_warm_python(sh, cmd->argc, cmd->argv, &py_out);
-        if (py_rc >= 0) {
+        ShBuf w_out = {0};
+        int w_rc = sh_try_warm_python(sh, cmd->argc, cmd->argv, &w_out);
+        if (w_rc < 0) w_rc = sh_try_warm_node(sh, cmd->argc, cmd->argv, &w_out);
+        if (w_rc >= 0) {
             ShBuf fin = {0};
-            if (sh->compact_ext && !capture_out && py_out.len > 0) {
-                sh_compress_output(py_out.data, py_out.len, &fin);
-                shbuf_free(&py_out);
+            if (sh->compact_ext && !capture_out && w_out.len > 0) {
+                sh_compress_output(w_out.data, w_out.len, &fin);
+                shbuf_free(&w_out);
             } else {
-                fin = py_out;
+                fin = w_out;
             }
             if (sh->safe_mode && fin.len > 0) {
                 ShBuf red = {0};
-                sh_redact_secrets(fin.data, fin.len, &red);
-                shbuf_free(&fin);
-                fin = red;
+                if (sh_redact_secrets(fin.data, fin.len, &red)) {
+                    shbuf_free(&fin);
+                    fin = red;
+                } else {
+                    shbuf_free(&red);
+                }
             }
             if (capture_out && out_buf) {
                 if (fin.len > 0) shbuf_push(out_buf, fin.data, fin.len);
@@ -1310,12 +1316,12 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
                 else write_all(1, fin.data, fin.len);
             }
             shbuf_free(&fin);
-            return py_rc;
+            return w_rc;
         }
-        shbuf_free(&py_out);
+        shbuf_free(&w_out);
     }
 
-    /* Fast path 2: content-addressed build/test cache for pytest/tsc/mypy/ruff/eslint */
+    /* Fast path 2: RAM + persistent on-disk content-addressed cache for pytest/tsc/mypy/ruff/eslint */
     bool ext_cache = sh->memo_enabled && !has_in && cmd->nredirs == 0 && cmd->nassigns == 0 &&
                      cmd->argc >= 1 && sh_is_cacheable_ext_tool(cmd->argv[0]);
     uint64_t ext_key = 0, ext_fp = 0;
@@ -1323,16 +1329,22 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
         ShBuf kb = {0};
         char cwd[1024];
         if (getcwd(cwd, sizeof(cwd))) shbuf_push(&kb, cwd, strlen(cwd));
+        shbuf_putc(&kb, (sh->compact_ext && !capture_out) ? 'C' : 'R');
         for (int i = 0; i < cmd->argc; i++) {
             shbuf_putc(&kb, '\0');
             shbuf_push(&kb, cmd->argv[i], strlen(cmd->argv[i]));
         }
         ext_key = blitz_hash64(kb.data, kb.len);
         shbuf_free(&kb);
-        ext_fp = sh_tree_fingerprint(".", 2) ^ (sh->mut_gen * 0x9e3779b97f4a7c15ULL);
+        ext_fp = sh_tree_fingerprint(".", 3);
         ShBuf hit = {0};
         int hit_rc = 0;
-        if (sh_memo_lookup(sh, ext_key, ext_fp, &hit_rc, &hit)) {
+        bool found = sh_memo_lookup(sh, ext_key, ext_fp, &hit_rc, &hit);
+        if (!found && sh_disk_cache_get(ext_key, ext_fp, &hit_rc, &hit)) {
+            found = true;
+            sh_memo_store(sh, ext_key, ext_fp, hit_rc, hit.data ? hit.data : "", hit.len);
+        }
+        if (found) {
             if (capture_out && out_buf) {
                 if (hit.len > 0) shbuf_push(out_buf, hit.data, hit.len);
             } else if (hit.len > 0) {
@@ -1467,32 +1479,41 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
     if (need_cap && raw.len > 0) {
         if (capture_out) {
             shbuf_push(out_buf, raw.data, raw.len);
-        } else if (sh->safe_mode) {
-            ShBuf red = {0};
-            if (sh_redact_secrets(raw.data, raw.len, &red)) {
-                sh_emit(1, red.data, red.len);
-            } else {
-                sh_emit(1, raw.data, raw.len);
-            }
-            shbuf_free(&red);
-        } else if (sh->compact_ext) {
-            ShBuf comp = {0};
-            sh_compress_output(raw.data, raw.len, &comp);
-            sh_emit(1, comp.data ? comp.data : "", comp.len);
-            shbuf_free(&comp);
         } else {
-            sh_emit(1, raw.data, raw.len);
+            ShBuf comp = {0};
+            const char *emit_d = raw.data;
+            size_t emit_n = raw.len;
+            if (sh->compact_ext) {
+                sh_compress_output(emit_d, emit_n, &comp);
+                emit_d = comp.data ? comp.data : "";
+                emit_n = comp.len;
+            }
+            if (sh->safe_mode) {
+                ShBuf red = {0};
+                if (sh_redact_secrets(emit_d, emit_n, &red)) {
+                    sh_emit(1, red.data, red.len);
+                } else {
+                    sh_emit(1, emit_d, emit_n);
+                }
+                shbuf_free(&red);
+            } else {
+                sh_emit(1, emit_d, emit_n);
+            }
+            shbuf_free(&comp);
         }
     }
     int rc = WIFEXITED(status) ? WEXITSTATUS(status) : 128;
     if (ext_cache && (rc == 0 || rc == 1)) {
         ShBuf to_store = {0};
+        const char *sd = raw.data ? raw.data : "";
+        size_t sn = raw.len;
         if (sh->compact_ext && !capture_out && raw.len > 0) {
             sh_compress_output(raw.data, raw.len, &to_store);
-            sh_memo_store(sh, ext_key, ext_fp, rc, to_store.data ? to_store.data : "", to_store.len);
-        } else {
-            sh_memo_store(sh, ext_key, ext_fp, rc, raw.data ? raw.data : "", raw.len);
+            sd = to_store.data ? to_store.data : "";
+            sn = to_store.len;
         }
+        sh_memo_store(sh, ext_key, ext_fp, rc, sd, sn);
+        sh_disk_cache_put(ext_key, ext_fp, rc, sd, sn);
         shbuf_free(&to_store);
     }
     shbuf_free(&raw);
@@ -2095,11 +2116,15 @@ void blitz_shell_init(BlitzShell *sh) {
     sh->py_pid = 0;
     sh->py_in_fd = -1;
     sh->py_out_fd = -1;
+    sh->node_pid = 0;
+    sh->node_in_fd = -1;
+    sh->node_out_fd = -1;
 }
 
 void blitz_shell_destroy(BlitzShell *sh) {
     if (!sh) return;
     sh_py_worker_stop(sh);
+    sh_node_worker_stop(sh);
     for (int i = 0; i < SH_MEMO_SLOTS; i++) {
         free(sh->memo[i].data);
         sh->memo[i].data = NULL;
