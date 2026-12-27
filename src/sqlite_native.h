@@ -85,7 +85,7 @@ static inline void sq_emit_record(const uint8_t *rec, size_t rlen, SqWalkCtx *ct
                     ctx->found_root = rpage;
             } else {
                 out_str(ctx->ob, "table ");
-                out_bytes(ctx->ob, cols[1], clen[1]);
+                out_bytes(ctx->ob, (const char *)cols[1], clen[1]);
                 out_str(ctx->ob, " root="); out_u64(ctx->ob, rpage);
                 if (clen[4] > 0) {
                     size_t sl = clen[4] > 100 ? 100 : clen[4];
@@ -163,7 +163,7 @@ static inline void sq_walk_page(int fd, uint32_t page_no, uint32_t page_sz, int 
         for (uint16_t i = 0; i < ncells; i++) {
             if (ptr_off + (size_t)i * 2 + 2 > page_sz) break;
             uint16_t coff = sq_be16(pg + ptr_off + (size_t)i * 2);
-            if (coff + 4 <= page_sz)
+            if ((uint32_t)coff + 4U <= page_sz)
                 sq_walk_page(fd, sq_be32(pg + coff), page_sz, depth + 1, ctx);
         }
         sq_walk_page(fd, right_child, page_sz, depth + 1, ctx);
