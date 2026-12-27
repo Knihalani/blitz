@@ -624,7 +624,7 @@ int cmd_g(int argc, char **argv) {
                 /* Upgrade 5: Import-scoped caller disambiguation (`g -c -S Sym`): keep only defining file or files importing def_stem */
                 if (scoped_mode && def_stem[0] && ch->file_id != def_fid) {
                     size_t sl = strlen(def_stem);
-                    size_t hdr_scan = fe->arena_len < 4096 ? fe->arena_len : 4096;
+                    size_t hdr_scan = fe->size < 4096 ? fe->size : 4096;
                     if (!simd_memmem(fb, hdr_scan, (const uint8_t *)def_stem, sl)) continue;
                 }
                 const uint32_t *fl = idx->lines + fe->line_off;
