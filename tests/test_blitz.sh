@@ -588,6 +588,54 @@ if echo "$FEDOUT" | grep -q "== /home/ubuntu/repos/blitz =="; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 9: multi-repo federated execution (--federate)"
 fi
+# 26. Upgrade 1: BLZ6 per-chunk char-class bitmask regex ([0-9]{4}-[0-9]{2})
+CMOUT=$(./bin/blitz q -c '[0-9]{4}-[0-9]{2}')
+if [ -n "$CMOUT" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 1: BLZ6 char-class bitmask regex ([0-9]{4}-[0-9]{2})"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 1: BLZ6 char-class bitmask regex"
+fi
+# 27. Upgrade 3: True persistent LZ4 @delta minimal diffs in v
+python3 -c "open('$COLD_DIR/delta.py','w').write('\n'.join(f'x_{i} = {i}' for i in range(1,40)) + '\n')"
+BLITZ_SESSION_ID="t_delta_$$" ./bin/blitz v -D "$COLD_DIR/delta.py:1-39" >/dev/null
+sed -i 's/x_20 = 20/x_20 = 777/' "$COLD_DIR/delta.py"
+DLOUT=$(BLITZ_SESSION_ID="t_delta_$$" ./bin/blitz v -D "$COLD_DIR/delta.py:1-39")
+if echo "$DLOUT" | grep -q "@delta " && echo "$DLOUT" | grep -q "+20:x_20 = 777"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 3: true persistent LZ4 @delta minimal diff in v"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 3: true persistent LZ4 @delta minimal diff in v"
+fi
+# 28. Upgrade 4: Git-history 16-bucket Fat Teddy secret scanner (q -K --git)
+GH_OUT=$(./bin/blitz q -K --git | head -n 3)
+if echo "$GH_OUT" | grep -q "# git-history-secrets"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 4: git-history Fat Teddy secret scanner (q -K --git)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 4: git-history Fat Teddy secret scanner"
+fi
+# 29. Upgrade 4: Safe Git rewrite SHA reference guard (u --check-sha)
+SHA_OUT=$(./bin/blitz u --check-sha HEAD)
+if echo "$SHA_OUT" | grep -q "WARN: referenced"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 4: Git rewrite SHA reference guard (u --check-sha)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 4: Git rewrite SHA reference guard"
+fi
+# 30. Upgrade 5: Multi-file atomic e -M commit + rollback
+printf 'k1 = 1\n' > "$COLD_DIR/m1.txt"
+printf 'k2 = 2\n' > "$COLD_DIR/m2.txt"
+MOK=$(./bin/blitz e -M "$COLD_DIR/m1.txt:k1 = 1:k1 = 10" "$COLD_DIR/m2.txt:k2 = 2:k2 = 20")
+MRB=$(./bin/blitz e -M "$COLD_DIR/m1.txt:k1 = 10:k1 = 99" "$COLD_DIR/m2.txt:k2 = 20:k2 = 99" -t "false" || true)
+if echo "$MOK" | grep -q "OK MULTI 2" && echo "$MRB" | grep -q "ROLLED_BACK" && grep -q "k1 = 10" "$COLD_DIR/m1.txt"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 5: multi-file atomic e -M commit + rollback"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: multi-file atomic e -M commit + rollback"
+fi
+# 31. Upgrade 5: Import-scoped caller disambiguation (g -c -S)
+GS_OUT=$(./bin/blitz g -c -S blitz_jit_compile_dfa)
+if echo "$GS_OUT" | grep -q "# def src/jit.c"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 5: import-scoped callers (g -c -S)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: import-scoped callers (g -c -S)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""
