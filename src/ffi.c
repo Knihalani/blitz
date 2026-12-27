@@ -7,7 +7,6 @@
 #include <string.h>
 #include <ctype.h>
 
-/* Simple shell-style tokenizer for FFI command strings */
 static int ffi_tokenize(char *buf, char **argv, int max_args) {
     int argc = 0;
     char *p = buf;
@@ -46,25 +45,25 @@ int blitz_ffi_exec(const char *cmd_line, char *out_buf, size_t out_cap, int *exi
 
     char *argv[128];
     int argc = ffi_tokenize(local, argv, 128);
-    if (argc == 0) {
+    if (argc == 0 || !argv[0][0]) {
         if (exit_code_out) *exit_code_out = 2;
         return -2;
     }
 
-    char *cap_buf = NULL;
-    size_t cap_len = 0;
-    blitz_capture_begin();
-    int rc = blitz_dispatch(argv[0], argc, argv);
-    blitz_capture_end(&cap_buf, &cap_len);
+    BlitzMemCapture cap = { NULL, 0, 0 };
+    BlitzMemCapture *prev = g_blitz_capture;
+    g_blitz_capture = &cap;
+    int rc = blitz_dispatch(argv[0][0], argc, argv);
+    g_blitz_capture = prev;
 
     if (exit_code_out) *exit_code_out = rc;
     size_t copied = 0;
     if (out_buf && out_cap > 0) {
-        copied = cap_len < (out_cap - 1) ? cap_len : (out_cap - 1);
-        if (copied > 0 && cap_buf) memcpy(out_buf, cap_buf, copied);
+        copied = cap.len < (out_cap - 1) ? cap.len : (out_cap - 1);
+        if (copied > 0 && cap.data) memcpy(out_buf, cap.data, copied);
         out_buf[copied] = '\0';
     }
-    free(cap_buf);
+    free(cap.data);
     return (int)copied;
 }
 
@@ -88,14 +87,16 @@ int blitz_abi_call(BlitzAbiConn *c, const char *cmd_line, char *out_buf, size_t 
     if (!c || !c->bus || !cmd_line) return -2;
     BlitzShmBus *bus = c->bus;
     size_t cl = strlen(cmd_line);
-    if (cl >= BLITZ_BUS_REQ_MAX) cl = BLITZ_BUS_REQ_MAX - 1;
+    if (cl >= BLITZ_BUS_REQ_CAP) cl = BLITZ_BUS_REQ_CAP - 1;
     memcpy(bus->req_buf, cmd_line, cl);
     bus->req_buf[cl] = '\0';
     bus->req_len = (uint32_t)cl;
     uint32_t seq = __atomic_load_n(&bus->req_seq, __ATOMIC_RELAXED) + 1;
     __atomic_store_n(&bus->req_seq, seq, __ATOMIC_RELEASE);
-    blitz_futex_wake(&bus->req_seq);
-    blitz_bus_wait(&bus->resp_seq, seq - 1);
+    bus_futex_wake(&bus->req_seq);
+    while (__atomic_load_n(&bus->resp_seq, __ATOMIC_ACQUIRE) < seq) {
+        bus_futex_wait(&bus->resp_seq, seq - 1);
+    }
     if (exit_code_out) *exit_code_out = bus->resp_rc;
     size_t copied = 0;
     if (out_buf && out_cap > 0) {
