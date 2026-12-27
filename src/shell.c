@@ -1788,6 +1788,8 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                         free(sub);
                     } else if (*p == '{') {
                         p++;
+                        bool want_len = (*p == '#');
+                        if (want_len) p++;
                         const char *vs = p;
                         while (*p && *p != '}' && *p != ':') p++;
                         char *vname = strndup(vs, (size_t)(p - vs));
@@ -1802,7 +1804,11 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                         }
                         if (*p == '}') p++;
                         const char *val = getenv(vname);
-                        if (val && val[0]) shbuf_push(&b, val, strlen(val));
+                        if (want_len) {
+                            char lb[32];
+                            int ln = snprintf(lb, sizeof(lb), "%zu", val ? strlen(val) : 0);
+                            if (ln > 0) shbuf_push(&b, lb, (size_t)ln);
+                        } else if (val && val[0]) shbuf_push(&b, val, strlen(val));
                         else if (def) shbuf_push(&b, def, strlen(def));
                         free(vname);
                         free(def_alloc);
@@ -1856,6 +1862,8 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                 free(sub);
             } else if (*p == '{') {
                 p++;
+                bool want_len = (*p == '#');
+                if (want_len) p++;
                 const char *vs = p;
                 while (*p && *p != '}' && *p != ':') p++;
                 char *vname = strndup(vs, (size_t)(p - vs));
@@ -1868,7 +1876,11 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                 }
                 if (*p == '}') p++;
                 const char *val = getenv(vname);
-                if (val && val[0]) shbuf_push(&b, val, strlen(val));
+                if (want_len) {
+                    char lb[32];
+                    int ln = snprintf(lb, sizeof(lb), "%zu", val ? strlen(val) : 0);
+                    if (ln > 0) shbuf_push(&b, lb, (size_t)ln);
+                } else if (val && val[0]) shbuf_push(&b, val, strlen(val));
                 else if (def_alloc) shbuf_push(&b, def_alloc, strlen(def_alloc));
                 free(vname);
                 free(def_alloc);
