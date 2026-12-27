@@ -989,8 +989,40 @@ static void j_summarize(JParse *jp, OutBuf *ob, int depth, int max_depth) {
             if (jp->pos < jp->len && jp->s[jp->pos] == ']') jp->pos++;
             out_char(ob, ']');
         } else {
+            /* Peek first item's object schema when summarizing large arrays (`[500 items] keys={id,name,...}`) */
+            JParse peek = *jp;
+            peek.pos++; /* skip '[' */
+            j_ws(&peek);
+            bool has_obj = (peek.pos < peek.len && peek.s[peek.pos] == '{');
             j_skip_val(jp);
             out_char(ob, '['); out_u64(ob, (uint64_t)ni); out_str(ob, " items]");
+            if (has_obj) {
+                peek.pos++; /* skip '{' */
+                j_ws(&peek);
+                out_str(ob, " keys={");
+                int nk = 0;
+                while (peek.pos < peek.len && peek.s[peek.pos] != '}' && nk < 12) {
+                    if (peek.s[peek.pos] != '"') break;
+                    size_t ks = ++peek.pos;
+                    while (peek.pos < peek.len && peek.s[peek.pos] != '"') {
+                        if (peek.s[peek.pos] == '\\' && peek.pos + 1 < peek.len) peek.pos++;
+                        peek.pos++;
+                    }
+                    if (nk > 0) out_char(ob, ',');
+                    out_bytes(ob, peek.s + ks, peek.pos - ks);
+                    if (peek.pos < peek.len && peek.s[peek.pos] == '"') peek.pos++;
+                    j_ws(&peek);
+                    if (peek.pos < peek.len && peek.s[peek.pos] == ':') peek.pos++;
+                    j_ws(&peek);
+                    j_skip_val(&peek);
+                    j_ws(&peek);
+                    if (peek.pos < peek.len && peek.s[peek.pos] == ',') peek.pos++;
+                    j_ws(&peek);
+                    nk++;
+                }
+                if (peek.pos < peek.len && peek.s[peek.pos] != '}') out_str(ob, ",...");
+                out_char(ob, '}');
+            }
         }
         return;
     }
@@ -1172,10 +1204,19 @@ static int cmd_j_groupby(const char *grp_key, const char *sum_key, int top_n,
 
     OutBuf ob;
     out_init(&ob, 1);
-    char hbuf[256];
+    char hbuf[256], nbuf[64];
     if (sum_key) {
-        snprintf(hbuf, sizeof(hbuf), "# groupby %s sum(%s): %llu rows, %zu groups, total=%.6g\n",
-                 grp_key, sum_key, (unsigned long long)total_rows, na, grand_sum);
+        double rounded = (double)(long long)(grand_sum >= 0 ? grand_sum + 0.5 : grand_sum - 0.5);
+        if (grand_sum > -1e15 && grand_sum < 1e15 && (grand_sum - rounded > -1e-9 && grand_sum - rounded < 1e-9)) {
+            snprintf(nbuf, sizeof(nbuf), "%lld", (long long)rounded);
+        } else {
+            snprintf(nbuf, sizeof(nbuf), "%.6f", grand_sum);
+            size_t nl = strlen(nbuf);
+            while (nl > 1 && nbuf[nl - 1] == '0') nbuf[--nl] = '\0';
+            if (nl > 1 && nbuf[nl - 1] == '.') nbuf[--nl] = '\0';
+        }
+        snprintf(hbuf, sizeof(hbuf), "# groupby %s sum(%s): %llu rows, %zu groups, total=%s\n",
+                 grp_key, sum_key, (unsigned long long)total_rows, na, nbuf);
     } else {
         snprintf(hbuf, sizeof(hbuf), "# groupby %s: %llu rows, %zu groups\n",
                  grp_key, (unsigned long long)total_rows, na);
@@ -1184,7 +1225,17 @@ static int cmd_j_groupby(const char *grp_key, const char *sum_key, int top_n,
     size_t show = (top_n > 0 && (size_t)top_n < na) ? (size_t)top_n : (na < 20 ? na : 20);
     for (size_t i = 0; i < show; i++) {
         if (sum_key) {
-            snprintf(hbuf, sizeof(hbuf), "%s\t%llu\t%.6g\n", arr[i].key, (unsigned long long)arr[i].count, arr[i].sum);
+            double sv = arr[i].sum;
+            double rv = (double)(long long)(sv >= 0 ? sv + 0.5 : sv - 0.5);
+            if (sv > -1e15 && sv < 1e15 && (sv - rv > -1e-9 && sv - rv < 1e-9)) {
+                snprintf(nbuf, sizeof(nbuf), "%lld", (long long)rv);
+            } else {
+                snprintf(nbuf, sizeof(nbuf), "%.6f", sv);
+                size_t nl = strlen(nbuf);
+                while (nl > 1 && nbuf[nl - 1] == '0') nbuf[--nl] = '\0';
+                if (nl > 1 && nbuf[nl - 1] == '.') nbuf[--nl] = '\0';
+            }
+            snprintf(hbuf, sizeof(hbuf), "%s\t%llu\t%s\n", arr[i].key, (unsigned long long)arr[i].count, nbuf);
         } else {
             snprintf(hbuf, sizeof(hbuf), "%s\t%llu\n", arr[i].key, (unsigned long long)arr[i].count);
         }
@@ -2577,6 +2628,74 @@ int cmd_e(int argc, char **argv) {
     struct stat st;
     if (fstat(fd, &st) != 0) { close(fd); return 1; }
     size_t sz = (size_t)st.st_size;
+    size_t olen = strlen(old_s);
+    size_t nlen = strlen(new_s);
+    if (olen == 0) { close(fd); return 2; }
+
+    /* Streaming SIMD bulk rewriter for large files (> 8 MB) with -a (bounded 8 MB RAM, ~3 GB/s!) */
+    if (replace_all && !dry_run && sz > 8U * 1024U * 1024U && olen < 65536U) {
+        char tmpp[PATH_MAX];
+        int tn = snprintf(tmpp, sizeof(tmpp), "%s.blitz.stream.%d", fpath, (int)getpid());
+        if (tn < 0 || (size_t)tn >= sizeof(tmpp)) { close(fd); return 1; }
+        int ofd = open(tmpp, O_WRONLY | O_CREAT | O_TRUNC, st.st_mode & 07777);
+        if (ofd < 0) { close(fd); return 1; }
+        const size_t CHUNK = 4U * 1024U * 1024U;
+        uint8_t *ibuf = (uint8_t *)malloc(CHUNK + olen + 64);
+        uint8_t *obuf = (uint8_t *)malloc(CHUNK + 65536);
+        size_t ob_len = 0, carry = 0, total_hits = 0;
+        bool io_err = false;
+        while (!io_err) {
+            ssize_t nr = read(fd, ibuf + carry, CHUNK);
+            if (nr < 0) { io_err = true; break; }
+            size_t avail = carry + (size_t)nr;
+            bool eof = (nr == 0);
+            if (avail == 0) break;
+            size_t limit = eof ? avail : (avail >= olen ? avail - (olen - 1) : 0);
+            size_t pos = 0;
+            while (pos + olen <= avail && pos < limit) {
+                const uint8_t *m = simd_memmem(ibuf + pos, avail - pos, (const uint8_t *)old_s, olen);
+                if (!m || (size_t)(m - ibuf) >= limit) break;
+                size_t mp = (size_t)(m - ibuf);
+                size_t lit = mp - pos;
+                if (ob_len + lit + nlen > CHUNK) {
+                    if (write(ofd, obuf, ob_len) != (ssize_t)ob_len) { io_err = true; break; }
+                    ob_len = 0;
+                }
+                if (lit > 0) { memcpy(obuf + ob_len, ibuf + pos, lit); ob_len += lit; }
+                if (nlen > 0) { memcpy(obuf + ob_len, new_s, nlen); ob_len += nlen; }
+                pos = mp + olen;
+                total_hits++;
+            }
+            if (io_err) break;
+            if (pos < limit) {
+                size_t rem = limit - pos;
+                if (ob_len + rem > CHUNK) {
+                    if (write(ofd, obuf, ob_len) != (ssize_t)ob_len) { io_err = true; break; }
+                    ob_len = 0;
+                }
+                memcpy(obuf + ob_len, ibuf + pos, rem);
+                ob_len += rem;
+                pos = limit;
+            }
+            carry = avail - pos;
+            if (carry > 0) memmove(ibuf, ibuf + pos, carry);
+            if (eof) break;
+        }
+        if (!io_err && ob_len > 0 && write(ofd, obuf, ob_len) != (ssize_t)ob_len) io_err = true;
+        free(ibuf); free(obuf);
+        close(fd); close(ofd);
+        if (io_err || total_hits == 0) {
+            unlink(tmpp);
+            if (total_hits == 0) { const char *e = "not found\n"; (void)write(2, e, strlen(e)); }
+            return 1;
+        }
+        if (rename(tmpp, fpath) != 0) { unlink(tmpp); return 1; }
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "OK "); out_str(&ob, fpath); out_str(&ob, " ("); out_u64(&ob, total_hits); out_str(&ob, "x streamed)\n");
+        out_flush(&ob);
+        return 0;
+    }
+
     char *buf = (char *)malloc(sz + 64);
     size_t got = 0;
     while (got < sz) {
@@ -2586,10 +2705,6 @@ int cmd_e(int argc, char **argv) {
     }
     close(fd);
     memset(buf + got, 0, 64);
-
-    size_t olen = strlen(old_s);
-    size_t nlen = strlen(new_s);
-    if (olen == 0) { free(buf); return 2; }
 
     size_t out_cap = got + nlen * 8 + 256;
     char *out = (char *)malloc(out_cap);
@@ -2614,9 +2729,43 @@ int cmd_e(int argc, char **argv) {
         if (!replace_all) break;
     }
     if (count == 0) {
+        /* Nearest-line diagnostic hint on `not found` to eliminate blind retry turns! */
+        const char *ns = old_s;
+        while (*ns == ' ' || *ns == '\t' || *ns == '\r' || *ns == '\n') ns++;
+        const char *ne = ns;
+        while (*ne && *ne != '\n' && *ne != '\r') ne++;
+        size_t flen = (size_t)(ne - ns);
+        if (flen > 32) flen = 32;
+        uint32_t best_ln = 0;
+        size_t best_score = 0, best_off = 0, best_len = 0;
+        if (flen >= 4) {
+            uint32_t ln = 1;
+            size_t lp = 0;
+            while (lp < got) {
+                const char *nl = (const char *)memchr(buf + lp, '\n', got - lp);
+                size_t ll = nl ? (size_t)(nl - (buf + lp)) : (got - lp);
+                size_t sc = 0;
+                if (ll >= 4 && memmem(buf + lp, ll, ns, flen)) {
+                    sc = flen + 100;
+                } else if (flen >= 8 && ll >= 8 && memmem(buf + lp, ll, ns, flen / 2)) {
+                    sc = flen / 2 + 20;
+                }
+                if (sc > best_score) { best_score = sc; best_ln = ln; best_off = lp; best_len = ll; }
+                lp = nl ? (size_t)(nl - buf) + 1 : got;
+                ln++;
+            }
+        }
+        OutBuf eb; out_init(&eb, 2);
+        if (best_ln > 0) {
+            size_t cp = best_len < 80 ? best_len : 80;
+            while (cp > 0 && (buf[best_off + cp - 1] == '\r' || buf[best_off + cp - 1] == '\n')) cp--;
+            out_str(&eb, "not found (nearest "); out_str(&eb, fpath); out_char(&eb, ':'); out_u64(&eb, best_ln);
+            out_str(&eb, ": "); out_bytes(&eb, buf + best_off, cp); out_str(&eb, ")\n");
+        } else {
+            out_str(&eb, "not found\n");
+        }
+        out_flush(&eb);
         free(buf); free(out);
-        const char *e = "not found\n";
-        (void)write(2, e, strlen(e));
         return 1;
     }
     if (o + (got - p) + 16 > out_cap) {

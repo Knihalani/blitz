@@ -749,6 +749,60 @@ if python3 sdk/blitz.py q -c FIONREAD | grep -q "f$"; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Wave 2.6: Python FFI SDK"
 fi
+# 47. Upgrade 1: Token-shape-validated q -K (rejects hf_model/hf_config, catches real hf_ + AWS_SECRET_ACCESS_KEY)
+mkdir -p "$COLD_DIR/secval"
+printf 'hf_model = "foo"\nhf_config = 1\nREAL_HF=hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456\nAWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\n' > "$COLD_DIR/secval/cfg.py"
+SV_OUT=$(./bin/blitz q -K "$COLD_DIR/secval")
+if ! echo "$SV_OUT" | grep -q "hf_model" && echo "$SV_OUT" | grep -q "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456" && echo "$SV_OUT" | grep -q "AWS_SECRET_ACCESS_KEY"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 1a: token-shape-validated q -K (0 hf_model noise, catches AWS_SECRET_ACCESS_KEY)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 1a: token-shape-validated q -K ($SV_OUT)"
+fi
+# 48. Upgrade 1b: Custom-regex q --git --native
+mkdir -p "$COLD_DIR/gitre"
+(cd "$COLD_DIR/gitre" && git init -q && git config user.email t@t && git config user.name t && \
+ printf 'flag=secret[alpha99]\n' > f.txt && git add f.txt && git commit -qm c1 && \
+ printf 'clean\n' > f.txt && git add f.txt && git commit -qm c2)
+GR_OUT=$(cd "$COLD_DIR/gitre" && /home/ubuntu/repos/blitz/bin/blitz q --git --native 'secret\[[a-z0-9]+\]')
+if echo "$GR_OUT" | grep -q "secret\[alpha99\]"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 1b: custom-regex q --git --native"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 1b: custom-regex q --git --native ($GR_OUT)"
+fi
+# 49. Upgrade 2: Streaming bulk rewriter (>8MB) + nearest-line e -s hint
+printf 'alpha = 1\nbeta_target_line = 42\ngamma = 3\n' > "$COLD_DIR/hint.py"
+HINT_OUT=$(./bin/blitz e -s "beta_target_line = 99" "beta_target_line = 100" "$COLD_DIR/hint.py" 2>&1 || true)
+python3 -c "open('$COLD_DIR/big.txt','w').write('hello_world_needle_12345\n' * 360000)"
+STR_OUT=$(./bin/blitz e -a "hello_world_needle_12345" "replaced_needle_67890" "$COLD_DIR/big.txt")
+if echo "$HINT_OUT" | grep -q "nearest.*:2:" && echo "$STR_OUT" | grep -q "360000x streamed"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 2: e -a streaming bulk rewriter (360k hits) + nearest-line e -s hint"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 2: ($HINT_OUT | $STR_OUT)"
+fi
+# 50. Upgrade 3: j exact full-precision decimals (no scientific notation) + JSON array item keys schema
+printf '{"u":"alice","v":1234567.89}\n{"u":"alice","v":1000000.11}\n' > "$COLD_DIR/num.jsonl"
+python3 -c "import json; json.dump([{'id':i,'email':'a@b.c','role':'dev'} for i in range(20)], open('$COLD_DIR/arr.json','w'))"
+JNUM=$(./bin/blitz j -g u -S v "$COLD_DIR/num.jsonl")
+JARR=$(./bin/blitz j "$COLD_DIR/arr.json")
+if echo "$JNUM" | grep -q "2234568" && ! echo "$JNUM" | grep -q "e+" && echo "$JARR" | grep -q "keys={id,email,role}"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 3: j exact decimals (no e+06) + JSON array item keys schema"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 3: ($JNUM | $JARR)"
+fi
+# 51. Upgrade 4: Forgiving b "cmd1" "cmd2" without :: separator
+BFORG=$(./bin/blitz b "f -d 1 src" "q -c FIONREAD")
+if echo "$BFORG" | grep -q "src/" && echo "$BFORG" | grep -q "f$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 4: forgiving b quoted subcommands without ::"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 4: forgiving b ($BFORG)"
+fi
+# 52. Upgrade 5: Zero-disk IdentSlot direct q -l -w parity with rg -lw on Eden
+if diff -u <(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q -l -w pushGate | sort) \
+           <(cd /home/ubuntu/repos/Eden && rg -lw pushGate | sort) >/dev/null; then
+    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 5: zero-disk IdentSlot q -l -w exact parity with rg -lw (Eden)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: zero-disk IdentSlot q -l -w parity"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""
