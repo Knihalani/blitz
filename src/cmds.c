@@ -966,9 +966,10 @@ static int cmd_q(int argc, char **argv) {
     /* Fast 2-Tier AVX2 Teddy + Trigram Secret Scanner (`q -K [path]`):
      * Tier 1: Confirmed known secret prefixes (ALWAYS emitted first, never truncated!)
      * Tier 2: High-precision key-hint + high-entropy tokens (skips lockfiles/hex/URLs, capped at 40) */
-    bool secret_scan = false;
+    bool secret_scan = false, git_history = false;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-K") == 0) { secret_scan = true; break; }
+        if (strcmp(argv[i], "-K") == 0) secret_scan = true;
+        else if (strcmp(argv[i], "--git") == 0) git_history = true;
     }
     if (secret_scan) {
         const char *spath = NULL;
@@ -983,6 +984,48 @@ static int cmd_q(int argc, char **argv) {
         const char *pref_all =
             "AKIA|ASIA|ghp_|gho_|github_pat_|hf_|sk-proj-|sk-ant-|"
             "xoxb-|xoxp-|AIza|-----BEGIN |eyJhbGciOi|glpat-|npm_|pypi-";
+
+        /* Upgrade 4: Git-history 16-bucket Fat Teddy secret scanner (`q -K --git`) */
+        if (git_history) {
+            BlitzPattern pg;
+            if (!blitz_pattern_compile(&pg, pref_all, false, false, false)) return 2;
+            FILE *gfp = popen("git log --all -p -U0 --no-color --format='COMMIT %h'", "r");
+            OutBuf ob; out_init(&ob, 1);
+            if (!gfp) { blitz_pattern_free(&pg); return 2; }
+            char line[4096], cur_sha[32] = "HEAD", cur_file[256] = "";
+            int hits = 0;
+            out_str(&ob, "# git-history-secrets\n");
+            while (fgets(line, sizeof(line), gfp) && hits < max_conf) {
+                if (strncmp(line, "COMMIT ", 7) == 0) {
+                    size_t l = strlen(line + 7);
+                    while (l > 0 && (line[7 + l - 1] == '\n' || line[7 + l - 1] == '\r')) l--;
+                    if (l >= sizeof(cur_sha)) l = sizeof(cur_sha) - 1;
+                    memcpy(cur_sha, line + 7, l); cur_sha[l] = '\0';
+                    continue;
+                }
+                if (strncmp(line, "+++ b/", 6) == 0) {
+                    size_t l = strlen(line + 6);
+                    while (l > 0 && (line[6 + l - 1] == '\n' || line[6 + l - 1] == '\r')) l--;
+                    if (l >= sizeof(cur_file)) l = sizeof(cur_file) - 1;
+                    memcpy(cur_file, line + 6, l); cur_file[l] = '\0';
+                    continue;
+                }
+                if (line[0] == '+' && line[1] != '+') {
+                    size_t ll = strlen(line + 1);
+                    while (ll > 0 && (line[1 + ll - 1] == '\n' || line[1 + ll - 1] == '\r')) ll--;
+                    if (ll > 0 && blitz_pattern_match_line(&pg, line + 1, ll, NULL) >= 0) {
+                        out_str(&ob, cur_sha); out_char(&ob, ' '); out_str(&ob, cur_file); out_str(&ob, ": ");
+                        emit_line_compact(&ob, line + 1, ll, 0, 100); out_char(&ob, '\n');
+                        hits++;
+                    }
+                }
+            }
+            pclose(gfp);
+            blitz_pattern_free(&pg);
+            if (hits == 0) out_str(&ob, "(no secrets in git history)\n");
+            out_flush(&ob);
+            return hits > 0 ? 0 : 1;
+        }
 
         /* Zero-index cold fast path for q -K: attach if index exists, else scan <=4096 files directly (< 15 ms)! */
         BlitzIndex *idx = blitz_get_index(root, false);
@@ -3284,10 +3327,12 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
 static int cmd_u(int argc, char **argv) {
     bool patch = false, line_ranges = false, compact_diff = false;
     int log_n = 0;
+    const char *check_sha = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-p") == 0) patch = true;
         else if (strcmp(argv[i], "-L") == 0) line_ranges = true;
         else if (strcmp(argv[i], "-d") == 0) compact_diff = true;
+        else if (strcmp(argv[i], "--check-sha") == 0 && i + 1 < argc) check_sha = argv[++i];
         else if (strcmp(argv[i], "-l") == 0) {
             log_n = (i + 1 < argc && isdigit((unsigned char)argv[i + 1][0])) ? atoi(argv[++i]) : 10;
         }
@@ -3295,6 +3340,21 @@ static int cmd_u(int argc, char **argv) {
 
     OutBuf ob;
     out_init(&ob, 1);
+
+    /* Upgrade 4: Safe Git rewrite SHA reference guard (`u --check-sha SHA`) */
+    if (check_sha) {
+        char cmd[256];
+        snprintf(cmd, sizeof(cmd), "git branch -a --contains %.40s 2>/dev/null; git tag --contains %.40s 2>/dev/null", check_sha, check_sha);
+        FILE *cfp = popen(cmd, "r");
+        if (!cfp) return 2;
+        char buf[512]; int refs = 0;
+        out_str(&ob, "# check-sha "); out_str(&ob, check_sha); out_char(&ob, '\n');
+        while (fgets(buf, sizeof(buf), cfp)) { out_str(&ob, buf); refs++; }
+        pclose(cfp);
+        out_str(&ob, refs > 0 ? "WARN: referenced (history rewrite will change SHA)\n" : "OK: unreferenced\n");
+        out_flush(&ob);
+        return 0;
+    }
 
     /* Compact 1-line git log (`u -l [N]`) */
     if (log_n > 0) {
