@@ -1164,6 +1164,15 @@ if [ "$SH_PB" = "p2:3:blitz" ]; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: POSIX builtins ($SH_PB)"
 fi
+# 85. Wave 2: cross-repo explicit target_path in cold q (must search target_path, not cwd repo!)
+mkdir -p "$COLD_DIR/ext_repo"
+printf "CROSS_REPO_NEEDLE_999\n" > "$COLD_DIR/ext_repo/a.txt"
+EXT_Q=$(./bin/blitz q -c CROSS_REPO_NEEDLE_999 "$COLD_DIR/ext_repo")
+if [ "$EXT_Q" = "1 1f" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Cold q explicit external target_path ($EXT_Q)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Cold q external target_path ($EXT_Q)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

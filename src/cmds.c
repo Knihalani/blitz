@@ -682,8 +682,7 @@ static void walk_small_repo(const char *root, const char *rel, SmallWalk *sw) {
             is_dir = true;
         } else if (de->d_type == DT_REG) {
             is_reg = true;
-            struct stat st;
-            if (lstat(child_full, &st) == 0) fsz = (size_t)st.st_size;
+            /* Zero-lstat fast path: skip per-file lstat during walk (size checked on openat+fstat) */
         } else {
             struct stat st;
             if (lstat(child_full, &st) != 0) continue;
@@ -1005,6 +1004,8 @@ typedef struct {
     const char *glob_pat;
     const BlitzPattern *pat;
     bool files_only;
+    size_t count;
+    size_t *next_idx;
     uint64_t tm;
     uint64_t mf;
     uint32_t *matched_idx;
@@ -1019,57 +1020,90 @@ static void *cold_scan_thread(void *arg) {
     uint32_t ls_cap = 4096;
     uint32_t *ls = (uint32_t *)malloc(ls_cap * sizeof(uint32_t));
     LineHit shb[2048];
-    for (size_t i = w->lo; i < w->hi; i++) {
-        const char *rp = w->paths[i];
-        if (w->splen > 0 && strcmp(rp, w->spref) != 0 &&
-            !(strncmp(rp, w->spref, w->splen) == 0 && rp[w->splen] == '/')) continue;
-        const char *sl = strrchr(rp, '/');
-        uint32_t dlen = sl ? (uint32_t)(sl - rp + 1) : 0;
-        if (w->glob_pat && !simple_glob(w->glob_pat, rp) && !simple_glob(w->glob_pat, rp + dlen)) continue;
-        int fd = openat(w->root_fd, rp, O_RDONLY);
-        if (fd < 0) continue;
-        struct stat fst;
-        if (fstat(fd, &fst) != 0 || fst.st_size <= 0) { close(fd); continue; }
-        size_t sz = (size_t)fst.st_size;
-        if (sz > cap) {
-            cap = sz;
-            buf = (uint8_t *)realloc(buf, cap + 32);
+    /* Pre-extract longest required literal for 1-branch regex pre-screening */
+    const char *req_lit = NULL;
+    size_t req_len = 0;
+    if (!w->pat->is_literal && !w->pat->is_lit_alt &&
+        w->pat->num_branches == 1 && w->pat->branches[0].count > 0) {
+        int bi = w->pat->branches[0].best_idx;
+        if (bi >= 0 && bi < w->pat->branches[0].count && w->pat->branches[0].lens[bi] >= 2) {
+            req_lit = w->pat->branches[0].lits[bi];
+            req_len = w->pat->branches[0].lens[bi];
         }
-        ssize_t nr = read(fd, buf, sz);
-        close(fd);
-        if (nr != (ssize_t)sz || simd_is_binary(buf, sz)) continue;
-        /* SIMD pre-screen BEFORE line indexing: skips 99%+ non-matching files in ~100ns! */
-        if (w->pat->is_literal && w->pat->raw_lit_len > 0) {
-            const uint8_t *m = w->pat->ignore_case
-                ? simd_memcasemem(buf, sz, (const uint8_t *)w->pat->raw_lit_lower, w->pat->raw_lit_len)
-                : simd_memmem(buf, sz, (const uint8_t *)w->pat->raw_lit, w->pat->raw_lit_len);
-            if (!m) continue;
-            if (w->files_only && !w->pat->whole_word) {
-                w->tm++; w->mf++;
-                if (w->matched_cnt == w->matched_cap) {
-                    w->matched_cap = w->matched_cap ? w->matched_cap * 2 : 64;
-                    w->matched_idx = (uint32_t *)realloc(w->matched_idx, w->matched_cap * sizeof(uint32_t));
-                }
-                w->matched_idx[w->matched_cnt++] = (uint32_t)i;
-                continue;
+    }
+    while (1) {
+        size_t base = __atomic_fetch_add(w->next_idx, 16, __ATOMIC_RELAXED);
+        if (base >= w->count) break;
+        size_t end = base + 16;
+        if (end > w->count) end = w->count;
+        for (size_t i = base; i < end; i++) {
+            const char *rp = w->paths[i];
+            if (w->splen > 0 && strcmp(rp, w->spref) != 0 &&
+                !(strncmp(rp, w->spref, w->splen) == 0 && rp[w->splen] == '/')) continue;
+            const char *sl = strrchr(rp, '/');
+            uint32_t dlen = sl ? (uint32_t)(sl - rp + 1) : 0;
+            if (w->glob_pat && !simple_glob(w->glob_pat, rp) && !simple_glob(w->glob_pat, rp + dlen)) continue;
+            int fd = openat(w->root_fd, rp, O_RDONLY);
+            if (fd < 0) continue;
+            struct stat fst;
+            if (fstat(fd, &fst) != 0 || fst.st_size <= 0 || fst.st_size > (16 * 1024 * 1024)) { close(fd); continue; }
+            size_t sz = (size_t)fst.st_size;
+            if (sz > cap) {
+                cap = sz;
+                buf = (uint8_t *)realloc(buf, cap + 32);
             }
-        }
-        memset(buf + sz, 0, 32);
-        uint32_t nl = simd_count_newlines(buf, sz);
-        if (nl + 4 > ls_cap) {
-            ls_cap = nl + 64;
-            ls = (uint32_t *)realloc(ls, ls_cap * sizeof(uint32_t));
-        }
-        uint32_t nlines = simd_index_lines(buf, sz, ls);
-        uint32_t nh = scan_file_hits(buf, sz, ls, nlines, w->pat, shb, w->files_only ? 1 : 2048);
-        if (nh > 0) {
-            w->tm += nh; w->mf++;
-            if (w->files_only) {
-                if (w->matched_cnt == w->matched_cap) {
-                    w->matched_cap = w->matched_cap ? w->matched_cap * 2 : 64;
-                    w->matched_idx = (uint32_t *)realloc(w->matched_idx, w->matched_cap * sizeof(uint32_t));
+            ssize_t nr = read(fd, buf, sz);
+            close(fd);
+            if (nr != (ssize_t)sz || simd_is_binary(buf, sz)) continue;
+            /* SIMD pre-screen BEFORE line indexing: skips 95-99% non-matching files in ~100ns! */
+            if (w->pat->is_literal && w->pat->raw_lit_len > 0) {
+                const uint8_t *m = w->pat->ignore_case
+                    ? simd_memcasemem(buf, sz, (const uint8_t *)w->pat->raw_lit_lower, w->pat->raw_lit_len)
+                    : simd_memmem(buf, sz, (const uint8_t *)w->pat->raw_lit, w->pat->raw_lit_len);
+                if (!m) continue;
+                if (w->files_only && !w->pat->whole_word) {
+                    w->tm++; w->mf++;
+                    if (w->matched_cnt == w->matched_cap) {
+                        w->matched_cap = w->matched_cap ? w->matched_cap * 2 : 64;
+                        w->matched_idx = (uint32_t *)realloc(w->matched_idx, w->matched_cap * sizeof(uint32_t));
+                    }
+                    w->matched_idx[w->matched_cnt++] = (uint32_t)i;
+                    continue;
                 }
-                w->matched_idx[w->matched_cnt++] = (uint32_t)i;
+            } else if (w->pat->is_lit_alt && w->pat->teddy.valid) {
+                if (!blitz_teddy_find(&w->pat->teddy, buf, sz, w->pat->whole_word, NULL)) continue;
+                if (w->files_only) {
+                    w->tm++; w->mf++;
+                    if (w->matched_cnt == w->matched_cap) {
+                        w->matched_cap = w->matched_cap ? w->matched_cap * 2 : 64;
+                        w->matched_idx = (uint32_t *)realloc(w->matched_idx, w->matched_cap * sizeof(uint32_t));
+                    }
+                    w->matched_idx[w->matched_cnt++] = (uint32_t)i;
+                    continue;
+                }
+            } else if (req_lit) {
+                const uint8_t *m = w->pat->ignore_case
+                    ? simd_memcasemem(buf, sz, (const uint8_t *)req_lit, req_len)
+                    : simd_memmem(buf, sz, (const uint8_t *)req_lit, req_len);
+                if (!m) continue;
+            }
+            memset(buf + sz, 0, 32);
+            uint32_t nl = simd_count_newlines(buf, sz);
+            if (nl + 4 > ls_cap) {
+                ls_cap = nl + 64;
+                ls = (uint32_t *)realloc(ls, ls_cap * sizeof(uint32_t));
+            }
+            uint32_t nlines = simd_index_lines(buf, sz, ls);
+            uint32_t nh = scan_file_hits(buf, sz, ls, nlines, w->pat, shb, w->files_only ? 1 : 2048);
+            if (nh > 0) {
+                w->tm += nh; w->mf++;
+                if (w->files_only) {
+                    if (w->matched_cnt == w->matched_cap) {
+                        w->matched_cap = w->matched_cap ? w->matched_cap * 2 : 64;
+                        w->matched_idx = (uint32_t *)realloc(w->matched_idx, w->matched_cap * sizeof(uint32_t));
+                    }
+                    w->matched_idx[w->matched_cnt++] = (uint32_t)i;
+                }
             }
         }
     }
@@ -1628,12 +1662,12 @@ static int cmd_q(int argc, char **argv) {
     }
 
     char root[PATH_MAX];
-    if (!blitz_find_root(NULL, root, sizeof(root))) {
+    if (!blitz_find_root(target_path, root, sizeof(root))) {
         blitz_pattern_free(&pat);
         return 2;
     }
 
-    /* Zero-index cold fast path for small/medium repos (<= 4096 files, <= 64 MB, .gitignore-aware!):
+    /* Zero-index cold fast path for small/medium repos (<= 4096 files, .gitignore-aware!):
      * skips /dev/shm index build & daemon fork for ~1-15 ms cold start even with .gitignore! */
     {
         char idx_shm[256];
@@ -1646,7 +1680,7 @@ static int cmd_q(int argc, char **argv) {
             SmallWalk sw = { .paths = spaths, .count = 0, .total_bytes = 0, .overflow = false, .ig = &sig };
             walk_small_repo(root, "", &sw);
             if (!sw.overflow) {
-                if (sw.count > 1) qsort(sw.paths, sw.count, sizeof(char *), cmp_str_ptr_q);
+                if (!count_only && sw.count > 1) qsort(sw.paths, sw.count, sizeof(char *), cmp_str_ptr_q);
                 char spref[PATH_MAX];
                 compute_cwd_prefix(root, target_path, spref, sizeof(spref));
                 size_t splen = strlen(spref);
@@ -1655,21 +1689,17 @@ static int cmd_q(int argc, char **argv) {
                 LineHit shb[2048];
                 uint64_t tm = 0, mf = 0;
                 int root_fd = open(root, O_RDONLY | O_DIRECTORY);
-                /* Multi-threaded cold scan for >= 200 files when count_only or files_only (beats rg cold!) */
-                if (root_fd >= 0 && sw.count >= 200 && (count_only || files_only) && max_matches == 0) {
+                /* Work-stealing multi-threaded cold scan for >= 48 files when count_only or files_only */
+                if (root_fd >= 0 && sw.count >= 48 && (count_only || files_only) && max_matches == 0) {
                     int nt = (int)sysconf(_SC_NPROCESSORS_ONLN);
                     if (nt > 8) nt = 8;
                     if (nt < 2) nt = 2;
                     ColdScanWorker ws[8];
                     pthread_t ths[8];
-                    size_t chunk = (sw.count + (size_t)nt - 1) / (size_t)nt;
+                    size_t next_idx = 0;
                     int launched = 0;
                     for (int t = 0; t < nt; t++) {
-                        size_t lo = (size_t)t * chunk;
-                        if (lo >= sw.count) break;
-                        size_t hi = lo + chunk;
-                        if (hi > sw.count) hi = sw.count;
-                        ws[t] = (ColdScanWorker){ root_fd, sw.paths, lo, hi, spref, splen, glob_pat, &pat, files_only, 0, 0, NULL, 0, 0 };
+                        ws[t] = (ColdScanWorker){ root_fd, sw.paths, 0, sw.count, spref, splen, glob_pat, &pat, files_only, sw.count, &next_idx, 0, 0, NULL, 0, 0 };
                         pthread_create(&ths[t], NULL, cold_scan_thread, &ws[t]);
                         launched++;
                     }
