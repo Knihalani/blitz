@@ -160,6 +160,7 @@ typedef enum {
     REDIR_ERR_APPEND,
     REDIR_ERR_TO_OUT,
     REDIR_BOTH_TRUNC,
+    REDIR_HEREDOC,
 } RedirKind;
 
 typedef struct {
@@ -224,6 +225,8 @@ static void shcmd_add_assign(ShCmd *c, char *key, char *val) {
     c->assigns[c->nassigns].val = val;
     c->nassigns++;
 }
+
+#include "shell_ext.h"
 
 /* =========================================================================
  * Transparent In-Process Unix Command Acceleration
@@ -481,8 +484,8 @@ static int accel_find(int argc, char **argv, ShBuf *out) {
     return rc;
 }
 
-/* Accelerate `cat [files...]` */
-static int accel_cat(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+/* Accelerate `cat [files...]` (with automatic @delta deduplication when sh->delta_mode) */
+static int accel_cat(BlitzShell *sh, int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1] != '\0') return -1;
     }
@@ -494,9 +497,18 @@ static int accel_cat(int argc, char **argv, bool has_in, const char *in, size_t 
         if (strcmp(argv[i], "-") == 0) {
             if (!has_in) return -1;
             shbuf_push(out, in, in_len);
-        } else if (!sh_read_file(argv[i], out)) {
-            fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
-            return 1;
+        } else {
+            ShBuf fb = {0};
+            if (!sh_read_file(argv[i], &fb)) {
+                fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
+                return 1;
+            }
+            if (sh->delta_mode) {
+                sh_cat_with_delta(sh, argv[i], fb.data ? fb.data : "", fb.len, out);
+            } else if (fb.len > 0) {
+                shbuf_push(out, fb.data, fb.len);
+            }
+            shbuf_free(&fb);
         }
     }
     return 0;
@@ -815,36 +827,48 @@ static int accel_ls(int argc, char **argv, ShBuf *out) {
     return 0;
 }
 
-/* Accelerate `git status -s` / `git status --short` via native `u` */
+/* Accelerate `git status -s/--short`, `git log --oneline [-n N]`, `git diff [--stat]` via native `u` */
 static int accel_git_status(int argc, char **argv, ShBuf *out) {
-    if (argc != 3) return -1;
-    if (strcmp(argv[1], "status") != 0) return -1;
-    if (strcmp(argv[2], "-s") != 0 && strcmp(argv[2], "--short") != 0) return -1;
-
-    char *uargv[2] = { "u", NULL };
-    BlitzMemCapture cap = {0};
-    BlitzMemCapture *prev = g_blitz_capture;
-    g_blitz_capture = &cap;
-    int rc = blitz_dispatch('u', 1, uargv);
-    g_blitz_capture = prev;
-    if (rc != 0) { free(cap.data); return -1; }
-
-    /* Strip leading `## branch\n` header so output matches `git status --short` exactly */
-    const char *p = cap.data ? cap.data : "";
-    size_t len = cap.len;
-    if (len >= 3 && p[0] == '#' && p[1] == '#' && p[2] == ' ') {
-        const char *nl = (const char *)memchr(p, '\n', len);
-        if (nl) {
-            size_t skip = (size_t)(nl - p) + 1;
-            p += skip;
-            len -= skip;
-        } else {
-            len = 0;
+    if (argc >= 3 && strcmp(argv[1], "status") == 0 &&
+        argc == 3 && (strcmp(argv[2], "-s") == 0 || strcmp(argv[2], "--short") == 0)) {
+        char *uargv[2] = { "u", NULL };
+        BlitzMemCapture cap = {0};
+        BlitzMemCapture *prev = g_blitz_capture;
+        g_blitz_capture = &cap;
+        int rc = blitz_dispatch('u', 1, uargv);
+        g_blitz_capture = prev;
+        if (rc != 0) { free(cap.data); return -1; }
+        const char *p = cap.data ? cap.data : "";
+        size_t len = cap.len;
+        if (len >= 3 && p[0] == '#' && p[1] == '#' && p[2] == ' ') {
+            const char *nl = (const char *)memchr(p, '\n', len);
+            if (nl) { size_t skip = (size_t)(nl - p) + 1; p += skip; len -= skip; }
+            else len = 0;
         }
+        if (len > 0) shbuf_push(out, p, len);
+        free(cap.data);
+        return 0;
     }
-    if (len > 0) shbuf_push(out, p, len);
-    free(cap.data);
-    return 0;
+    if (argc >= 3 && strcmp(argv[1], "log") == 0 && strcmp(argv[2], "--oneline") == 0 && argc <= 5) {
+        char *uargv[5] = { "u", "-l", NULL, NULL, NULL };
+        int uargc = 2;
+        if (argc == 5 && strcmp(argv[3], "-n") == 0) {
+            uargv[uargc++] = "-n";
+            uargv[uargc++] = argv[4];
+        } else if (argc != 3) {
+            return -1;
+        }
+        BlitzMemCapture cap = {0};
+        BlitzMemCapture *prev = g_blitz_capture;
+        g_blitz_capture = &cap;
+        int rc = blitz_dispatch('u', uargc, uargv);
+        g_blitz_capture = prev;
+        if (rc != 0) { free(cap.data); return -1; }
+        if (cap.len > 0 && cap.data) shbuf_push(out, cap.data, cap.len);
+        free(cap.data);
+        return 0;
+    }
+    return -1;
 }
 
 /* =========================================================================
@@ -891,8 +915,12 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
         if (has_old) setenv("OLDPWD", old, 1);
         char nw[PATH_MAX];
         if (getcwd(nw, sizeof(nw))) setenv("PWD", nw, 1);
+        sh->mut_gen++;
         return 0;
     }
+    if (strcmp(name, "snap") == 0) return sh_builtin_snap(sh, cmd->argc, cmd->argv, out_buf);
+    if (strcmp(name, "undo") == 0) return sh_builtin_undo(sh, cmd->argc, cmd->argv, out_buf);
+    if (strcmp(name, "try") == 0)  return sh_builtin_try(sh, cmd->argc, cmd->argv, out_buf);
     if (strcmp(name, "export") == 0) {
         for (int i = 1; i < cmd->argc; i++) {
             char *eq = strchr(cmd->argv[i], '=');
@@ -951,6 +979,7 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
 
     /* Native 1-token blitz commands */
     if (is_blitz_cmd(name)) {
+        if (name[0] == 'e' || name[0] == 't' || name[0] == 'b' || name[0] == 'z') sh->mut_gen++;
         /* Save/restore inline assignments */
         BlitzMemCapture cap = {0};
         BlitzMemCapture *prev = g_blitz_capture;
@@ -969,12 +998,17 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
             return accel_grep_files(cmd->argc, cmd->argv, out_buf);
         }
         if (strcmp(name, "find") == 0 && !has_in) return accel_find(cmd->argc, cmd->argv, out_buf);
-        if (strcmp(name, "cat") == 0)  return accel_cat(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "cat") == 0)  return accel_cat(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "head") == 0) return accel_head_tail(false, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "tail") == 0) return accel_head_tail(true,  cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "wc") == 0)   return accel_wc(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "sort") == 0) return accel_sort(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "uniq") == 0) return accel_uniq(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "sed") == 0)  return accel_sed(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "cut") == 0)  return accel_cut(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "tr") == 0)   return accel_tr(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "diff") == 0 && !has_in) return accel_diff(cmd->argc, cmd->argv, out_buf);
+        if (strcmp(name, "xargs") == 0) return accel_xargs(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "ls") == 0 && !has_in) return accel_ls(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
     }
@@ -1114,7 +1148,7 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
         return 0;
     }
 
-    /* Check if stdin comes from `< file` redirection */
+    /* Check if stdin comes from `< file` or `<<EOF` heredoc redirection */
     ShBuf redir_in = {0};
     for (int i = 0; i < cmd->nredirs; i++) {
         if (cmd->redirs[i].kind == REDIR_IN) {
@@ -1125,6 +1159,10 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
             has_in = true;
             in_buf = redir_in.data ? redir_in.data : "";
             in_len = redir_in.len;
+        } else if (cmd->redirs[i].kind == REDIR_HEREDOC) {
+            has_in = true;
+            in_buf = cmd->redirs[i].path ? cmd->redirs[i].path : "";
+            in_len = strlen(in_buf);
         }
     }
 
@@ -1168,6 +1206,7 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
                 write_all(fd, local_out.data ? local_out.data : "", local_out.len);
                 close(fd);
                 redirected_stdout = true;
+                sh->mut_gen++;
             }
         }
         if (!redirected_stdout && local_out.len > 0) {
@@ -1182,7 +1221,8 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
     shbuf_free(&local_out);
     shbuf_free(&redir_in);
 
-    /* External fallback */
+    /* External fallback (conservative: bump mut_gen since external binary may mutate fs) */
+    sh->mut_gen++;
     return run_external_cmd(sh, cmd, has_in, in_buf, in_len, is_pipe_out, pipe_out);
 }
 
@@ -1427,6 +1467,17 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
                 shcmd_add_redir(c, REDIR_OUT_TRUNC, parse_word(sh, pp, NULL));
                 continue;
             }
+            if (p[0] == '<' && p[1] == '<') {
+                *pp += 2;
+                if (**pp == '-') (*pp)++;
+                skip_hspaces(pp);
+                bool quoted_hd = (**pp == '\'' || **pp == '"');
+                char *delim = parse_word(sh, pp, NULL);
+                /* Store placeholder; body will be read right after the newline */
+                shcmd_add_redir(c, REDIR_HEREDOC, delim);
+                (void)quoted_hd;
+                continue;
+            }
             if (p[0] == '<') {
                 *pp += 1; skip_hspaces(pp);
                 shcmd_add_redir(c, REDIR_IN, parse_word(sh, pp, NULL));
@@ -1479,6 +1530,72 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
         break;
     }
 
+    /* Consume any pending heredoc bodies following the newline */
+    for (int i = 0; i < nstages; i++) {
+        for (int r = 0; r < stages[i].nredirs; r++) {
+            if (stages[i].redirs[r].kind == REDIR_HEREDOC) {
+                char *delim = stages[i].redirs[r].path;
+                size_t dlen = strlen(delim);
+                const char *nl = strchr(*pp, '\n');
+                ShBuf body = {0};
+                if (nl) {
+                    const char *q = nl + 1;
+                    while (*q) {
+                        const char *end = strchr(q, '\n');
+                        size_t llen = end ? (size_t)(end - q) : strlen(q);
+                        if (llen == dlen && memcmp(q, delim, dlen) == 0) {
+                            q = end ? end + 1 : q + llen;
+                            break;
+                        }
+                        shbuf_push(&body, q, llen);
+                        shbuf_putc(&body, '\n');
+                        q = end ? end + 1 : q + llen;
+                    }
+                    *pp = q;
+                }
+                free(delim);
+                stages[i].redirs[r].path = body.data ? body.data : strdup("");
+            }
+        }
+    }
+
+    /* Generation-keyed memoization for pure read-only pipelines (~1 us repeat queries) */
+    bool can_memo = sh->memo_enabled && nstages > 0 && !negate;
+    uint64_t memo_key = 0;
+    uint64_t memo_gen = 0;
+    if (can_memo) {
+        ShBuf kbuf = {0};
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd))) shbuf_push(&kbuf, cwd, strlen(cwd));
+        for (int i = 0; i < nstages && can_memo; i++) {
+            if (stages[i].argc == 0 || stages[i].nredirs > 0 || stages[i].nassigns > 0) {
+                can_memo = false; break;
+            }
+            if (!sh_is_readonly_cmd_name(stages[i].argv[0])) { can_memo = false; break; }
+            if (sh->delta_mode && strcmp(stages[i].argv[0], "cat") == 0) { can_memo = false; break; }
+            shbuf_putc(&kbuf, '|');
+            for (int a = 0; a < stages[i].argc; a++) {
+                shbuf_push(&kbuf, stages[i].argv[a], strlen(stages[i].argv[a]));
+                shbuf_putc(&kbuf, '\0');
+            }
+        }
+        if (can_memo) {
+            memo_key = blitz_hash64(kbuf.data ? kbuf.data : "", kbuf.len);
+            memo_gen = sh_current_gen(sh);
+            ShBuf cached = {0};
+            int crc = 0;
+            if (sh_memo_lookup(sh, memo_key, memo_gen, &crc, &cached)) {
+                shbuf_free(&kbuf);
+                if (cached.len > 0) sh_emit(1, cached.data, cached.len);
+                shbuf_free(&cached);
+                for (int i = 0; i < nstages; i++) shcmd_free(&stages[i]);
+                sh->last_rc = crc;
+                return crc;
+            }
+        }
+        shbuf_free(&kbuf);
+    }
+
     int rc = 0;
     ShBuf pipe_buf = {0};
     bool has_pipe_in = false;
@@ -1487,11 +1604,15 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
         ShBuf next_buf = {0};
         rc = exec_stage(sh, &stages[i],
                         has_pipe_in, pipe_buf.data ? pipe_buf.data : "", pipe_buf.len,
-                        !is_last, &next_buf);
+                        (!is_last || can_memo), &next_buf);
         shbuf_free(&pipe_buf);
         pipe_buf = next_buf;
         has_pipe_in = !is_last;
         if (sh->should_exit) break;
+    }
+    if (can_memo) {
+        sh_memo_store(sh, memo_key, memo_gen, rc, pipe_buf.data ? pipe_buf.data : "", pipe_buf.len);
+        if (pipe_buf.len > 0) sh_emit(1, pipe_buf.data, pipe_buf.len);
     }
     shbuf_free(&pipe_buf);
 
@@ -1508,6 +1629,60 @@ void blitz_shell_init(BlitzShell *sh) {
     memset(sh, 0, sizeof(*sh));
     sh->accel_unix = (getenv("BLITZ_NO_ACCEL") == NULL);
     sh->compact_ext = (getenv("BLITZ_COMPACT") != NULL && strcmp(getenv("BLITZ_COMPACT"), "1") == 0);
+    sh->memo_enabled = (getenv("BLITZ_NO_MEMO") == NULL);
+    sh->delta_mode = (getenv("BLITZ_DELTA") != NULL && strcmp(getenv("BLITZ_DELTA"), "1") == 0);
+}
+
+void blitz_shell_destroy(BlitzShell *sh) {
+    if (!sh) return;
+    for (int i = 0; i < SH_MEMO_SLOTS; i++) {
+        free(sh->memo[i].data);
+        sh->memo[i].data = NULL;
+    }
+    for (int i = 0; i < sh->delta_count; i++) {
+        free(sh->delta[i].path);
+        free(sh->delta[i].data);
+    }
+    for (int i = 0; i < sh->snap_count; i++) {
+        for (int j = 0; j < sh->snaps[i].nfiles; j++) {
+            free(sh->snaps[i].paths[j]);
+            free(sh->snaps[i].backups[j]);
+        }
+        free(sh->snaps[i].paths);
+        free(sh->snaps[i].backups);
+        free(sh->snaps[i].lens);
+    }
+    sh->delta_count = 0;
+    sh->snap_count = 0;
+}
+
+/* Helper: check keyword at word boundary */
+static bool sh_kw(const char *p, const char *kw) {
+    size_t n = strlen(kw);
+    return strncmp(p, kw, n) == 0 && (p[n] == '\0' || isspace((unsigned char)p[n]) || p[n] == ';');
+}
+
+/* Find matching keyword outside quotes (respecting nesting of open_kw / close_kw) */
+static const char *sh_find_kw(const char *p, const char *target, const char *open_kw, const char *close_kw) {
+    int q = 0, depth = 0;
+    bool at_sep = true;
+    while (*p) {
+        if (q) {
+            if (*p == '\\' && q == '"' && p[1]) { p += 2; continue; }
+            if (*p == q) q = 0;
+            p++;
+            continue;
+        }
+        if (*p == '\'' || *p == '"') { q = *p++; at_sep = false; continue; }
+        if (at_sep) {
+            if (open_kw && sh_kw(p, open_kw)) { depth++; p += strlen(open_kw); at_sep = false; continue; }
+            if (depth == 0 && sh_kw(p, target)) return p;
+            if (close_kw && depth > 0 && sh_kw(p, close_kw)) { depth--; p += strlen(close_kw); at_sep = false; continue; }
+        }
+        at_sep = (isspace((unsigned char)*p) || *p == ';');
+        p++;
+    }
+    return NULL;
 }
 
 int blitz_shell_eval(BlitzShell *sh, const char *script) {
@@ -1521,6 +1696,92 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
         if (*p == '#') {
             while (*p && *p != '\n') p++;
             continue;
+        }
+
+        /* POSIX `if COND; then BODY; [else ELSE;] fi` */
+        if (sh_kw(p, "if")) {
+            p += 2;
+            const char *then_p = sh_find_kw(p, "then", "if", "fi");
+            if (then_p) {
+                const char *fi_p = sh_find_kw(then_p + 4, "fi", "if", "fi");
+                if (fi_p) {
+                    const char *else_p = sh_find_kw(then_p + 4, "else", "if", "fi");
+                    if (else_p && else_p > fi_p) else_p = NULL;
+                    char *cond = strndup(p, (size_t)(then_p - p));
+                    int crc = blitz_shell_eval(sh, cond);
+                    free(cond);
+                    if (crc == 0) {
+                        const char *bend = else_p ? else_p : fi_p;
+                        char *body = strndup(then_p + 4, (size_t)(bend - (then_p + 4)));
+                        rc = blitz_shell_eval(sh, body);
+                        free(body);
+                    } else if (else_p) {
+                        char *ebody = strndup(else_p + 4, (size_t)(fi_p - (else_p + 4)));
+                        rc = blitz_shell_eval(sh, ebody);
+                        free(ebody);
+                    } else {
+                        rc = 0;
+                    }
+                    sh->last_rc = rc;
+                    p = fi_p + 2;
+                    continue;
+                }
+            }
+        }
+
+        /* POSIX `for VAR in WORD...; do BODY; done` */
+        if (sh_kw(p, "for")) {
+            const char *fp = p + 3;
+            skip_hspaces(&fp);
+            const char *vs = fp;
+            while (is_valid_var_char(*fp)) fp++;
+            if (fp > vs) {
+                char *vname = strndup(vs, (size_t)(fp - vs));
+                skip_hspaces(&fp);
+                if (sh_kw(fp, "in")) {
+                    fp += 2;
+                    const char *do_p = sh_find_kw(fp, "do", "for", "done");
+                    const char *done_p = do_p ? sh_find_kw(do_p + 2, "done", "for", "done") : NULL;
+                    if (do_p && done_p) {
+                        /* Expand item list (including globs!) */
+                        char **items = NULL;
+                        int nitems = 0, cap = 0;
+                        const char *lp = fp;
+                        while (lp < do_p) {
+                            while (lp < do_p && (isspace((unsigned char)*lp) || *lp == ';')) lp++;
+                            if (lp >= do_p) break;
+                            bool gok = false;
+                            char *w = parse_word(sh, &lp, &gok);
+                            if (gok) {
+                                glob_t g; memset(&g, 0, sizeof(g));
+                                if (glob(w, GLOB_NOCHECK, NULL, &g) == 0 && g.gl_pathc > 0) {
+                                    for (size_t gi = 0; gi < g.gl_pathc; gi++) {
+                                        if (nitems == cap) { cap = cap ? cap * 2 : 16; items = (char **)realloc(items, (size_t)cap * sizeof(char *)); }
+                                        items[nitems++] = strdup(g.gl_pathv[gi]);
+                                    }
+                                    globfree(&g); free(w); continue;
+                                }
+                                globfree(&g);
+                            }
+                            if (nitems == cap) { cap = cap ? cap * 2 : 16; items = (char **)realloc(items, (size_t)cap * sizeof(char *)); }
+                            items[nitems++] = w;
+                        }
+                        char *body = strndup(do_p + 2, (size_t)(done_p - (do_p + 2)));
+                        for (int ii = 0; ii < nitems && !sh->should_exit; ii++) {
+                            setenv(vname, items[ii], 1);
+                            rc = blitz_shell_eval(sh, body);
+                        }
+                        free(body);
+                        for (int ii = 0; ii < nitems; ii++) free(items[ii]);
+                        free(items);
+                        free(vname);
+                        sh->last_rc = rc;
+                        p = done_p + 4;
+                        continue;
+                    }
+                }
+                free(vname);
+            }
         }
 
         rc = eval_pipeline(sh, &p);

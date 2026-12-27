@@ -263,7 +263,80 @@ static int run_mcp(void) {
         }
     }
     free(spec_data);
+    blitz_shell_destroy(&mcp_sh);
     return 0;
+}
+
+/* Persistent stateful Unix-socket shell server (`blitz --sh-serve <sock>`) */
+static int run_sh_serve(const char *sock_path, bool compact, bool delta) {
+    int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (srv < 0) return 1;
+    unlink(sock_path);
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (bind(srv, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(srv, 32) != 0) {
+        close(srv);
+        return 1;
+    }
+    BlitzShell sh;
+    blitz_shell_init(&sh);
+    if (compact) sh.compact_ext = true;
+    if (delta)   sh.delta_mode = true;
+    for (;;) {
+        int cfd = accept(srv, NULL, NULL);
+        if (cfd < 0) continue;
+        char req[32768];
+        ssize_t n = read(cfd, req, sizeof(req) - 1);
+        if (n > 0) {
+            req[n] = '\0';
+            while (n > 0 && (req[n - 1] == '\n' || req[n - 1] == '\r')) req[--n] = '\0';
+            if (strcmp(req, "__QUIT__") == 0) { close(cfd); break; }
+            char *sdata = NULL;
+            size_t slen = 0;
+            sh.should_exit = false;
+            int rc = blitz_shell_eval_capture(&sh, req, &sdata, &slen);
+            uint32_t hdr[2] = { (uint32_t)rc, (uint32_t)slen };
+            (void)write(cfd, hdr, sizeof(hdr));
+            size_t off = 0;
+            while (off < slen) {
+                ssize_t w = write(cfd, sdata + off, slen - off);
+                if (w <= 0) break;
+                off += (size_t)w;
+            }
+            free(sdata);
+        }
+        close(cfd);
+    }
+    blitz_shell_destroy(&sh);
+    close(srv);
+    unlink(sock_path);
+    return 0;
+}
+
+static int run_sh_call(const char *sock_path, const char *script) {
+    int cfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (cfd < 0) return 1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", sock_path);
+    if (connect(cfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(cfd);
+        return 1;
+    }
+    size_t sl = strlen(script);
+    (void)write(cfd, script, sl);
+    (void)write(cfd, "\n", 1);
+    uint32_t hdr[2] = {1, 0};
+    if (read(cfd, hdr, sizeof(hdr)) == (ssize_t)sizeof(hdr)) {
+        char buf[16384];
+        ssize_t r;
+        while ((r = read(cfd, buf, sizeof(buf))) > 0) (void)write(1, buf, (size_t)r);
+    }
+    close(cfd);
+    return (int)hdr[0];
 }
 
 /* Persistent Unix-socket server (`blitz --serve /tmp/blitz.sock`) for <0.5ms cross-shell dispatch! */
@@ -590,11 +663,14 @@ int main(int argc, char **argv) {
         return blitz_shell_run_stream(&sh, framed);
     }
 
-    if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0)) {
+    if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0 || strcmp(argv[1], "-D") == 0)) {
         BlitzShell sh;
         blitz_shell_init(&sh);
         if (strcmp(argv[1], "-C") == 0) sh.compact_ext = true;
-        return blitz_shell_eval(&sh, argv[2]);
+        if (strcmp(argv[1], "-D") == 0) sh.delta_mode = true;
+        int rc = blitz_shell_eval(&sh, argv[2]);
+        blitz_shell_destroy(&sh);
+        return rc;
     }
     if (argc >= 2 && strcmp(argv[1], "--sh") == 0) {
         BlitzShell sh;
@@ -603,8 +679,22 @@ int main(int argc, char **argv) {
         for (int i = 2; i < argc; i++) {
             if (strcmp(argv[i], "--framed") == 0) framed = true;
             else if (strcmp(argv[i], "--compact") == 0) sh.compact_ext = true;
+            else if (strcmp(argv[i], "--delta") == 0) sh.delta_mode = true;
         }
-        return blitz_shell_run_stream(&sh, framed);
+        int rc = blitz_shell_run_stream(&sh, framed);
+        blitz_shell_destroy(&sh);
+        return rc;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--sh-serve") == 0) {
+        bool compact = false, delta = false;
+        for (int i = 3; i < argc; i++) {
+            if (strcmp(argv[i], "--compact") == 0) compact = true;
+            else if (strcmp(argv[i], "--delta") == 0) delta = true;
+        }
+        return run_sh_serve(argv[2], compact, delta);
+    }
+    if (argc >= 4 && strcmp(argv[1], "--sh-call") == 0) {
+        return run_sh_call(argv[2], argv[3]);
     }
 
     if (argc >= 2 && strcmp(argv[1], "init") == 0)   return run_init(argc, argv);

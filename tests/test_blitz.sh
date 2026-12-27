@@ -970,7 +970,7 @@ else
 fi
 # 69. Shell: transparent in-memory Unix acceleration (grep/find/sort/uniq/head/tail/wc/ls)
 SH_PIPE=$(./bin/blitz-sh -c 'echo -e "b\na\nb\nc\na" | sort | uniq -c | head -n 2 | wc -l')
-SH_FIND=$(./bin/blitz-sh -c 'find src -name "*.h" | grep shell | wc -l')
+SH_FIND=$(./bin/blitz-sh -c 'find src -name "*.h" | grep "shell\.h" | wc -l')
 if [ "$(echo "$SH_PIPE" | tr -d ' ')" = "2" ] && [ "$(echo "$SH_FIND" | tr -d ' ')" = "1" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork in-memory Unix pipes (find/grep/sort/uniq/head/wc)"
 else
@@ -998,6 +998,60 @@ if echo "$SH_MCP" | grep -q '"text":"2\\n"' && [ "$SH_FFI" = "0 2" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: MCP shell tool & libblitz.so blitz_ffi_sh"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: MCP/FFI ($SH_MCP | $SH_FFI)"
+fi
+# 73. Shell: zero-fork sed, cut, tr, diff, xargs & git log --oneline
+SH_EXT=$(./bin/blitz-sh -c 'echo -e "a,1,foo\nb,2,bar" | cut -d, -f1,3 | sed "s/foo/baz/g" | tr "a-z" "A-Z" | xargs -I {} echo "ROW:{}"')
+SH_GLOG=$(./bin/blitz-sh -c 'git log --oneline -n 2 | wc -l')
+if echo "$SH_EXT" | grep -q "ROW:A,BAZ" && echo "$SH_EXT" | grep -q "ROW:B,BAR" && [ "$(echo "$SH_GLOG" | tr -d ' ')" -ge 1 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork sed/cut/tr/xargs/git-log pipeline"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: sed/cut/tr/xargs ($SH_EXT | $SH_GLOG)"
+fi
+# 74. Shell: heredocs (<<EOF) + POSIX if/then/else/fi & for/in/do/done
+SH_CTRL=$(./bin/blitz-sh -c $'cat <<EOF | wc -l\nline1\nline2\nline3\nEOF\nif true; then for x in p q; do echo "item=$x"; done; else echo BAD; fi')
+if echo "$SH_CTRL" | grep -q "3" && echo "$SH_CTRL" | grep -q "item=p" && echo "$SH_CTRL" | grep -q "item=q"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: heredocs (<<EOF) + if/for control flow"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: heredoc/if/for ($SH_CTRL)"
+fi
+# 75. Shell: automatic @delta deduplication on repeated `cat` (--delta)
+printf 'lineA\nlineB\nlineC\n' > "$COLD_DIR/d.txt"
+SH_DELT=$(printf 'cat %s/d.txt\ncat %s/d.txt\necho -e "lineA\\nlineB_EDIT\\nlineC" > %s/d.txt\ncat %s/d.txt\n' "$COLD_DIR" "$COLD_DIR" "$COLD_DIR" "$COLD_DIR" | ./bin/blitz --sh --delta)
+if echo "$SH_DELT" | grep -q "@unchanged" && echo "$SH_DELT" | grep -q "@delta" && echo "$SH_DELT" | grep -q "+2:lineB_EDIT"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: automatic @delta file deduplication (--delta)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: @delta ($SH_DELT)"
+fi
+# 76. Shell: instant workspace snap / undo checkpoints
+printf 'orig=1\n' > "$COLD_DIR/sn.txt"
+SH_SNAP=$(./bin/blitz-sh -c "snap $COLD_DIR/sn.txt && echo 'broken=99' > $COLD_DIR/sn.txt && undo && cat $COLD_DIR/sn.txt")
+if echo "$SH_SNAP" | grep -q "snap #1" && echo "$SH_SNAP" | grep -q "restored snap #1" && echo "$SH_SNAP" | grep -q "orig=1"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: instant snap / undo checkpoints"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: snap/undo ($SH_SNAP)"
+fi
+# 77. Shell: parallel speculative `try` (picks passing candidate & commits winner)
+printf 'val=0\n' > "$COLD_DIR/tr.txt"
+SH_TRY=$(./bin/blitz-sh -c "try --file $COLD_DIR/tr.txt --test 'grep -q val=42 tr.txt' -- 'echo val=1 > tr.txt' :: 'echo val=42 > tr.txt'")
+TR_AFTER=$(cat "$COLD_DIR/tr.txt")
+if echo "$SH_TRY" | grep -q "cand #2 \[WINNER\]" && [ "$TR_AFTER" = "val=42" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: parallel speculative try-and-keep-winner"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: try ($SH_TRY | $TR_AFTER)"
+fi
+# 78. Shell: persistent binary Unix-socket shell server (--sh-serve / --sh-call)
+SOCK_SH="$COLD_DIR/blitz-sh.sock"
+./bin/blitz --sh-serve "$SOCK_SH" &
+SH_SRV_PID=$!
+sleep 0.15
+./bin/blitz --sh-call "$SOCK_SH" "export SRV_V=777 && cd src" >/dev/null
+SH_SRV_OUT=$(./bin/blitz --sh-call "$SOCK_SH" 'echo "$SRV_V:$(basename $(pwd))"')
+./bin/blitz --sh-call "$SOCK_SH" "__QUIT__" >/dev/null 2>&1 || true
+wait "$SH_SRV_PID" 2>/dev/null || true
+if [ "$SH_SRV_OUT" = "777:src" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: persistent Unix-socket shell server (--sh-serve / --sh-call)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: --sh-serve ($SH_SRV_OUT)"
 fi
 rm -rf "$COLD_DIR"
 
