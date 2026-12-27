@@ -736,7 +736,7 @@ static void q_par_exec(QParTask *t) {
             const FileEntry *fe = &t->idx->files[fid];
             const char *fpath = t->idx->paths + fe->path_off;
             if (t->glob_pat && !simple_glob(t->glob_pat, fpath) && !simple_glob(t->glob_pat, fpath + fe->dir_len)) continue;
-            uint32_t nh = scan_file_hits(t->idx->arena + fe->arena_off, fe->size,
+            uint32_t nh = scan_file_hits(blitz_file_data(t->idx, fid), fe->size,
                                          t->idx->lines + fe->line_off, fe->num_lines, &lpat, hb, lim);
             if (nh > 0) {
                 t->matches += nh;
@@ -772,7 +772,7 @@ static void q_par_exec(QParTask *t) {
             if (t->glob_pat && !simple_glob(t->glob_pat, fpath) && !simple_glob(t->glob_pat, fpath + fe->dir_len)) {
                 ci = cj; continue;
             }
-            const uint8_t *fbuf = t->idx->arena + fe->arena_off;
+            const uint8_t *fbuf = blitz_file_data(t->idx, fid);
             const uint32_t *flines = t->idx->lines + fe->line_off;
             uint32_t nh = 0;
             for (int32_t ck = ci; ck < cj && nh < lim; ck++) {
@@ -1020,7 +1020,7 @@ static int cmd_q(int argc, char **argv) {
         for (int32_t i = 0; i < nc && total < 200; i++) {
             const ChunkEntry *ch = &idx->chunks[cands[i]];
             const FileEntry *fe = &idx->files[ch->file_id];
-            const uint8_t *fb = idx->arena + fe->arena_off;
+            const uint8_t *fb = blitz_file_data(idx, ch->file_id);
             const uint32_t *fl = idx->lines + fe->line_off;
             uint32_t nh = scan_chunk_hits(fb, fl, ch, &pat, hits, 256);
             if (nh == 0) continue;
@@ -1221,7 +1221,7 @@ static int cmd_q(int argc, char **argv) {
                     const FileEntry *fe = &idx->files[fid];
                     const char *fp = idx->paths + fe->path_off;
                     if (!is_noisy_secret_file(fp, fe->path_len)) {
-                        const uint8_t *fb = idx->arena + fe->arena_off;
+                        const uint8_t *fb = blitz_file_data(idx, fid);
                         const uint32_t *fl = idx->lines + fe->line_off;
                         uint32_t nh = 0;
                         for (int32_t ck = ci; ck < cj && nh < 64; ck++) {
@@ -1262,7 +1262,7 @@ static int cmd_q(int argc, char **argv) {
                     const FileEntry *fe = &idx->files[fid];
                     const char *fp = idx->paths + fe->path_off;
                     if (!is_noisy_secret_file(fp, fe->path_len)) {
-                        const uint8_t *fb = idx->arena + fe->arena_off;
+                        const uint8_t *fb = blitz_file_data(idx, fid);
                         const uint32_t *fl = idx->lines + fe->line_off;
                         uint32_t nh = 0;
                         for (int32_t ck = ci; ck < cj && nh < 64; ck++) {
@@ -1503,7 +1503,8 @@ static int cmd_q(int argc, char **argv) {
                 uint64_t rem = (uint64_t)max_matches - total_matches;
                 if (rem < lim) lim = (uint32_t)rem;
             }
-            uint32_t nh = scan_file_hits(idx->arena + fe->arena_off, fe->size,
+            const uint8_t *fbuf_s = blitz_file_data(idx, fid);
+            uint32_t nh = scan_file_hits(fbuf_s, fe->size,
                                          idx->lines + fe->line_off, fe->num_lines, &pat, hit_buf, lim);
             if (nh == 0) continue;
             total_matches += nh;
@@ -1518,7 +1519,7 @@ static int cmd_q(int argc, char **argv) {
             if (files_only) { out_bytes(&ob, fpath, fe->path_len); out_char(&ob, '\n'); }
             else {
                 emit_file_hits(&ob, &df, idx, (int32_t)fid, fpath, fe->path_len, fe->dir_len,
-                               idx->arena + fe->arena_off, idx->lines + fe->line_off, fe->num_lines,
+                               fbuf_s, idx->lines + fe->line_off, fe->num_lines,
                                hit_buf, nh, ctx_b, ctx_a, raw_mode, show_sym, clip_w);
             }
             if (ob.pos >= before) emitted_bytes += (ob.pos - before);
@@ -1539,7 +1540,7 @@ static int cmd_q(int argc, char **argv) {
                 continue;
             }
 
-            const uint8_t *fbuf = idx->arena + fe->arena_off;
+            const uint8_t *fbuf = blitz_file_data(idx, fid);
             const uint32_t *flines = idx->lines + fe->line_off;
 
             uint32_t lim = files_only ? 1 : 8192;
@@ -2359,7 +2360,7 @@ static int cmd_v(int argc, char **argv) {
             int32_t fid = blitz_find_file(idx, rel);
             if (fid >= 0 && !blitz_is_tombstoned(idx, (uint32_t)fid)) {
                 const FileEntry *fe = &idx->files[fid];
-                fbuf = idx->arena + fe->arena_off;
+                fbuf = blitz_file_data(idx, (uint32_t)fid);
                 flines = idx->lines + fe->line_off;
                 nlines = fe->num_lines;
             }
@@ -2769,7 +2770,7 @@ static int cmd_o(int argc, char **argv) {
         bool printed_hdr = false;
         const FileEntry *fe = &idx->files[fid];
         const char *fpath = idx->paths + fe->path_off;
-        const uint8_t *fbuf = idx->arena + fe->arena_off;
+        const uint8_t *fbuf = blitz_file_data(idx, fid);
 
         for (uint32_t si = slo; si < shi; si++) {
             const SymEntry *se = &idx->syms_file[si];
@@ -2884,7 +2885,7 @@ static int cmd_k(int argc, char **argv) {
         if (show_defs) {
             const FileEntry *fe = &idx->files[se->file_id];
             const char *fpath = idx->paths + fe->path_off;
-            const uint8_t *fbuf = idx->arena + fe->arena_off;
+            const uint8_t *fbuf = blitz_file_data(idx, se->file_id);
             const uint32_t *flines = idx->lines + fe->line_off;
 
             out_str(&ob, "D ");
@@ -2929,8 +2930,9 @@ static int cmd_k(int argc, char **argv) {
                 while (cj < nc && idx->chunks[cands[cj]].file_id == fid) cj++;
                 const FileEntry *fe = &idx->files[fid];
                 uint32_t nh = 0;
+                const uint8_t *kfb = blitz_file_data(idx, fid);
                 for (int32_t ck = ci; ck < cj && nh < 256; ck++) {
-                    nh += scan_chunk_hits(idx->arena + fe->arena_off, idx->lines + fe->line_off,
+                    nh += scan_chunk_hits(kfb, idx->lines + fe->line_off,
                                           &idx->chunks[cands[ck]], &pat, hits + nh, 256 - nh);
                 }
                 ci = cj;
@@ -3214,8 +3216,9 @@ static int cmd_n(int argc, char **argv) {
                     while (cj < nc && idx->chunks[cands[cj]].file_id == fid) cj++;
                     const FileEntry *fe = &idx->files[fid];
                     uint32_t nh = 0;
+                    const uint8_t *nfb = blitz_file_data(idx, fid);
                     for (int32_t ck = ci; ck < cj && nh < 4096; ck++) {
-                        nh += scan_chunk_hits(idx->arena + fe->arena_off, idx->lines + fe->line_off,
+                        nh += scan_chunk_hits(nfb, idx->lines + fe->line_off,
                                               &idx->chunks[cands[ck]], &pat, hits + nh, 4096 - nh);
                     }
                     ci = cj;
@@ -3235,16 +3238,17 @@ static int cmd_n(int argc, char **argv) {
             out_char(&ob, 'f');
             if (!counts_only && ex_fid != UINT32_MAX) {
                 const FileEntry *fe = &idx->files[ex_fid];
+                const uint8_t *efb = blitz_file_data(idx, ex_fid);
                 const uint32_t *fl = idx->lines + fe->line_off;
                 uint32_t ls = fl[ex_ln], le = fl[ex_ln + 1];
-                while (le > ls && (idx->arena[fe->arena_off + le - 1] == '\n' ||
-                                   idx->arena[fe->arena_off + le - 1] == '\r')) le--;
+                while (le > ls && (efb[le - 1] == '\n' ||
+                                   efb[le - 1] == '\r')) le--;
                 out_char(&ob, '\t');
                 out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
                 out_char(&ob, ':');
                 out_u64(&ob, ex_ln + 1);
                 out_char(&ob, ':');
-                emit_line_clipped(&ob, (const char *)(idx->arena + fe->arena_off + ls), le - ls, -1, 100);
+                emit_line_clipped(&ob, (const char *)(efb + ls), le - ls, -1, 100);
             }
             out_char(&ob, '\n');
             blitz_pattern_free(&pat);
@@ -3648,11 +3652,24 @@ static int cmd_z(int argc, char **argv) {
         if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
         BlitzIndex *idx = blitz_get_index(root, true);
         if (!idx) return 2;
-        uint64_t abytes = (idx->hdr->off_lines > idx->hdr->off_arena) ? (idx->hdr->off_lines - idx->hdr->off_arena) : 0;
-        uint32_t sample_len = abytes < (2U * 1024U * 1024U) ? (uint32_t)abytes : (2U * 1024U * 1024U);
+        uint32_t cap_fm = 2U * 1024U * 1024U;
+        uint8_t *fm_buf = (uint8_t *)malloc(cap_fm);
+        uint32_t sample_len = 0;
+        if (fm_buf) {
+            for (uint32_t fid = 0; fid < idx->hdr->num_files && sample_len < cap_fm; fid++) {
+                const FileEntry *fe = &idx->files[fid];
+                if (fe->size == 0) continue;
+                const uint8_t *fd_p = blitz_file_data(idx, fid);
+                uint32_t cp = fe->size;
+                if (sample_len + cp > cap_fm) cp = cap_fm - sample_len;
+                memcpy(fm_buf + sample_len, fd_p, cp);
+                sample_len += cp;
+            }
+        }
         BlitzFmIndex fm;
         uint64_t t0 = now_ns();
-        bool ok = blitz_fm_build(&fm, idx->arena, sample_len);
+        bool ok = fm_buf && sample_len > 0 && blitz_fm_build(&fm, fm_buf, sample_len);
+        free(fm_buf);
         uint64_t t_build = now_ns() - t0;
         if (!ok) return 1;
         uint64_t q0 = now_ns();
@@ -3880,7 +3897,7 @@ static int cmd_z(int argc, char **argv) {
             for (int32_t c = 0; c < nc; c++) {
                 const ChunkEntry *ch = &idx->chunks[cands[c]];
                 const FileEntry *fe = &idx->files[ch->file_id];
-                h += scan_chunk_hits(idx->arena + fe->arena_off, idx->lines + fe->line_off,
+                h += scan_chunk_hits(blitz_file_data(idx, ch->file_id), idx->lines + fe->line_off,
                                      ch, &pat, hits, 1024);
             }
             times[it] = now_ns() - t0;

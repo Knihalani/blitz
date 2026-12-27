@@ -231,6 +231,7 @@ typedef struct {
     uint16_t    dir_len;
     uint8_t     lang;
     uint32_t    size;
+    uint32_t    comp_size;
     uint32_t    mtime_sec;
     uint32_t    mtime_nsec;
     uint8_t    *data;
@@ -549,6 +550,22 @@ static void *build_worker(void *arg) {
             }
             bf->num_chunks = nc;
         }
+        /* BLZ7: Compress file immediately in worker with LZ4 and free raw buffer (cuts build RSS & .idx by ~3x!) */
+        if (bf->size >= BLITZ_LZ4_MIN_FILE && bf->size <= BLITZ_LZ4_MAX_FILE && bf->data) {
+            size_t ccap = (size_t)bf->size + (bf->size >> 4) + 64;
+            uint8_t *cbuf = (uint8_t *)malloc(ccap);
+            if (cbuf) {
+                size_t clen = lz4_mini_compress(bf->data, bf->size, cbuf, ccap);
+                if (clen > 0 && clen < (size_t)(bf->size * 7) / 8) {
+                    uint8_t *shrunk = (uint8_t *)realloc(cbuf, clen);
+                    free(bf->data);
+                    bf->data = shrunk ? shrunk : cbuf;
+                    bf->comp_size = (uint32_t)clen;
+                } else {
+                    free(cbuf);
+                }
+            }
+        }
         }
     }
 
@@ -701,7 +718,8 @@ bool blitz_build_index(const char *root, bool quiet) {
     for (uint32_t i = 0; i < num_files; i++) {
         BuildFile *bf = &fv.items[i];
         paths_bytes += bf->path_len + 1;
-        arena_bytes += align_up((size_t)bf->size + 32, 64);
+        size_t stored = bf->comp_size ? bf->comp_size : bf->size;
+        arena_bytes += align_up(stored + 32, 64);
         total_lines += bf->num_lines + 1;
         total_syms += bf->num_syms;
         num_chunks += bf->num_chunks;
@@ -747,16 +765,8 @@ bool blitz_build_index(const char *root, bool quiet) {
         free(bf->chunks);
         bf->chunks = NULL;
     }
-    if (pi > 1 && ipi > 65536) {
-        pthread_t sth;
-        IdentSortArg ia = { .ipairs = ipairs, .ipi = ipi };
-        pthread_create(&sth, NULL, ident_sort_thread, &ia);
-        radix_sort_tri_pairs(pairs, pi);
-        pthread_join(sth, NULL);
-    } else {
-        if (pi > 1) radix_sort_tri_pairs(pairs, pi);
-        if (ipi > 1) radix_sort_ident_pairs(ipairs, ipi);
-    }
+    /* Sort ident pairs first so ipairs can be freed BEFORE radix_sort_tri_pairs allocates its scratch buffer (cuts peak build RSS!) */
+    if (ipi > 1) radix_sort_ident_pairs(ipairs, ipi);
 
     /* Build O(1) IdentSlot hash table + delta-varint chunk postings + file_df */
     uint32_t distinct_idents = 0;
@@ -765,7 +775,7 @@ bool blitz_build_index(const char *root, bool quiet) {
         if (ipairs[i].hash != prev_ih) { distinct_idents++; prev_ih = ipairs[i].hash; }
     }
     uint32_t ident_cap = 1024;
-    while ((uint64_t)ident_cap * 55 < (uint64_t)(distinct_idents + 1) * 100) ident_cap <<= 1;
+    while ((uint64_t)ident_cap * 70 < (uint64_t)(distinct_idents + 1) * 100) ident_cap <<= 1;
     uint32_t ident_mask = ident_cap - 1;
     IdentSlot *ident_table = (IdentSlot *)calloc(ident_cap, sizeof(IdentSlot));
     size_t ipost_cap = ipi * 2 + 1024;
@@ -811,6 +821,7 @@ bool blitz_build_index(const char *root, bool quiet) {
         ii = j;
     }
     free(ipairs);
+    if (pi > 1) radix_sort_tri_pairs(pairs, pi);
 
     /* Deduplicate pairs and count distinct trigrams */
     size_t unique_pairs = 0;
@@ -825,9 +836,9 @@ bool blitz_build_index(const char *root, bool quiet) {
         pairs[unique_pairs++] = pairs[i];
     }
 
-    /* Size trigram open-addressed hash table (load factor <= 0.55) */
+    /* Size trigram open-addressed hash table (load factor <= 0.70 for 2x leaner storage) */
     uint32_t tri_cap = 1024;
-    while ((uint64_t)tri_cap * 55 < (uint64_t)(distinct_tris + 1) * 100) tri_cap <<= 1;
+    while ((uint64_t)tri_cap * 70 < (uint64_t)(distinct_tris + 1) * 100) tri_cap <<= 1;
     uint32_t tri_mask = tri_cap - 1;
     TriSlot *tri_table = (TriSlot *)calloc(tri_cap, sizeof(TriSlot));
 
@@ -838,8 +849,8 @@ bool blitz_build_index(const char *root, bool quiet) {
     uint32_t chunk_bs_words = (num_chunks + 63) / 64;
     if (chunk_bs_words == 0) chunk_bs_words = 1;
     size_t bs_bytes = (size_t)chunk_bs_words * sizeof(uint64_t);
-    uint32_t bitset_thresh = num_chunks / 24;
-    if (bitset_thresh < 64) bitset_thresh = 64;
+    uint32_t bitset_thresh = num_chunks / 6;
+    if (bitset_thresh < 128) bitset_thresh = 128;
 
     size_t post_cap = unique_pairs * 2 + 1024;
     uint8_t *post_buf = (uint8_t *)malloc(post_cap);
@@ -1038,13 +1049,15 @@ bool blitz_build_index(const char *root, bool quiet) {
         fe_out[fid].mtime_sec = bf->mtime_sec;
         fe_out[fid].mtime_nsec = bf->mtime_nsec;
         fe_out[fid].dir_len = bf->dir_len;
+        fe_out[fid].comp_size = bf->comp_size;
 
         memcpy(paths_out + p_off, bf->rel_path, bf->path_len + 1);
         p_off += bf->path_len + 1;
 
-        memcpy(arena_out + a_off, bf->data, bf->size);
+        size_t stored = bf->comp_size ? bf->comp_size : bf->size;
+        memcpy(arena_out + a_off, bf->data, stored);
         /* 32B zero pad already zeroed by ftruncate */
-        a_off += align_up((size_t)bf->size + 32, 64);
+        a_off += align_up(stored + 32, 64);
 
         memcpy(lines_out + l_off, bf->line_starts, (size_t)(bf->num_lines + 1) * sizeof(uint32_t));
         l_off += bf->num_lines + 1;

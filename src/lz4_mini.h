@@ -21,7 +21,7 @@ static inline void lz4_wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, 2); }
 /* Compress src[0..src_len) into dst[0..dst_cap). Returns compressed size, or 0 on overflow. */
 static inline size_t lz4_mini_compress(const uint8_t *src, size_t src_len,
                                        uint8_t *dst, size_t dst_cap) {
-    uint16_t htab[4096];
+    uint32_t htab[8192];
     memset(htab, 0, sizeof(htab));
     const uint8_t *ip = src, *anchor = src;
     const uint8_t *iend = src + src_len;
@@ -33,9 +33,9 @@ static inline size_t lz4_mini_compress(const uint8_t *src, size_t src_len,
         ip++;
         while (ip < mflimit) {
             uint32_t seq = lz4_rd32(ip);
-            uint32_t h = (seq * 2654435761U) >> 20;
+            uint32_t h = (seq * 2654435761U) >> 19;
             const uint8_t *ref = src + htab[h];
-            htab[h] = (uint16_t)(ip - src);
+            htab[h] = (uint32_t)(ip - src);
             size_t dist = (size_t)(ip - ref);
             if (dist == 0 || dist > 65535 || lz4_rd32(ref) != seq) {
                 ip++;
@@ -129,7 +129,15 @@ static inline size_t lz4_mini_decompress(const uint8_t *src, size_t src_len,
             } while (s == 255);
         }
         if (op + mlen > oend) return 0;
-        for (size_t k = 0; k < mlen; k++) op[k] = ref[k];
+        if (off >= mlen) {
+            memcpy(op, ref, mlen);
+        } else if (off >= 8) {
+            size_t k = 0;
+            for (; k + 8 <= mlen; k += 8) memcpy(op + k, ref + k, 8);
+            for (; k < mlen; k++) op[k] = ref[k];
+        } else {
+            for (size_t k = 0; k < mlen; k++) op[k] = ref[k];
+        }
         op += mlen;
     }
     return (size_t)(op - dst);

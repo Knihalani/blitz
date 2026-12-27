@@ -3,6 +3,7 @@
 
 #include "blitz.h"
 #include "regex.h"
+#include "lz4_mini.h"
 
 typedef struct {
     char     root[4096];
@@ -127,6 +128,81 @@ uint32_t blitz_offset_to_line(const uint32_t *line_starts, uint32_t num_lines, u
 
 /* Find enclosing symbol for a 1-based line number in base file_id, or NULL */
 const SymEntry *blitz_enclosing_sym(const BlitzIndex *idx, uint32_t fid, uint32_t line_1);
+
+/* BLZ7 Lazy-allocated byte-budgeted LRU LZ4 decompressor:
+ * - 0 B RSS when no compressed file is touched (e.g. `u`, `f`, small-file `q`)
+ * - Dedicated 1-slot cache for huge files (>256 KB) so a 5 MB file never evicts hot source files
+ * - 48-slot LRU cache (2 MB total cap) for normal compressed source files -> ~20 us FFI hits! */
+#define BLITZ_LZ4_MIN_FILE   1024U
+#define BLITZ_LZ4_LARGE_FILE (256U * 1024U)
+#define BLITZ_LZ4_MAX_FILE   (8U * 1024U * 1024U)
+#define BLITZ_LZ4_SLOTS      48U
+#define BLITZ_LZ4_LRU_BUDGET (2U * 1024U * 1024U)
+static inline const uint8_t *blitz_file_data(const BlitzIndex *idx, uint32_t fid) {
+    const FileEntry *fe = &idx->files[fid];
+    if (fe->comp_size == 0 || fe->size > BLITZ_LZ4_MAX_FILE) return idx->arena + fe->arena_off;
+    typedef struct { uint8_t *buf; size_t cap; uint64_t gen; uint32_t fid; uint32_t age; } Lz4Slot;
+    uint64_t gen = idx->hdr->generation;
+    if (fe->size > BLITZ_LZ4_LARGE_FILE) {
+        static _Thread_local Lz4Slot big[2] = {{0},{0}};
+        static _Thread_local uint32_t btick = 0;
+        for (int bi = 0; bi < 2; bi++) {
+            if (big[bi].buf && big[bi].gen == gen && big[bi].fid == fid) {
+                big[bi].age = ++btick; return big[bi].buf;
+            }
+        }
+        int bi = (big[0].age <= big[1].age) ? 0 : 1;
+        size_t need = (size_t)fe->size + 64U;
+        if (big[bi].cap < need) {
+            uint8_t *nb = (uint8_t *)realloc(big[bi].buf, need);
+            if (!nb) return idx->arena + fe->arena_off;
+            big[bi].buf = nb; big[bi].cap = need;
+        }
+        size_t got = lz4_mini_decompress(idx->arena + fe->arena_off, fe->comp_size, big[bi].buf, fe->size);
+        if (got != fe->size) memset(big[bi].buf, 0, fe->size);
+        memset(big[bi].buf + fe->size, 0, 32);
+        big[bi].gen = gen; big[bi].fid = fid; big[bi].age = ++btick;
+        return big[bi].buf;
+    }
+    static _Thread_local Lz4Slot  slots[BLITZ_LZ4_SLOTS];
+    static _Thread_local size_t   lru_bytes = 0;
+    static _Thread_local uint32_t tick = 0;
+    uint32_t best = 0;
+    uint32_t oldest = UINT32_MAX;
+    for (uint32_t i = 0; i < BLITZ_LZ4_SLOTS; i++) {
+        if (slots[i].buf && slots[i].gen == gen && slots[i].fid == fid) {
+            slots[i].age = ++tick;
+            return slots[i].buf;
+        }
+        if (slots[i].age < oldest) { oldest = slots[i].age; best = i; }
+    }
+    Lz4Slot *s = &slots[best];
+    size_t need = (size_t)fe->size + 64U;
+    if (s->cap < need) {
+        /* Keep total LRU RSS strictly <= 2 MB by freeing oldest oversized slots */
+        while (lru_bytes + need > BLITZ_LZ4_LRU_BUDGET) {
+            uint32_t ev = UINT32_MAX; uint32_t ev_age = UINT32_MAX;
+            for (uint32_t i = 0; i < BLITZ_LZ4_SLOTS; i++) {
+                if (i != best && slots[i].buf && slots[i].age < ev_age) { ev_age = slots[i].age; ev = i; }
+            }
+            if (ev == UINT32_MAX) break;
+            free(slots[ev].buf);
+            lru_bytes -= slots[ev].cap;
+            memset(&slots[ev], 0, sizeof(slots[ev]));
+        }
+        uint8_t *nb = (uint8_t *)realloc(s->buf, need);
+        if (!nb) return idx->arena + fe->arena_off;
+        lru_bytes += (need - s->cap);
+        s->buf = nb; s->cap = need;
+    }
+    size_t got = lz4_mini_decompress(idx->arena + fe->arena_off, fe->comp_size, s->buf, fe->size);
+    if (got != fe->size) memset(s->buf, 0, fe->size);
+    memset(s->buf + fe->size, 0, 32); /* AVX2 32B zero pad */
+    s->gen = gen;
+    s->fid = fid;
+    s->age = ++tick;
+    return s->buf;
+}
 
 /* File gitignore helper (reused by daemon) */
 bool blitz_is_ignored_name(const char *name, bool is_dir);

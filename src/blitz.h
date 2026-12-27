@@ -8,8 +8,8 @@
 #include <unistd.h>
 #include <stdlib.h>
 
-#define BLITZ_MAGIC   0x365A4C42U /* "BLZ6" */
-#define BLITZ_VERSION 6U
+#define BLITZ_MAGIC   0x375A4C42U /* "BLZ7" — succinct LZ4 arena + compact bitsets */
+#define BLITZ_VERSION 7U
 #define DELTA_MAGIC   0x31544C44U /* "DLT1" */
 
 /* Alignment helper */
@@ -140,7 +140,8 @@ typedef struct {
     uint32_t mtime_sec;      /* file mtime seconds */
     uint32_t mtime_nsec;     /* file mtime nanoseconds */
     uint32_t dir_len;        /* length of directory prefix including '/' (0 if root) */
-} FileEntry; /* 40 bytes */
+    uint32_t comp_size;      /* 0 = raw uncompressed in arena; >0 = LZ4-compressed byte length */
+} FileEntry; /* 48 bytes */
 
 /* Per-chunk structural char-class bitmask (fits in ChunkEntry's 4-byte padding = 0 extra RAM!) */
 #define BLITZ_CM_DIGIT2   (1U << 0) /* >=2 consecutive ASCII digits */
