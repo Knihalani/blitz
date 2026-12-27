@@ -1862,6 +1862,112 @@ static int sh_try_posix_builtin(BlitzShell *sh, int argc, char **argv,
         return 0;
     }
 
+    /* 11. printf FORMAT [ARGS...] (common specifiers %s %d %i %u %x %X %c %%, escapes \n \t \r \\) */
+    if (strcmp(name, "printf") == 0 && argc >= 2) {
+        const char *fmt = argv[1];
+        /* Pre-scan: fall back to external printf on width/precision/float/octal specifiers */
+        for (const char *p = fmt; *p; p++) {
+            if (*p == '%') {
+                p++;
+                if (*p == '\0') return -1;
+                if (*p != '%' && *p != 's' && *p != 'd' && *p != 'i' && *p != 'u' &&
+                    *p != 'x' && *p != 'X' && *p != 'c') return -1;
+            } else if (*p == '\\') {
+                p++;
+                if (*p == '\0') break;
+                if (*p != 'n' && *p != 't' && *p != 'r' && *p != '\\' && *p != '"' && *p != '\'') return -1;
+            }
+        }
+        int ai = 2;
+        do {
+            int start_ai = ai;
+            for (const char *p = fmt; *p; p++) {
+                if (*p == '\\' && p[1]) {
+                    p++;
+                    switch (*p) {
+                        case 'n': shbuf_putc(out, '\n'); break;
+                        case 't': shbuf_putc(out, '\t'); break;
+                        case 'r': shbuf_putc(out, '\r'); break;
+                        default:  shbuf_putc(out, *p); break;
+                    }
+                } else if (*p == '%' && p[1]) {
+                    p++;
+                    if (*p == '%') { shbuf_putc(out, '%'); continue; }
+                    const char *arg = (ai < argc) ? argv[ai++] : "";
+                    char nb[64];
+                    if (*p == 's') { shbuf_push(out, arg, strlen(arg)); }
+                    else if (*p == 'c') { if (arg[0]) shbuf_putc(out, arg[0]); }
+                    else if (*p == 'd' || *p == 'i') {
+                        int n = snprintf(nb, sizeof(nb), "%lld", (long long)strtoll(arg, NULL, 0));
+                        if (n > 0) shbuf_push(out, nb, (size_t)n);
+                    } else if (*p == 'u') {
+                        int n = snprintf(nb, sizeof(nb), "%llu", (unsigned long long)strtoull(arg, NULL, 0));
+                        if (n > 0) shbuf_push(out, nb, (size_t)n);
+                    } else if (*p == 'x' || *p == 'X') {
+                        int n = snprintf(nb, sizeof(nb), (*p == 'x') ? "%llx" : "%llX",
+                                         (unsigned long long)strtoull(arg, NULL, 0));
+                        if (n > 0) shbuf_push(out, nb, (size_t)n);
+                    }
+                } else {
+                    shbuf_putc(out, *p);
+                }
+            }
+            if (ai == start_ai) break; /* format consumed no args */
+        } while (ai < argc);
+        return 0;
+    }
+
+    /* 12. readlink -f PATH */
+    if (strcmp(name, "readlink") == 0 && argc == 3 && strcmp(argv[1], "-f") == 0) {
+        char rp[PATH_MAX];
+        if (!realpath(argv[2], rp)) return 1;
+        shbuf_push(out, rp, strlen(rp));
+        shbuf_putc(out, '\n');
+        return 0;
+    }
+
+    /* 13. mktemp [-d] */
+    if (strcmp(name, "mktemp") == 0 && (argc == 1 || (argc == 2 && strcmp(argv[1], "-d") == 0))) {
+        bool is_dir = (argc == 2);
+        const char *tmpd = getenv("TMPDIR");
+        if (!tmpd || !tmpd[0]) tmpd = "/tmp";
+        char tmpl[PATH_MAX];
+        snprintf(tmpl, sizeof(tmpl), "%s/tmp.XXXXXX", tmpd);
+        if (is_dir) {
+            if (!mkdtemp(tmpl)) return 1;
+        } else {
+            int fd = mkstemp(tmpl);
+            if (fd < 0) return 1;
+            close(fd);
+        }
+        shbuf_push(out, tmpl, strlen(tmpl));
+        shbuf_putc(out, '\n');
+        sh->mut_gen++;
+        return 0;
+    }
+
+    /* 14. cp SRC DST (simple 2-arg regular-file copy) */
+    if (strcmp(name, "cp") == 0 && argc == 3 && argv[1][0] != '-' && argv[2][0] != '-') {
+        struct stat st_s, st_d;
+        if (stat(argv[1], &st_s) != 0 || !S_ISREG(st_s.st_mode)) return -1;
+        if (stat(argv[2], &st_d) == 0 && S_ISDIR(st_d.st_mode)) return -1;
+        int sfd = open(argv[1], O_RDONLY);
+        if (sfd < 0) return 1;
+        int dfd = open(argv[2], O_WRONLY | O_CREAT | O_TRUNC, st_s.st_mode & 0777);
+        if (dfd < 0) { close(sfd); return 1; }
+        char cbuf[65536];
+        ssize_t r;
+        int rc = 0;
+        while ((r = read(sfd, cbuf, sizeof(cbuf))) > 0) {
+            if (!sh_write_exact(dfd, cbuf, (size_t)r)) { rc = 1; break; }
+        }
+        if (r < 0) rc = 1;
+        close(sfd);
+        close(dfd);
+        if (rc == 0) sh->mut_gen++;
+        return rc;
+    }
+
     return -1;
 }
 

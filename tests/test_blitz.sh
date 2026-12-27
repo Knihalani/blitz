@@ -1173,6 +1173,21 @@ if [ "$EXT_Q" = "1 1f" ]; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Cold q external target_path ($EXT_Q)"
 fi
+# 86. Wave 5+7: zero-fork git grep / git rev-parse --short / git diff --name-only + printf / readlink -f / mktemp / cp
+SH_W5=$(./bin/blitz-sh -c "
+T=\$(mktemp) && printf '%s:%d\\n' blitz 42 > \"\$T\" && cp \"\$T\" \"\$T.2\"
+RL=\$(readlink -f \"\$T.2\")
+GS=\$(git rev-parse --short=7 HEAD | wc -c)
+GG=\$(git grep -l blitz_build_index src | wc -l)
+FL=\$(for i in \$(seq 1 5); do printf '%s=%d\\n' k \$i; done | wc -l)
+rm -f \"\$T\" \"\$T.2\"
+printf '%s:%s:%s:%s' \"\$([ -n \"\$RL\" ] && echo ok)\" \"\$GS\" \"\$GG\" \"\$FL\"
+")
+if echo "$SH_W5" | grep -q "^ok:8:[1-9][0-9]*:5$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork git grep/rev-parse --short + printf/readlink/mktemp/cp ($SH_W5)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: Wave 5+7 ($SH_W5)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

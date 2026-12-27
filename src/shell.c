@@ -1086,26 +1086,34 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
     }
     if ((argc == 3 && strcmp(argv[1], "branch") == 0 && strcmp(argv[2], "--show-current") == 0) ||
         (argc == 4 && strcmp(argv[1], "rev-parse") == 0 && strcmp(argv[2], "--abbrev-ref") == 0 && strcmp(argv[3], "HEAD") == 0) ||
-        (argc == 3 && strcmp(argv[1], "rev-parse") == 0 && strcmp(argv[2], "HEAD") == 0)) {
+        (argc == 3 && strcmp(argv[1], "rev-parse") == 0 && strcmp(argv[2], "HEAD") == 0) ||
+        (argc == 4 && strcmp(argv[1], "rev-parse") == 0 && strncmp(argv[2], "--short=", 8) == 0 && strcmp(argv[3], "HEAD") == 0)) {
+        bool short_sha = (argc == 4 && strncmp(argv[2], "--short=", 8) == 0);
+        size_t sha_len = 40;
+        if (short_sha) {
+            int req = atoi(argv[2] + 8);
+            if (req < 4 || req > 40) return -1;
+            sha_len = (size_t)req;
+        }
         ShBuf hbuf = {0};
         if (sh_read_file(".git/HEAD", &hbuf) && hbuf.len > 0) {
             size_t hl = hbuf.len;
             while (hl > 0 && (hbuf.data[hl - 1] == '\n' || hbuf.data[hl - 1] == '\r')) hl--;
             hbuf.data[hl] = '\0';
-            if (strcmp(argv[1], "rev-parse") == 0 && argc == 3) {
+            if (strcmp(argv[1], "rev-parse") == 0 && (argc == 3 || short_sha)) {
                 if (strncmp(hbuf.data, "ref: ", 5) == 0) {
                     char rpath[PATH_MAX];
                     snprintf(rpath, sizeof(rpath), ".git/%s", hbuf.data + 5);
                     ShBuf rbuf = {0};
                     if (sh_read_file(rpath, &rbuf) && rbuf.len >= 40) {
-                        shbuf_push(out, rbuf.data, 40);
+                        shbuf_push(out, rbuf.data, sha_len);
                         shbuf_putc(out, '\n');
                         shbuf_free(&rbuf); shbuf_free(&hbuf);
                         return 0;
                     }
                     shbuf_free(&rbuf);
                 } else if (hl >= 40) {
-                    shbuf_push(out, hbuf.data, 40);
+                    shbuf_push(out, hbuf.data, sha_len);
                     shbuf_putc(out, '\n');
                     shbuf_free(&hbuf);
                     return 0;
@@ -1119,6 +1127,71 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
         }
         shbuf_free(&hbuf);
         return -1;
+    }
+    /* Zero-fork git diff --name-only (tracked modified/deleted worktree files via native u) */
+    if (argc == 3 && strcmp(argv[1], "diff") == 0 && strcmp(argv[2], "--name-only") == 0) {
+        char *uargv[2] = { (char *)"u", NULL };
+        BlitzMemCapture cap = {0};
+        BlitzMemCapture *prev = g_blitz_capture;
+        g_blitz_capture = &cap;
+        int rc = blitz_dispatch('u', 1, uargv);
+        g_blitz_capture = prev;
+        if (rc != 0) { free(cap.data); return -1; }
+        if (cap.data && cap.len > 0) {
+            const char *p = cap.data, *end = cap.data + cap.len;
+            while (p < end) {
+                const char *nl = (const char *)memchr(p, '\n', (size_t)(end - p));
+                size_t llen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+                if (llen > 2 && p[0] != '#' && p[0] != '?' && (p[0] == 'M' || p[0] == 'D' || p[1] == 'M' || p[1] == 'D')) {
+                    const char *fn = p + 1;
+                    while (fn < p + llen && (*fn == ' ' || *fn == 'M' || *fn == 'D')) fn++;
+                    if (fn < p + llen) {
+                        shbuf_push(out, fn, (size_t)(p + llen - fn));
+                        shbuf_putc(out, '\n');
+                    }
+                }
+                p = nl ? nl + 1 : end;
+            }
+        }
+        free(cap.data);
+        return 0;
+    }
+    /* Zero-fork git grep [flags] <pat> [path] -> route to blitz q */
+    if (argc >= 3 && strcmp(argv[1], "grep") == 0) {
+        char *qargv[32];
+        int qargc = 0;
+        qargv[qargc++] = (char *)"q";
+        bool only_files = false, count_only = false;
+        int pos = 0;
+        for (int i = 2; i < argc && qargc < 30; i++) {
+            const char *a = argv[i];
+            if (a[0] == '-' && pos == 0) {
+                if (strcmp(a, "-l") == 0 || strcmp(a, "--name-only") == 0 || strcmp(a, "--files-with-matches") == 0) {
+                    only_files = true; qargv[qargc++] = (char *)"-l";
+                } else if (strcmp(a, "-c") == 0 || strcmp(a, "--count") == 0) {
+                    count_only = true; qargv[qargc++] = (char *)"-c";
+                } else if (strcmp(a, "-i") == 0 || strcmp(a, "-w") == 0 || strcmp(a, "-F") == 0 || strcmp(a, "-E") == 0) {
+                    qargv[qargc++] = (char *)a;
+                } else if (strcmp(a, "-n") == 0) {
+                    /* blitz q already outputs line numbers */
+                } else {
+                    return -1; /* unsupported git grep flag -> real git */
+                }
+            } else {
+                qargv[qargc++] = (char *)a;
+                pos++;
+            }
+        }
+        (void)only_files; (void)count_only;
+        if (pos < 1 || pos > 2) return -1;
+        BlitzMemCapture cap = {0};
+        BlitzMemCapture *prev = g_blitz_capture;
+        g_blitz_capture = &cap;
+        int rc = blitz_dispatch('q', qargc, qargv);
+        g_blitz_capture = prev;
+        if (cap.len > 0 && cap.data) shbuf_push(out, cap.data, cap.len);
+        free(cap.data);
+        return rc;
     }
     return -1;
 }
@@ -2304,6 +2377,7 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                             while (lp < do_p && (isspace((unsigned char)*lp) || *lp == ';')) lp++;
                             if (lp >= do_p) break;
                             bool gok = false;
+                            bool unquoted = (*lp != '"' && *lp != '\'');
                             char *w = parse_word(sh, &lp, &gok);
                             if (gok) {
                                 glob_t g; memset(&g, 0, sizeof(g));
@@ -2315,6 +2389,19 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                                     globfree(&g); free(w); continue;
                                 }
                                 globfree(&g);
+                            }
+                            if (unquoted && (strchr(w, ' ') || strchr(w, '\t') || strchr(w, '\n'))) {
+                                const char *sp = w;
+                                while (*sp) {
+                                    while (*sp == ' ' || *sp == '\t' || *sp == '\n' || *sp == '\r') sp++;
+                                    if (!*sp) break;
+                                    const char *st = sp;
+                                    while (*sp && *sp != ' ' && *sp != '\t' && *sp != '\n' && *sp != '\r') sp++;
+                                    if (nitems == cap_i) { cap_i = cap_i ? cap_i * 2 : 16; items = (char **)realloc(items, (size_t)cap_i * sizeof(char *)); }
+                                    items[nitems++] = strndup(st, (size_t)(sp - st));
+                                }
+                                free(w);
+                                continue;
                             }
                             if (nitems == cap_i) { cap_i = cap_i ? cap_i * 2 : 16; items = (char **)realloc(items, (size_t)cap_i * sizeof(char *)); }
                             items[nitems++] = w;
