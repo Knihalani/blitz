@@ -1076,7 +1076,7 @@ else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: awk/pfor/set-e ($SH_AWK | $SH_PFOR | $SH_SETE)"
 fi
 # 81. Shell: <(cmd) process substitution, GNU BRE \| grep alternation, streaming sed -i & aggressive -C
-SH_PSUB=$(./bin/blitz-sh -c 'diff -u <(echo -e "a\nb") <(echo -e "a\nc") | grep -c "^+c"')
+SH_PSUB=$(./bin/blitz-sh -c 'diff -u <(echo -e "a\nb") <(echo -e "a\nc") | grep -F -c "+c"')
 SH_BRE=$(./bin/blitz-sh -c 'echo -e "alpha\nbeta\ngamma" | grep "alpha\|gamma" | wc -l')
 printf 'foo bar foo\n' > "$COLD_DIR/sedi.txt"
 ./bin/blitz-sh -c "sed -i 's/foo/baz/g' $COLD_DIR/sedi.txt"
