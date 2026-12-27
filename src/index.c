@@ -210,7 +210,7 @@ static bool ignore_check(const IgnoreList *il, const char *rel_path, const char 
 /* =========================================================================
  * Index Builder Data Structures
  * ========================================================================= */
-#define CHUNK_TARGET_BYTES 4096
+#define CHUNK_TARGET_BYTES 16384
 
 typedef struct {
     uint32_t  byte_off;
@@ -334,6 +334,11 @@ static void *build_worker(void *arg) {
     uint32_t *tri_gen = (uint32_t *)calloc(TRI_LOCAL_SIZE, sizeof(uint32_t));
     uint32_t *tri_out = (uint32_t *)malloc(65536 * sizeof(uint32_t));
     size_t tri_out_cap = 65536;
+    uint64_t *id_htbl = (uint64_t *)calloc(4096, sizeof(uint64_t));
+    uint32_t *id_hgen = (uint32_t *)calloc(4096, sizeof(uint32_t));
+    uint64_t *id_out  = (uint64_t *)malloc(2048 * sizeof(uint64_t));
+    size_t id_out_cap = 2048;
+    uint32_t id_gen = 0;
     RawSym *sym_tmp = (RawSym *)malloc(4096 * sizeof(RawSym));
     uint32_t gen = 1;
     BlitzIoRing ioring;
@@ -508,15 +513,13 @@ static void *build_worker(void *arg) {
                     }
                 }
 
-                /* Extract unique exact identifiers [A-Za-z_][A-Za-z0-9_]{2,63} in this chunk (O(1) hash dedup) */
-                uint64_t id_buf[512];
-                uint64_t id_htbl[1024];
-                uint16_t id_hgen[1024];
-                memset(id_hgen, 0, sizeof(id_hgen));
+                /* Extract ALL unique exact identifiers [A-Za-z_][A-Za-z0-9_]{2,63} in this chunk (no silent cap!) */
+                id_gen++;
+                if (id_gen == 0) { memset(id_hgen, 0, 4096 * sizeof(uint32_t)); id_gen = 1; }
                 uint32_t nid = 0;
                 uint32_t p = bc->byte_off;
                 uint32_t p_end = bc->byte_off + bc->byte_len;
-                while (p < p_end && nid < 512) {
+                while (p < p_end) {
                     uint8_t ch = buf[p];
                     if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_') {
                         uint32_t st = p++;
@@ -525,16 +528,24 @@ static void *build_worker(void *arg) {
                         if (ilen >= 3 && ilen <= 64) {
                             uint64_t ih = blitz_hash64(buf + st, ilen);
                             if (ih == 0) ih = 1;
-                            uint32_t slot = (uint32_t)(ih & 1023U);
+                            uint32_t slot = (uint32_t)(ih & 4095U);
                             bool dup = false;
-                            while (id_hgen[slot] != 0) {
+                            uint32_t probes = 0;
+                            while (probes < 64 && id_hgen[slot] == id_gen) {
                                 if (id_htbl[slot] == ih) { dup = true; break; }
-                                slot = (slot + 1) & 1023U;
+                                slot = (slot + 1) & 4095U;
+                                probes++;
                             }
                             if (!dup) {
-                                id_hgen[slot] = 1;
-                                id_htbl[slot] = ih;
-                                id_buf[nid++] = ih;
+                                if (probes < 64) {
+                                    id_hgen[slot] = id_gen;
+                                    id_htbl[slot] = ih;
+                                }
+                                if (nid >= id_out_cap) {
+                                    id_out_cap *= 2;
+                                    id_out = (uint64_t *)realloc(id_out, id_out_cap * sizeof(uint64_t));
+                                }
+                                id_out[nid++] = ih;
                             }
                         }
                     } else {
@@ -543,7 +554,7 @@ static void *build_worker(void *arg) {
                 }
                 if (nid > 0) {
                     bc->idents = (uint64_t *)malloc(nid * sizeof(uint64_t));
-                    memcpy(bc->idents, id_buf, nid * sizeof(uint64_t));
+                    memcpy(bc->idents, id_out, nid * sizeof(uint64_t));
                     bc->num_idents = nid;
                 }
             }
@@ -561,6 +572,9 @@ static void *build_worker(void *arg) {
     free(tri_tbl);
     free(tri_gen);
     free(tri_out);
+    free(id_htbl);
+    free(id_hgen);
+    free(id_out);
     free(sym_tmp);
     return NULL;
 }
@@ -841,8 +855,8 @@ bool blitz_build_index(const char *root, bool quiet) {
     uint32_t chunk_bs_words = (num_chunks + 63) / 64;
     if (chunk_bs_words == 0) chunk_bs_words = 1;
     size_t bs_bytes = (size_t)chunk_bs_words * sizeof(uint64_t);
-    uint32_t bitset_thresh = num_chunks / 2;
-    if (bitset_thresh < 512) bitset_thresh = 512;
+    uint32_t bitset_thresh = num_chunks / 10;
+    if (bitset_thresh < 256) bitset_thresh = 256;
 
     size_t post_cap = total_tri_pairs / 5 + 4096;
     uint8_t *post_buf = (uint8_t *)malloc(post_cap);
