@@ -16,13 +16,16 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#ifdef __linux__
 #include <sys/epoll.h>
 #include <sys/inotify.h>
+#endif
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <limits.h>
 
+#ifdef __linux__
 #define MAX_WATCHES 32768
 #define MAX_CLIENTS 64
 #define IDLE_TIMEOUT_MS (30 * 60 * 1000) /* 30 minutes */
@@ -496,3 +499,21 @@ void blitz_spawn_daemon(const char *root, uint64_t root_hash) {
         usleep(1000);
     }
 }
+#else
+/* Portable macOS / BSD fallback: index freshness is validated on open without Linux inotify */
+int blitz_run_daemon(const char *root, uint64_t root_hash) {
+    (void)root; (void)root_hash;
+    return 0;
+}
+bool blitz_daemon_alive(uint64_t root_hash) {
+    (void)root_hash;
+    return false;
+}
+bool blitz_stop_daemon(uint64_t root_hash) {
+    (void)root_hash;
+    return false;
+}
+void blitz_spawn_daemon(const char *root, uint64_t root_hash) {
+    (void)root; (void)root_hash;
+}
+#endif

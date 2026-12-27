@@ -93,6 +93,13 @@ static inline bool simd_has_nul(const uint8_t *buf, size_t len) {
         __m256i a = _mm256_loadu_si256((const __m256i *)(buf + i));
         if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, zero)) != 0) return true;
     }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t zero = vdupq_n_u8(0);
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t v = vld1q_u8(buf + i);
+        uint8x16_t eq = vceqq_u8(v, zero);
+        if (vmaxvq_u8(eq) != 0) return true;
+    }
 #endif
     return memchr(buf + i, 0, len - i) != NULL;
 }
@@ -128,6 +135,14 @@ static inline uint32_t simd_count_newlines(const uint8_t *buf, size_t len) {
         __m256i a = _mm256_loadu_si256((const __m256i *)(buf + i));
         uint32_t ma = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, nl));
         count += (uint32_t)__builtin_popcount(ma);
+    }
+#elif defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t nl = vdupq_n_u8('\n');
+    const uint8x16_t one = vdupq_n_u8(1);
+    for (; i + 16 <= len; i += 16) {
+        uint8x16_t v = vld1q_u8(buf + i);
+        uint8x16_t eq = vandq_u8(vceqq_u8(v, nl), one);
+        count += (uint32_t)vaddvq_u8(eq);
     }
 #endif
     for (; i < len; i++) {

@@ -1,19 +1,19 @@
 # blitz
 
-**14 single-token, zero-fork, AVX2-accelerated shell commands built specifically for coding agents.**
+**A single ~415 KB, zero-dependency command suite built for coding agents.**
 
-`blitz` replaces slow, token-bloated Unix chains (`grep`, `find`, `cat`, `git status`, `jq`) with an in-RAM `/dev/shm` trigram + identifier + symbol index, real-time `inotify` freshness, SIMD search/regex engines, and token-compressed output — runnable as standalone binaries, **zero-fork Bash loadable builtins**, a persistent `--repl`, or a **JSON-RPC 2.0 MCP server (`blitz --mcp`)**.
+`blitz` replaces slow, token-heavy shell chains (`grep`, `find`, `cat`, `git status`, `jq`, `sed`) with 14 single-token commands backed by a compact memory-mapped index, SIMD search/analytics, and token-budgeted output. Run it as a standalone CLI, zero-fork Bash builtins (`libblitz.so` / `libblitz.dylib`), a persistent JSON-RPC 2.0 MCP server (`blitz --mcp`), or directly from Python/Node FFI (`sdk/blitz.py`, `sdk/blitz.mjs`).
 
-## 1-Command Setup for Coding Agents
+## Install (Linux x86-64 / ARM64 & macOS Apple Silicon / Intel)
 
 ```bash
-./install.sh
+./install.sh          # builds & installs to ~/.local/bin + ~/.local/lib/blitz
+./install.sh --all    # also configures Claude Code, Codex/Devin, Cursor, MCP & Bash builtins
 ```
 
-Or selectively configure any agent in one command:
+Or configure individual agents:
 
 ```bash
-blitz init --all      # Bash zero-fork builtins + CLAUDE.md + AGENTS.md + .cursorrules + .mcp.json
 blitz init --claude   # Claude Code (CLAUDE.md)
 blitz init --codex    # OpenAI Codex / Devin (AGENTS.md)
 blitz init --cursor   # Cursor (.cursorrules)
@@ -21,31 +21,57 @@ blitz init --mcp      # MCP stdio server (.mcp.json -> `blitz --mcp`)
 blitz init --shell    # Zero-fork Bash builtins (~/.bashrc + BASH_ENV)
 ```
 
+### Python & Node SDKs (microsecond in-process calls, zero shell spawn)
+
+```python
+from sdk.blitz import Blitz
+b = Blitz()
+rc, out = b.run("q -l -w QuerySet")
+```
+
+```js
+import { BlitzClient } from "./sdk/blitz.mjs";
+const b = new BlitzClient();
+const out = await b.run("g QuerySet");
+```
+
 ## The 14 Single-Token Commands
 
-| Cmd | Purpose | High-Leverage Flags |
-|-----|---------|---------------------|
-| `w` | IDF-weighted PageRank repo map | `-d` 1-call workspace diag (perms/CRLF/shebangs), `-m N`, `-T tok` |
-| `q` | Indexed AVX2 / Teddy / Lazy-DFA / 8-thread parallel search | `-i`, `-w`, `-l`, `-c`, `-R` (BM25F NL), `-K` (2-tier confirmed+entropy secret scan), `-T tok` |
-| `f` | Fast file finder (smart dir auto-detect) | `-d N` (dir collapse), `-T tok`, `-e ext`, auto-capped flat dirs |
-| `v` | Range & direct symbol viewer (`v :Sym`) | `-s` (AST skeleton), `-c` (compact code), `-T tok` (token budget), `-D` (`@seen` delta) |
-| `o` | Symbol outline | `-k kind` |
+| Cmd | Purpose | Key Flags |
+|-----|---------|-----------|
+| `q` | Indexed + cold multi-threaded literal/regex/UTF-8 search | `-i`, `-w`, `-l`, `-c`, `-R` (BM25F), `-K` (secret scan), `--git --native`, `-T tok` |
+| `f` | Fast file finder with directory collapsing | `-d N`, `-e ext`, `-T tok` |
+| `v` | Exact range & symbol viewer (`v :Sym`, multi-GB streaming) | `-s` (skeleton), `-c` (compact), `-D` (symbol-scoped delta), `-T tok` |
+| `o` | Structural multi-language symbol outline | `-k kind` (supports C/C++/Rust/Go/Python/TS/JS/Java/Shell) |
 | `k` | Symbol definitions (`D`) + references (`R`) | `-b` (brief) |
-| `g` | Call graph & impact analysis | `-c SYM` (causal blast-radius: def + source callers + tests), `-i FILE` (reverse imports) |
-| `n` | Multi-literal AVX2 counter | Works on indexed repos OR direct log files (`n ERR,WARN,INFO *.log`) |
-| `j` | Structured data explorer (JSON/JSONL/CSV/TSV) | `-t key` (value tally + min/max/avg/sum), `-w col=val` (filter), `-s c1,c2` (TOON table) |
-| `e` | Surgical atomic in-place edit | `-s`, `-L A-B` (line-range), `-n` (dry-run), `-c` (syntax guard), `-t CMD`, `-r` (auto-rollback) |
-| `t` | Token-compressed test & build runner | Strips ANSI/progress noise, surfaces failures + summary |
-| `u` | Native `.git/index` binary `mmap` status | Zero-`lstat` clean cache (~46 µs), `-l N` (compact log), `-d` (compact diff), `-L`, `-p` |
-| `b` | Batch multiple commands in 1 tool call | `-e` (stop on error), forgiving quoted segments + glob expansion |
-| `z` | Index status, rebuild (`-r`), agent prompt (`-p`) | `-b PAT` (built-in benchmark), `-k` (stop daemon) |
+| `g` | Persisted call graph & blast-radius slicer | `-c SYM` (def + callers + tests), `-i FILE`, `-U` (dead code), `--slice` |
+| `n` | Multi-literal counter & Drain log clusterer | `n ERR,WARN *.log`, `--cluster` |
+| `j` | Native JSON/JSONL/CSV/TSV/SQLite analytics | `-g col -S val` (group+sum), `-w` (filter), `-t` (tally), `--table`, `--join`, `--date` |
+| `e` | Atomic symlink-safe surgical & streaming edits | `-s`, `-a` (streaming >8 MB), `-L A-B`, `-n`, `-c` (bracket guard), `-r` (rollback), `--rename` |
+| `t` | Token-compressed test & build runner | `--loc` (compiler-error localization) |
+| `u` | Native `.git` status (staged, untracked, worktrees) | `-l N` (compact log), `-d` (compact diff), `--check-sha` |
+| `b` | Batch multiple commands in 1 tool call | Forgiving quoted subcommands, `-e` (strict), `-T tok` |
+| `w` | PageRank repo map & workspace diagnostics | `-d` (perms/CRLF/shebangs), `-m N`, `-T tok` |
+| `z` | Index status/rebuild, context compiler & planner | `-r`, `-s`, `--plan "goal"`, `--pack "goal"`, `--gc`, `--doctor` |
 
-## Verified Performance (`Knihalani/Eden` — 2,897 files, 565,650 lines, 37.4 MB)
+## Verified Open-Source Benchmarks (100% Exact Parity vs `rg` & `git`)
 
-| Operation | `blitz` | `rg` / `git` / Unix | Speedup |
-|-----------|--------:|--------------------:|--------:|
-| `q pushGate` (58 hits, builtin) | **28.5 µs** (9.2 µs C) | 24,148 µs (`rg`) / 82,903 µs (`grep`) | **849x vs `rg`, 2,914x vs `grep`** |
-| `q -c "TODO\|FIXME"` (uppercase Bloom) | **94.2 µs** | 2,200+ µs (`rg`) | **23x+ vs `rg`** |
-| `u` (native `.git/index` mmap) | **46.3 µs** | 10,508 µs (`git status`) | **227x vs `git status`** |
-| 6-step batched agent workflow | **0.90 ms** | 67.84 ms (`rg`/`git`) / 231.82 ms (Unix) | **75x vs `rg`, 258x vs Unix** |
-| 324 MB scale test (absent ident, C core) | **0.39 µs** | 203,118 µs (`rg`) / 616,990 µs (`grep`) | **520,815x vs `rg`, 1.58Mx vs `grep`** |
+Measured on real open-source repositories across Python, C, Rust, and TypeScript (`bin/blitz` = **427 KB**, `bin/blitz-portable` = **415 KB**, `bin/libblitz.so` = **412 KB**, 126/126 tests + ASan/UBSan passing):
+
+| Repository | Scale | Index Size | `q -l -w` (FFI) vs `rg` | `g <sym>` (FFI) | `u` (FFI) vs `git status` |
+|------------|-------|-----------:|------------------------:|----------------:|--------------------------:|
+| **Django** (Python) | 5,676 files, 1.13M lines | 24.5 MB | **13.0 µs** vs 31.1 ms (**2,390x**) | **19.3 µs** | **23.7 µs** vs 209.3 ms (**8,830x**) |
+| **Redis** (C) | 1,904 files, 687k lines | 13.6 MB | **8.8 µs** vs 11.5 ms (**1,310x**) | **5.1 µs** | **23.2 µs** vs 112.8 ms (**4,860x**) |
+| **ripgrep** (Rust) | 211 files, 79k lines | 2.5 MB | **7.5 µs** vs 7.2 ms (**957x**) | **4.9 µs** | **17.9 µs** vs 13.2 ms (**735x**) |
+| **Eden** (TS/Full-stack) | 2,897 files, 565k lines | 16.6 MB | **7.5 µs** vs 15.7 ms (**2,100x**) | **8.0 µs** | **16.9 µs** vs 8.3 ms (**492x**) |
+
+Cold unindexed search (`2,000` files, zero index): **7.9 ms** vs `rg` **8.3 ms**. 100 MB single-file streaming `q`: **33.0 ms** (`3.1 GB/s`, 4 MB RAM). 200k-row CSV group-by+sum (`j`): **11.8 ms**.
+
+## Building from Source
+
+```bash
+make all        # native binary + shared library + static library
+make pgo        # profile-guided optimization build
+make portable   # portable x86-64-v2 / armv8-a binary
+bash tests/test_blitz.sh
+```

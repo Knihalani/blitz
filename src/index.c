@@ -29,8 +29,8 @@ static BlitzIndex g_idx;
  * Repo root & /dev/shm path helpers
  * ========================================================================= */
 bool blitz_find_root(const char *start_dir, char *out_root, size_t cap) {
-    static char cached_cur[PATH_MAX] = {0};
-    static char cached_root[PATH_MAX] = {0};
+    static _Thread_local char cached_cur[PATH_MAX] = {0};
+    static _Thread_local char cached_root[PATH_MAX] = {0};
 
     char cur[PATH_MAX];
     if (start_dir && start_dir[0]) {
@@ -799,6 +799,15 @@ bool blitz_build_index(const char *root, bool quiet) {
         ii = j;
     }
     free(ipairs);
+    /* Free per-chunk ident arrays immediately after Pass 1 to slash build peak RSS */
+    for (uint32_t fid = 0; fid < num_files; fid++) {
+        BuildFile *bf = &fv.items[fid];
+        for (uint32_t c = 0; c < bf->num_chunks; c++) {
+            free(bf->chunks[c].idents);
+            bf->chunks[c].idents = NULL;
+            bf->chunks[c].num_idents = 0;
+        }
+    }
 
     /* BLZ8 Wave C: Pass 2 — 16-Bucket Streaming Trigram Builder!
      * Processes 1/16th of trigrams at a time (cuts sort peak RAM by ~16x!).
@@ -832,8 +841,8 @@ bool blitz_build_index(const char *root, bool quiet) {
     uint32_t chunk_bs_words = (num_chunks + 63) / 64;
     if (chunk_bs_words == 0) chunk_bs_words = 1;
     size_t bs_bytes = (size_t)chunk_bs_words * sizeof(uint64_t);
-    uint32_t bitset_thresh = num_chunks / 6;
-    if (bitset_thresh < 128) bitset_thresh = 128;
+    uint32_t bitset_thresh = num_chunks / 3;
+    if (bitset_thresh < 256) bitset_thresh = 256;
 
     size_t post_cap = total_tri_pairs / 2 + 4096;
     uint8_t *post_buf = (uint8_t *)malloc(post_cap);
@@ -1024,18 +1033,21 @@ bool blitz_build_index(const char *root, bool quiet) {
                 if (is->hash == ih) { found = is; break; }
                 if (++sl == ident_cap) sl = 0;
             }
-            if (!found || found->df == 0 || found->df > 256) continue;
+            if (!found || found->df == 0 || found->df > 128) continue;
             uint32_t nc = 0;
             if (found->df == 1) {
                 c_dec[nc++] = found->post_off;
+            } else if (found->df == 2) {
+                c_dec[nc++] = found->post_off;
+                c_dec[nc++] = found->post_len;
             } else if (c_dec) {
                 bp32_decode_sorted(ipost_buf + found->post_off, found->df, c_dec);
                 nc = found->df;
             }
-            uint32_t added[32];
+            uint32_t added[16];
             uint32_t nadd = 0;
             const char *sname = sym_names + se->name_off;
-            for (uint32_t ci = 0; ci < nc && nadd < 32; ci++) {
+            for (uint32_t ci = 0; ci < nc && nadd < 16; ci++) {
                 uint32_t cid = c_dec[ci];
                 if (cid >= num_chunks) continue;
                 const ChunkEntry *ch = &chunk_entries[cid];
@@ -1043,7 +1055,7 @@ bool blitz_build_index(const char *root, bool quiet) {
                 uint32_t c_e = ch->first_line + ch->num_lines;
                 uint32_t fs0 = syms_by_file[ch->file_id];
                 uint32_t fs1 = syms_by_file[ch->file_id + 1];
-                for (uint32_t cs = fs0; cs < fs1 && nadd < 32; cs++) {
+                for (uint32_t cs = fs0; cs < fs1 && nadd < 16; cs++) {
                     if (cs == s) continue;
                     const SymEntry *ce = &syms_file[cs];
                     if (ce->start_line > c_e) break;
@@ -1556,10 +1568,10 @@ int32_t blitz_query_chunks(const BlitzIndex *idx, const BlitzPattern *pat,
         return blitz_query_ident_chunks(idx, pat->raw_lit, pat->raw_lit_len, file_lo, file_hi, out_cids);
     }
 
-    static uint32_t *scratch_a = NULL;
-    static uint32_t *scratch_b = NULL;
-    static uint32_t *scratch_u = NULL;
-    static uint32_t scratch_cap = 0;
+    static _Thread_local uint32_t *scratch_a = NULL;
+    static _Thread_local uint32_t *scratch_b = NULL;
+    static _Thread_local uint32_t *scratch_u = NULL;
+    static _Thread_local uint32_t scratch_cap = 0;
     if (nc > scratch_cap) {
         scratch_cap = nc + 1024;
         scratch_a = (uint32_t *)realloc(scratch_a, scratch_cap * sizeof(uint32_t));

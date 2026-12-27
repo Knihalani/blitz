@@ -9,8 +9,11 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/mman.h>
+#include <sched.h>
+#ifdef __linux__
 #include <sys/syscall.h>
 #include <linux/futex.h>
+#endif
 
 /* =========================================================================
  * Frontier 4: Sub-Microsecond Lock-Free Shared-Memory SPSC Agent Bus
@@ -40,18 +43,30 @@ static inline void bus_futex_wait(uint32_t *addr, uint32_t expected) {
         if (__atomic_load_n(addr, __ATOMIC_ACQUIRE) != expected) return;
 #if defined(__x86_64__) || defined(__i386__)
         __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
 #endif
     }
+#ifdef __linux__
     (void)syscall(__NR_futex, addr, FUTEX_WAIT, expected, NULL, NULL, 0);
+#else
+    sched_yield();
+    usleep(50);
+#endif
 }
 
 static inline void bus_futex_wake(uint32_t *addr) {
+#ifdef __linux__
     (void)syscall(__NR_futex, addr, FUTEX_WAKE, 1, NULL, NULL, 0);
+#else
+    (void)addr;
+#endif
 }
 
 static inline BlitzShmBus *blitz_bus_open(const char *name, bool create) {
     char path[256];
-    snprintf(path, sizeof(path), "/dev/shm/blitz-bus-%u-%s.shm", getuid(), name);
+    const char *dir = (access("/dev/shm", W_OK) == 0) ? "/dev/shm" : "/tmp";
+    snprintf(path, sizeof(path), "%s/blitz-bus-%u-%s.shm", dir, getuid(), name);
     int flags = O_RDWR | (create ? O_CREAT : 0);
     int fd = open(path, flags, 0600);
     if (fd < 0) return NULL;
