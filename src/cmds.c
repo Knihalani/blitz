@@ -3765,7 +3765,7 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
     static size_t   s_git_cached_len = 0;
 
     uint64_t rh = blitz_hash64(root, strlen(root));
-    uint64_t idx_mt = ((uint64_t)st.st_mtim.tv_sec << 32) ^ (uint64_t)st.st_mtim.tv_nsec;
+    uint64_t idx_mt = ((uint64_t)BLITZ_ST_MTIME_SEC(st) << 32) ^ (uint64_t)BLITZ_ST_MTIME_NSEC(st);
     bool can_use_cache = (idx && idx->delta && idx->delta->count == 0 &&
                           s_git_root_hash == rh && s_git_idx_mtime == idx_mt &&
                           s_git_idx_size == (uint32_t)sz && s_git_cached_len > 0);
@@ -3845,7 +3845,7 @@ static bool fast_git_status_mmap(OutBuf *ob, const char *root) {
         struct stat fst;
         if (lstat(full, &fst) != 0) {
             out_str(ob, " D "); out_bytes(ob, name, nlen); out_char(ob, '\n');
-        } else if ((uint32_t)fst.st_size != fsize || (uint32_t)fst.st_mtim.tv_sec != mtime_s) {
+        } else if ((uint32_t)fst.st_size != fsize || (uint32_t)BLITZ_ST_MTIME_SEC(fst) != mtime_s) {
             out_str(ob, " M "); out_bytes(ob, name, nlen); out_char(ob, '\n');
         }
     }

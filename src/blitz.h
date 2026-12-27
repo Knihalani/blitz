@@ -7,6 +7,29 @@
 #include <string.h>
 #include <unistd.h>
 #include <stdlib.h>
+#include <limits.h>
+
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+#ifdef __APPLE__
+#ifndef SOCK_CLOEXEC
+#define SOCK_CLOEXEC 0
+#endif
+#define BLITZ_ST_MTIME_SEC(st)  ((st).st_mtimespec.tv_sec)
+#define BLITZ_ST_MTIME_NSEC(st) ((st).st_mtimespec.tv_nsec)
+static inline void *blitz_memrchr(const void *s, int c, size_t n) {
+    const unsigned char *p = (const unsigned char *)s + n;
+    while (n--) {
+        if (*--p == (unsigned char)c) return (void *)p;
+    }
+    return NULL;
+}
+#define memrchr blitz_memrchr
+#else
+#define BLITZ_ST_MTIME_SEC(st)  ((st).st_mtim.tv_sec)
+#define BLITZ_ST_MTIME_NSEC(st) ((st).st_mtim.tv_nsec)
+#endif
 
 #define BLITZ_MAGIC   0x395A4C42U /* "BLZ9" — zero-arena + CSR call graph + compact postings */
 #define BLITZ_VERSION 9U

@@ -364,8 +364,8 @@ static void *build_worker(void *arg) {
                 close(fd); continue;
             }
             size_t sz = (size_t)st.st_size;
-            bf->mtime_sec = (uint32_t)st.st_mtim.tv_sec;
-            bf->mtime_nsec = (uint32_t)st.st_mtim.tv_nsec;
+            bf->mtime_sec = (uint32_t)BLITZ_ST_MTIME_SEC(st);
+            bf->mtime_nsec = (uint32_t)BLITZ_ST_MTIME_NSEC(st);
             uint8_t *buf = (uint8_t *)malloc(sz + 64);
             if (!buf) { close(fd); continue; }
             bfds[n_io] = fd;
