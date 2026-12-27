@@ -1292,12 +1292,14 @@ static bool sh_py_worker_start(BlitzShell *sh) {
     if (pid == 0) {
         dup2(to_py[0], 0);
         dup2(from_py[1], 1);
-        close(to_py[0]); close(to_py[1]); close(from_py[0]); close(from_py[1]);
+        for (int fd = 3; fd < 128; fd++) close(fd);
         execlp("python3", "python3", "-u", "-c", worker_code, (char *)NULL);
         _exit(127);
     }
     close(to_py[0]);
     close(from_py[1]);
+    fcntl(to_py[1], F_SETFD, FD_CLOEXEC);
+    fcntl(from_py[0], F_SETFD, FD_CLOEXEC);
     sh->py_pid = (int)pid;
     sh->py_in_fd = to_py[1];
     sh->py_out_fd = from_py[0];
