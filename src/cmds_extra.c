@@ -1653,8 +1653,11 @@ int cmd_j(int argc, char **argv) {
                                 if (k == llen || p[k] == delim) {
                                     for (int ci = 0; ci < 2; ci++) {
                                         if (col == cols[ci]) {
-                                            double dv = 0.0;
-                                            if (fast_parse_double(p + cs, k - cs, &dv)) { v[ci] = dv; have[ci] = true; }
+                                            size_t vl = k - cs;
+                                            char nb[64]; size_t nl2 = vl < 63 ? vl : 63;
+                                            memcpy(nb, p + cs, nl2); nb[nl2] = '\0';
+                                            char *ep = NULL; double dv = strtod(nb, &ep);
+                                            if (ep && ep != nb) { v[ci] = dv; have[ci] = true; }
                                         }
                                     }
                                     col++; cs = k + 1;

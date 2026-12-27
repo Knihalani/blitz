@@ -1304,6 +1304,17 @@ static bool sh_py_worker_start(BlitzShell *sh) {
     return true;
 }
 
+static bool sh_write_exact(int fd, const void *buf, size_t n) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (n > 0) {
+        ssize_t w = write(fd, p, n);
+        if (w <= 0) return false;
+        p += (size_t)w;
+        n -= (size_t)w;
+    }
+    return true;
+}
+
 static int sh_try_warm_python(BlitzShell *sh, int argc, char **argv, ShBuf *out) {
     if (!sh->accel_unix || argc != 3) return -1;
     if (strcmp(argv[0], "python3") != 0 && strcmp(argv[0], "python") != 0) return -1;
@@ -1319,9 +1330,9 @@ static int sh_try_warm_python(BlitzShell *sh, int argc, char **argv, ShBuf *out)
     char cwd[1024];
     if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, ".");
     uint32_t hdr[2] = { (uint32_t)strlen(cwd), (uint32_t)strlen(code) };
-    if (!write_all(sh->py_in_fd, (const char *)hdr, 8) ||
-        !write_all(sh->py_in_fd, cwd, hdr[0]) ||
-        !write_all(sh->py_in_fd, code, hdr[1])) {
+    if (!sh_write_exact(sh->py_in_fd, hdr, 8) ||
+        !sh_write_exact(sh->py_in_fd, cwd, hdr[0]) ||
+        !sh_write_exact(sh->py_in_fd, code, hdr[1])) {
         sh_py_worker_stop(sh);
         return -1;
     }
