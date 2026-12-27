@@ -1599,6 +1599,91 @@ int cmd_j(int argc, char **argv) {
         OutBuf ob;
         out_init(&ob, 1);
         if (where_arg) {
+            /* Compound 2-clause native x86_64 SSE2 JIT for `col1>N && col2==M` or `||` */
+            const char *comb_p = strstr(where_arg, "&&");
+            int comb_op = 0;
+            if (!comb_p) { comb_p = strstr(where_arg, "||"); comb_op = 1; }
+            if (comb_p) {
+                char c0[128], c1[128];
+                size_t l0 = (size_t)(comb_p - where_arg); if (l0 > 127) l0 = 127;
+                memcpy(c0, where_arg, l0); c0[l0] = '\0';
+                while (l0 > 0 && (c0[l0 - 1] == ' ' || c0[l0 - 1] == '\t')) c0[--l0] = '\0';
+                const char *s1 = comb_p + 2;
+                while (*s1 == ' ' || *s1 == '\t') s1++;
+                strncpy(c1, s1, 127); c1[127] = '\0';
+                int ops[2] = {-1, -1}, cols[2] = {-1, -1};
+                double th[2] = {0.0, 0.0};
+                const char *cl[2] = {c0, c1};
+                bool ok2 = true;
+                for (int ci = 0; ci < 2; ci++) {
+                    const char *op_p = NULL;
+                    for (const char *s = cl[ci]; *s; s++) {
+                        if (s[0] == '>' && s[1] == '=') { op_p = s; ops[ci] = 1; break; }
+                        if (s[0] == '<' && s[1] == '=') { op_p = s; ops[ci] = 3; break; }
+                        if (s[0] == '!' && s[1] == '=') { op_p = s; ops[ci] = 5; break; }
+                        if (s[0] == '=' && s[1] == '=') { op_p = s; ops[ci] = 4; break; }
+                        if (s[0] == '>') { op_p = s; ops[ci] = 0; break; }
+                        if (s[0] == '<') { op_p = s; ops[ci] = 2; break; }
+                    }
+                    if (!op_p || ops[ci] < 0) { ok2 = false; break; }
+                    char wk[64]; size_t wl = (size_t)(op_p - cl[ci]); if (wl > 63) wl = 63;
+                    memcpy(wk, cl[ci], wl); wk[wl] = '\0';
+                    while (wl > 0 && (wk[wl - 1] == ' ' || wk[wl - 1] == '\t')) wk[--wl] = '\0';
+                    const char *wv = op_p + ((ops[ci] == 1 || ops[ci] == 3 || ops[ci] == 4 || ops[ci] == 5) ? 2 : 1);
+                    while (*wv == ' ' || *wv == '\t') wv++;
+                    th[ci] = strtod(wv, NULL);
+                    for (int c = 0; c < nh; c++) if (strcmp(hcols[c], wk) == 0) { cols[ci] = c; break; }
+                    if (cols[ci] < 0) { ok2 = false; break; }
+                }
+                if (ok2) {
+                    BlitzJitNumPred2 jp2 = {0};
+                    blitz_jit_compile_num_pred2(&jp2, ops[0], th[0], comb_op, ops[1], th[1]);
+                    for (int c = 0; c < nh; c++) { if (c > 0) out_char(&ob, ','); out_str(&ob, hcols[c]); }
+                    out_char(&ob, '\n');
+                    uint64_t matched = 0;
+                    const char *p = nl ? nl + 1 : buf + got;
+                    while (p < buf + got) {
+                        const char *eol = strchr(p, '\n');
+                        size_t llen = eol ? (size_t)(eol - p) : (size_t)(buf + got - p);
+                        while (llen > 0 && p[llen - 1] == '\r') llen--;
+                        if (llen > 0) {
+                            double v[2] = {0.0, 0.0}; bool have[2] = {false, false};
+                            int col = 0; size_t cs = 0;
+                            for (size_t k = 0; k <= llen; k++) {
+                                if (k == llen || p[k] == delim) {
+                                    for (int ci = 0; ci < 2; ci++) {
+                                        if (col == cols[ci]) {
+                                            double dv = 0.0;
+                                            if (fast_parse_double(p + cs, k - cs, &dv)) { v[ci] = dv; have[ci] = true; }
+                                        }
+                                    }
+                                    col++; cs = k + 1;
+                                }
+                            }
+                            if (have[0] && have[1]) {
+                                bool hit = false;
+                                if (jp2.fn) hit = (jp2.fn(v[0], v[1]) != 0);
+                                else {
+                                    bool b0 = (ops[0]==0?v[0]>th[0]:ops[0]==1?v[0]>=th[0]:ops[0]==2?v[0]<th[0]:ops[0]==3?v[0]<=th[0]:ops[0]==4?v[0]==th[0]:v[0]!=th[0]);
+                                    bool b1 = (ops[1]==0?v[1]>th[1]:ops[1]==1?v[1]>=th[1]:ops[1]==2?v[1]<th[1]:ops[1]==3?v[1]<=th[1]:ops[1]==4?v[1]==th[1]:v[1]!=th[1]);
+                                    hit = (comb_op == 0) ? (b0 && b1) : (b0 || b1);
+                                }
+                                if (hit) {
+                                    if (matched < 200) { out_bytes(&ob, p, llen); out_char(&ob, '\n'); }
+                                    matched++;
+                                }
+                            }
+                        }
+                        if (!eol) break;
+                        p = eol + 1;
+                    }
+                    blitz_jit_free_num_pred2(&jp2);
+                    if (matched > 200) { out_str(&ob, "... (+"); out_u64(&ob, matched - 200); out_str(&ob, " more matching rows)\n"); }
+                    out_flush(&ob);
+                    free(hdr); free(buf);
+                    return 0;
+                }
+            }
             /* Breakthrough 4: Support both string `col=val` and x86_64 JIT-compiled numeric `col>N|>=N|<N|<=N|!=N` */
             const char *op_p = NULL;
             int num_op = -1; /* 0:>, 1:>=, 2:<, 3:<=, 4:==, 5:!= */

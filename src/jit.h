@@ -38,4 +38,15 @@ typedef struct {
 bool blitz_jit_compile_num_pred(BlitzJitNumPred *out, int op, double threshold);
 void blitz_jit_free_num_pred(BlitzJitNumPred *jp);
 
+/* Compound 2-clause native x86_64 SSE2 JIT: (v0 op0 t0) [&& / ||] (v1 op1 t1)
+ * comb: 0 = AND (&&), 1 = OR (||) */
+typedef int (*BlitzJitNumPred2Fn)(double v0, double v1);
+typedef struct {
+    void              *mem;
+    size_t             size;
+    BlitzJitNumPred2Fn fn;
+} BlitzJitNumPred2;
+bool blitz_jit_compile_num_pred2(BlitzJitNumPred2 *out, int op0, double t0, int comb, int op1, double t1);
+void blitz_jit_free_num_pred2(BlitzJitNumPred2 *jp);
+
 #endif /* BLITZ_JIT_H */

@@ -1097,6 +1097,15 @@ if [ "$SH_JQ" = "2.1" ] && [ "$SH_GBR" = "$(git branch --show-current)" ] && [ "
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: jq/git ($SH_JQ | $SH_GBR | $SH_GSHA)"
 fi
+# 83. Tool-aware -C pytest compressor (collapse PASSED, keep FAILED) + compound x86-64 JIT `j -w`
+SH_PT=$(./bin/blitz -C 'python3 -c "print(\"tests/test_a.py::test_ok PASSED\\n\"*200 + \"FAILED tests/test_a.py::test_bad - AssertionError\\n1 failed, 200 passed\")"')
+printf 'id,latency,status\n1,50,200\n2,350,500\n3,250,200\n4,400,500\n' > "$COLD_DIR/jit2.csv"
+SH_JIT2=$(./bin/blitz j -w "latency>200 && status==500" "$COLD_DIR/jit2.csv" | grep -c ",500")
+if echo "$SH_PT" | grep -q "FAILED" && ! echo "$SH_PT" | grep -q "test_ok PASSED" && [ "$SH_JIT2" = "2" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Semantic pytest -C compressor + compound x86-64 JIT (j -w '&&')"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] pytest -C / JIT2 ($SH_JIT2)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

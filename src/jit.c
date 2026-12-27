@@ -186,6 +186,45 @@ void blitz_jit_free_num_pred(BlitzJitNumPred *jp) {
     if (jp && jp->mem) { munmap(jp->mem, jp->size); jp->mem = NULL; jp->fn = NULL; }
 }
 
+/* Compound 2-clause native x86_64 SSE2 JIT:
+ *   int fn(double xmm0, double xmm1) -> (xmm0 op0 t0) [&& / ||] (xmm1 op1 t1) */
+bool blitz_jit_compile_num_pred2(BlitzJitNumPred2 *out, int op0, double t0, int comb, int op1, double t1) {
+    memset(out, 0, sizeof(*out));
+    if (op0 < 0 || op0 > 5 || op1 < 0 || op1 > 5 || (comb != 0 && comb != 1)) return false;
+    size_t pg = 4096;
+    void *mem = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    uint8_t *p = (uint8_t *)mem;
+    size_t n = 0;
+    static const uint8_t cc_op[6] = { 0x97, 0x93, 0x92, 0x96, 0x94, 0x95 };
+    uint64_t b0 = 0, b1 = 0;
+    memcpy(&b0, &t0, 8);
+    memcpy(&b1, &t1, 8);
+    /* movabs rax, b0; movq xmm2, rax; ucomisd xmm0, xmm2; set<cc0> al */
+    p[n++] = 0x48; p[n++] = 0xB8; memcpy(p + n, &b0, 8); n += 8;
+    p[n++] = 0x66; p[n++] = 0x48; p[n++] = 0x0F; p[n++] = 0x6E; p[n++] = 0xD0; /* movq xmm2, rax */
+    p[n++] = 0x66; p[n++] = 0x0F; p[n++] = 0x2E; p[n++] = 0xC2;               /* ucomisd xmm0, xmm2 */
+    p[n++] = 0x0F; p[n++] = cc_op[op0]; p[n++] = 0xC0;                        /* set<cc0> al */
+    /* movabs rdx, b1; movq xmm3, rdx; ucomisd xmm1, xmm3; set<cc1> cl */
+    p[n++] = 0x48; p[n++] = 0xBA; memcpy(p + n, &b1, 8); n += 8;
+    p[n++] = 0x66; p[n++] = 0x48; p[n++] = 0x0F; p[n++] = 0x6E; p[n++] = 0xDA; /* movq xmm3, rdx */
+    p[n++] = 0x66; p[n++] = 0x0F; p[n++] = 0x2E; p[n++] = 0xCB;               /* ucomisd xmm1, xmm3 */
+    p[n++] = 0x0F; p[n++] = cc_op[op1]; p[n++] = 0xC1;                        /* set<cc1> cl */
+    /* comb == 0 ? and al, cl (20 C8) : or al, cl (08 C8) */
+    p[n++] = (comb == 0) ? 0x20 : 0x08; p[n++] = 0xC8;
+    /* movzx eax, al; ret */
+    p[n++] = 0x0F; p[n++] = 0xB6; p[n++] = 0xC0;
+    p[n++] = 0xC3;
+    if (mprotect(mem, pg, PROT_READ | PROT_EXEC) != 0) { munmap(mem, pg); return false; }
+    out->mem = mem; out->size = pg;
+    out->fn = (BlitzJitNumPred2Fn)(uintptr_t)mem;
+    return true;
+}
+
+void blitz_jit_free_num_pred2(BlitzJitNumPred2 *jp) {
+    if (jp && jp->mem) { munmap(jp->mem, jp->size); jp->mem = NULL; jp->fn = NULL; }
+}
+
 #else
 
 bool blitz_jit_compile_dfa(BlitzJitCode *out, uint8_t start_state) {
@@ -201,5 +240,9 @@ bool blitz_jit_compile_num_pred(BlitzJitNumPred *out, int op, double threshold) 
     (void)out; (void)op; (void)threshold; return false;
 }
 void blitz_jit_free_num_pred(BlitzJitNumPred *jp) { (void)jp; }
+bool blitz_jit_compile_num_pred2(BlitzJitNumPred2 *out, int op0, double t0, int comb, int op1, double t1) {
+    (void)out; (void)op0; (void)t0; (void)comb; (void)op1; (void)t1; return false;
+}
+void blitz_jit_free_num_pred2(BlitzJitNumPred2 *jp) { (void)jp; }
 
 #endif

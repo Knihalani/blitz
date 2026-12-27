@@ -56,6 +56,10 @@ typedef struct {
     ShSnapshot  snaps[SH_SNAP_MAX];
     int         snap_count;
     int         snap_next_id;
+
+    int         py_pid;       /* persistent warm python3 worker pid (0 if not started) */
+    int         py_in_fd;     /* pipe to worker stdin (-1 if closed) */
+    int         py_out_fd;    /* pipe from worker stdout (-1 if closed) */
 } BlitzShell;
 
 void blitz_shell_init(BlitzShell *sh);

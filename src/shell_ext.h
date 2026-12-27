@@ -1229,4 +1229,158 @@ static int accel_jq(int argc, char **argv, bool has_in, const char *in, size_t i
     return 0;
 }
 
+/* =========================================================================
+ * 8. Persistent Warm Python3 Worker (~100x faster `python3 -c "..."`)
+ *    + Content-Addressed External Build/Test Cache (`pytest`/`tsc`/`mypy`)
+ * ========================================================================= */
+static bool sh_read_exact(int fd, void *buf, size_t n) {
+    uint8_t *p = (uint8_t *)buf;
+    while (n > 0) {
+        ssize_t r = read(fd, p, n);
+        if (r <= 0) return false;
+        p += (size_t)r;
+        n -= (size_t)r;
+    }
+    return true;
+}
+
+static void sh_py_worker_stop(BlitzShell *sh) {
+    if (sh->py_in_fd >= 0)  { close(sh->py_in_fd);  sh->py_in_fd = -1; }
+    if (sh->py_out_fd >= 0) { close(sh->py_out_fd); sh->py_out_fd = -1; }
+    if (sh->py_pid > 0) {
+        int st = 0;
+        waitpid((pid_t)sh->py_pid, &st, WNOHANG);
+        sh->py_pid = 0;
+    }
+}
+
+static bool sh_py_worker_start(BlitzShell *sh) {
+    if (sh->py_pid > 0 && sh->py_in_fd >= 0 && sh->py_out_fd >= 0) return true;
+    int to_py[2], from_py[2];
+    if (pipe(to_py) != 0) return false;
+    if (pipe(from_py) != 0) { close(to_py[0]); close(to_py[1]); return false; }
+
+    static const char *worker_code =
+        "import io,os,struct,sys,traceback\n"
+        "rb=sys.stdin.buffer; wb=sys.stdout.buffer\n"
+        "while True:\n"
+        " hdr=rb.read(8)\n"
+        " if len(hdr)<8: break\n"
+        " cl,kl=struct.unpack('<II',hdr)\n"
+        " cwd=rb.read(cl).decode('utf-8','replace')\n"
+        " code=rb.read(kl).decode('utf-8','replace')\n"
+        " out=io.StringIO(); rc=0\n"
+        " old_o,old_e=sys.stdout,sys.stderr\n"
+        " sys.stdout=out; sys.stderr=out\n"
+        " try:\n"
+        "  os.chdir(cwd)\n"
+        "  exec(compile(code,'<blitz-py>','exec'),{'__name__':'__main__'})\n"
+        " except SystemExit as e:\n"
+        "  rc=e.code if isinstance(e.code,int) else (0 if e.code is None else 1)\n"
+        " except Exception:\n"
+        "  traceback.print_exc(); rc=1\n"
+        " finally:\n"
+        "  sys.stdout=old_o; sys.stderr=old_e\n"
+        " b=out.getvalue().encode('utf-8','replace')\n"
+        " wb.write(struct.pack('<iI',rc,len(b))); wb.write(b); wb.flush()\n";
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(to_py[0]); close(to_py[1]); close(from_py[0]); close(from_py[1]);
+        return false;
+    }
+    if (pid == 0) {
+        dup2(to_py[0], 0);
+        dup2(from_py[1], 1);
+        close(to_py[0]); close(to_py[1]); close(from_py[0]); close(from_py[1]);
+        execlp("python3", "python3", "-u", "-c", worker_code, (char *)NULL);
+        _exit(127);
+    }
+    close(to_py[0]);
+    close(from_py[1]);
+    sh->py_pid = (int)pid;
+    sh->py_in_fd = to_py[1];
+    sh->py_out_fd = from_py[0];
+    return true;
+}
+
+static int sh_try_warm_python(BlitzShell *sh, int argc, char **argv, ShBuf *out) {
+    if (!sh->accel_unix || argc != 3) return -1;
+    if (strcmp(argv[0], "python3") != 0 && strcmp(argv[0], "python") != 0) return -1;
+    if (strcmp(argv[1], "-c") != 0) return -1;
+    const char *env_wp = getenv("BLITZ_WARM_PY");
+    if (env_wp && env_wp[0] == '0') return -1;
+    const char *code = argv[2];
+    /* Skip worker if snippet uses os._exit, fork, or reads stdin directly */
+    if (strstr(code, "os._exit") || strstr(code, "os.fork") || strstr(code, "sys.stdin") || strstr(code, "input(")) {
+        return -1;
+    }
+    if (!sh_py_worker_start(sh)) return -1;
+    char cwd[1024];
+    if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, ".");
+    uint32_t hdr[2] = { (uint32_t)strlen(cwd), (uint32_t)strlen(code) };
+    if (!write_all(sh->py_in_fd, (const char *)hdr, 8) ||
+        !write_all(sh->py_in_fd, cwd, hdr[0]) ||
+        !write_all(sh->py_in_fd, code, hdr[1])) {
+        sh_py_worker_stop(sh);
+        return -1;
+    }
+    int32_t rc = 0;
+    uint32_t olen = 0;
+    uint8_t rhdr[8];
+    if (!sh_read_exact(sh->py_out_fd, rhdr, 8)) {
+        sh_py_worker_stop(sh);
+        return -1;
+    }
+    memcpy(&rc, rhdr, 4);
+    memcpy(&olen, rhdr + 4, 4);
+    if (olen > 16U * 1024U * 1024U) {
+        sh_py_worker_stop(sh);
+        return -1;
+    }
+    if (olen > 0) {
+        char *rb = (char *)malloc(olen);
+        if (!rb || !sh_read_exact(sh->py_out_fd, rb, olen)) {
+            free(rb);
+            sh_py_worker_stop(sh);
+            return -1;
+        }
+        shbuf_push(out, rb, olen);
+        free(rb);
+    }
+    return (int)rc;
+}
+
+static bool sh_is_cacheable_ext_tool(const char *cmd) {
+    return strcmp(cmd, "pytest") == 0 || strcmp(cmd, "tsc") == 0 ||
+           strcmp(cmd, "mypy") == 0   || strcmp(cmd, "ruff") == 0 ||
+           strcmp(cmd, "eslint") == 0 || strcmp(cmd, "flake8") == 0;
+}
+
+static uint64_t sh_tree_fingerprint(const char *dir, int depth) {
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    struct dirent *ent;
+    int count = 0;
+    while ((ent = readdir(d)) != NULL && count < 512) {
+        if (ent->d_name[0] == '.') continue;
+        if (strcmp(ent->d_name, "node_modules") == 0 || strcmp(ent->d_name, "__pycache__") == 0 ||
+            strcmp(ent->d_name, "target") == 0 || strcmp(ent->d_name, "dist") == 0) continue;
+        char path[PATH_MAX];
+        snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+        struct stat st;
+        if (lstat(path, &st) != 0) continue;
+        h ^= blitz_hash64(ent->d_name, strlen(ent->d_name));
+        h ^= ((uint64_t)st.st_mtime << 16) ^ (uint64_t)st.st_size;
+        h *= 0x100000001b3ULL;
+        count++;
+        if (depth > 0 && S_ISDIR(st.st_mode)) {
+            h ^= sh_tree_fingerprint(path, depth - 1);
+        }
+    }
+    closedir(d);
+    return h;
+}
+
 #endif /* BLITZ_SHELL_EXT_H */
