@@ -251,7 +251,7 @@ typedef struct {
 
 /* Delta overlay for instant (<30us) real-time file edits without rebuilding base index */
 #define DELTA_MAX_FILES 256
-#define DELTA_ARENA_CAP (8 * 1024 * 1024) /* 8 MB delta arena */
+#define DELTA_ARENA_CAP (1024 * 1024) /* 1 MB sparse delta arena (8x leaner /dev/shm!) */
 #define DELTA_PATH_CAP  (64 * 1024)
 
 typedef struct {

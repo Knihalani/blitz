@@ -6,11 +6,15 @@ CFLAGS := -O3 -march=native -mtune=native -flto=auto -fno-plt -fomit-frame-point
 LDFLAGS := -O3 -march=native -flto=auto -Wl,--gc-sections -pthread
 
 SRCS := src/jit.c src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c src/ffi.c
-HDRS := src/blitz.h src/simd.h src/struct_idx.h src/roaring.h src/lz4_mini.h src/iouring_mini.h src/shm_bus.h src/blitz_abi.h src/vfs_watch.h src/fm_index.h src/nfa_simd.h src/git_native.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
+HDRS := src/blitz.h src/simd.h src/struct_idx.h src/roaring.h src/lz4_mini.h src/iouring_mini.h src/shm_bus.h src/blitz_abi.h src/vfs_watch.h src/fm_index.h src/nfa_simd.h src/git_native.h src/sqlite_native.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
 
 CMDS := q f v o k n u b z w g j t e
 
-.PHONY: all clean install test bench pgo
+.PHONY: all clean install test bench pgo portable
+
+portable: bin $(SRCS) src/main.c $(HDRS)
+	$(CC) -O3 -march=x86-64-v2 -flto=auto -fno-plt -fomit-frame-pointer -fvisibility=hidden -ffunction-sections -fdata-sections -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -std=gnu11 -D_GNU_SOURCE -pthread $(SRCS) src/main.c -o bin/blitz-portable -O3 -march=x86-64-v2 -flto=auto -Wl,--gc-sections -pthread
+	strip -s bin/blitz-portable
 
 pgo:
 	rm -rf /tmp/blitz-pgo bin && mkdir -p /tmp/blitz-pgo bin

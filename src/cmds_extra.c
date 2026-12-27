@@ -3,6 +3,7 @@
 #include "simd.h"
 #include "struct_idx.h"
 #include "jit.h"
+#include "sqlite_native.h"
 #include "index.h"
 #include "regex.h"
 #include "symbols.h"
@@ -1317,6 +1318,7 @@ int cmd_j(int argc, char **argv) {
         const char *a = argv[i];
         if (strcmp(a, "--join") == 0 && i + 1 < argc) { join_key = argv[++i]; continue; }
         if (strcmp(a, "--date") == 0 && i + 1 < argc) { date_col = argv[++i]; continue; }
+        if (strcmp(a, "--table") == 0 && i + 1 < argc) { i++; continue; }
         if (strcmp(a, "--from") == 0 && i + 1 < argc) { date_from = argv[++i]; continue; }
         if (strcmp(a, "--to") == 0 && i + 1 < argc) { date_to = argv[++i]; continue; }
         if (a[0] == '-' && a[1] == 'd') max_depth = atoi(a[2] ? &a[2] : (i + 1 < argc ? argv[++i] : "2"));
@@ -1407,7 +1409,10 @@ int cmd_j(int argc, char **argv) {
         uint32_t page_sz = ((uint32_t)hdr100[16] << 8) | hdr100[17];
         if (page_sz == 1) page_sz = 65536;
         uint32_t pages = ((uint32_t)hdr100[28] << 24) | ((uint32_t)hdr100[29] << 16) | ((uint32_t)hdr100[30] << 8) | hdr100[31];
-        close(fd);
+        const char *sq_table = NULL;
+        for (int i = 1; i + 1 < argc; i++) {
+            if (strcmp(argv[i], "--table") == 0) { sq_table = argv[i + 1]; break; }
+        }
         OutBuf ob; out_init(&ob, 1);
         out_str(&ob, "# sqlite3 (read-only) "); out_str(&ob, fpath);
         out_str(&ob, " bytes="); out_u64(&ob, sz);
@@ -1415,6 +1420,8 @@ int cmd_j(int argc, char **argv) {
         out_str(&ob, " pages="); out_u64(&ob, pages);
         out_str(&ob, " journal="); out_str(&ob, hdr100[18] == 2 ? "WAL" : "rollback");
         out_char(&ob, '\n');
+        blitz_sqlite_inspect(fd, hdr100, sq_table, &ob);
+        close(fd);
         out_flush(&ob);
         return 0;
     }
@@ -2211,28 +2218,79 @@ int cmd_e(int argc, char **argv) {
         save_undo_snapshot(fpath);
 
         int winner = -1;
-        for (int k = 0; k < n_multi; k++) {
-            const char *arrow = strstr(multi_specs[k], "=>");
-            if (!arrow) continue;
-            size_t ol = (size_t)(arrow - multi_specs[k]);
-            const char *ns = arrow + 2;
-            size_t nl = strlen(ns);
-            const uint8_t *hit = simd_memmem((const uint8_t *)orig, got, (const uint8_t *)multi_specs[k], ol);
-            if (!hit) continue;
-            size_t pos = (size_t)(hit - (const uint8_t *)orig);
-            size_t nsz = got - ol + nl;
-            char *cand = (char *)malloc(nsz + 1);
-            memcpy(cand, orig, pos);
-            memcpy(cand + pos, ns, nl);
-            memcpy(cand + pos + nl, orig + pos + ol, got - pos - ol);
-            if (atomic_write_file(fpath, cand, nsz, st.st_mode & 07777)) {
-                int tr = system(test_cmd);
-                if (tr == 0) { winner = k; free(cand); break; }
+        /* Wave 2.3: True parallel fork() CoW workspace execution when test_cmd uses {FILE} */
+        if (strstr(test_cmd, "{FILE}") != NULL && n_multi <= 16) {
+            pid_t pids[16] = {0};
+            char tfiles[16][PATH_MAX];
+            char *cands[16] = {0};
+            size_t cszs[16] = {0};
+            for (int k = 0; k < n_multi; k++) {
+                tfiles[k][0] = '\0';
+                const char *arrow = strstr(multi_specs[k], "=>");
+                if (!arrow) continue;
+                size_t ol = (size_t)(arrow - multi_specs[k]);
+                const char *ns = arrow + 2;
+                size_t nl = strlen(ns);
+                const uint8_t *hit = simd_memmem((const uint8_t *)orig, got, (const uint8_t *)multi_specs[k], ol);
+                if (!hit) continue;
+                size_t pos = (size_t)(hit - (const uint8_t *)orig);
+                size_t nsz = got - ol + nl;
+                cands[k] = (char *)malloc(nsz + 1);
+                memcpy(cands[k], orig, pos);
+                memcpy(cands[k] + pos, ns, nl);
+                memcpy(cands[k] + pos + nl, orig + pos + ol, got - pos - ol);
+                cszs[k] = nsz;
+                snprintf(tfiles[k], sizeof(tfiles[k]), "/tmp/blitz-beam-%d-%d", (int)getpid(), k);
+                if (!atomic_write_file(tfiles[k], cands[k], nsz, st.st_mode & 07777)) continue;
+                /* Substitute {FILE} -> tfiles[k] */
+                char cmdbuf[2048];
+                const char *ph = strstr(test_cmd, "{FILE}");
+                size_t pre = (size_t)(ph - test_cmd);
+                snprintf(cmdbuf, sizeof(cmdbuf), "%.*s%s%s", (int)pre, test_cmd, tfiles[k], ph + 6);
+                pid_t pid = fork();
+                if (pid == 0) {
+                    int dn = open("/dev/null", O_WRONLY);
+                    if (dn >= 0) { dup2(dn, 1); dup2(dn, 2); close(dn); }
+                    execl("/bin/sh", "sh", "-c", cmdbuf, (char *)NULL);
+                    _exit(127);
+                }
+                pids[k] = pid;
             }
-            free(cand);
-        }
-        if (winner < 0) {
-            atomic_write_file(fpath, orig, got, st.st_mode & 07777);
+            for (int k = 0; k < n_multi; k++) {
+                if (pids[k] > 0) {
+                    int wst = 0;
+                    waitpid(pids[k], &wst, 0);
+                    if (winner < 0 && WIFEXITED(wst) && WEXITSTATUS(wst) == 0) winner = k;
+                }
+                if (tfiles[k][0]) unlink(tfiles[k]);
+            }
+            if (winner >= 0 && cands[winner])
+                (void)atomic_write_file(fpath, cands[winner], cszs[winner], st.st_mode & 07777);
+            for (int k = 0; k < n_multi; k++) free(cands[k]);
+        } else {
+            for (int k = 0; k < n_multi; k++) {
+                const char *arrow = strstr(multi_specs[k], "=>");
+                if (!arrow) continue;
+                size_t ol = (size_t)(arrow - multi_specs[k]);
+                const char *ns = arrow + 2;
+                size_t nl = strlen(ns);
+                const uint8_t *hit = simd_memmem((const uint8_t *)orig, got, (const uint8_t *)multi_specs[k], ol);
+                if (!hit) continue;
+                size_t pos = (size_t)(hit - (const uint8_t *)orig);
+                size_t nsz = got - ol + nl;
+                char *cand = (char *)malloc(nsz + 1);
+                memcpy(cand, orig, pos);
+                memcpy(cand + pos, ns, nl);
+                memcpy(cand + pos + nl, orig + pos + ol, got - pos - ol);
+                if (atomic_write_file(fpath, cand, nsz, st.st_mode & 07777)) {
+                    int tr = system(test_cmd);
+                    if (tr == 0) { winner = k; free(cand); break; }
+                }
+                free(cand);
+            }
+            if (winner < 0) {
+                atomic_write_file(fpath, orig, got, st.st_mode & 07777);
+            }
         }
         free(orig);
         OutBuf ob; out_init(&ob, 1);
@@ -2389,7 +2447,30 @@ int cmd_e(int argc, char **argv) {
                 size_t pos = (size_t)(h - (const uint8_t *)buf);
                 bool lok = (pos == 0) || !is_word_char((uint8_t)buf[pos - 1]);
                 bool rok = (pos + ol >= (size_t)got) || !is_word_char((uint8_t)buf[pos + ol]);
+                /* Wave 2.4: String/comment-safe AST guard — never rename inside "..." / '...' / // / block comments */
+                bool in_str_or_cmt = false;
                 if (lok && rok) {
+                    int st_lex = 0; /* 0=code, 1=dquote, 2=squote, 3=line_cmt, 4=blk_cmt */
+                    for (size_t si = 0; si < pos; si++) {
+                        char c = buf[si], cn = (si + 1 < pos) ? buf[si + 1] : 0;
+                        if (st_lex == 0) {
+                            if (c == '"') st_lex = 1;
+                            else if (c == '\'') st_lex = 2;
+                            else if (c == '/' && cn == '/') { st_lex = 3; si++; }
+                            else if (c == '/' && cn == '*') { st_lex = 4; si++; }
+                        } else if (st_lex == 1) {
+                            if (c == '\\') si++; else if (c == '"') st_lex = 0;
+                        } else if (st_lex == 2) {
+                            if (c == '\\') si++; else if (c == '\'') st_lex = 0;
+                        } else if (st_lex == 3) {
+                            if (c == '\n') st_lex = 0;
+                        } else if (st_lex == 4) {
+                            if (c == '*' && cn == '/') { st_lex = 0; si++; }
+                        }
+                    }
+                    in_str_or_cmt = (st_lex != 0);
+                }
+                if (lok && rok && !in_str_or_cmt) {
                     size_t pre = pos - p;
                     if (o + pre + nl + 16 >= ocap) { ocap = (o + pre + nl + 16) * 2; out = (char *)realloc(out, ocap); }
                     memcpy(out + o, buf + p, pre); o += pre;

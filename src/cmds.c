@@ -3668,6 +3668,57 @@ static int cmd_z(int argc, char **argv) {
         return 0;
     }
 
+    /* Wave 2.2: `z --gc` — reap orphaned /dev/shm/blitz-* index/delta files for deleted repos */
+    if (argc >= 2 && strcmp(argv[1], "--gc") == 0) {
+        const char *dirs[] = { "/dev/shm", "/tmp" };
+        uint64_t freed_bytes = 0; int removed = 0;
+        for (int di = 0; di < 2; di++) {
+            DIR *d = opendir(dirs[di]);
+            if (!d) continue;
+            struct dirent *de;
+            while ((de = readdir(d)) != NULL) {
+                if (strncmp(de->d_name, "blitz-", 6) != 0) continue;
+                size_t nl = strlen(de->d_name);
+                if (nl <= 4 || strcmp(de->d_name + nl - 4, ".idx") != 0) continue;
+                char fp[PATH_MAX];
+                snprintf(fp, sizeof(fp), "%s/%s", dirs[di], de->d_name);
+                int fd = open(fp, O_RDONLY);
+                if (fd < 0) continue;
+                BlitzHeader h;
+                ssize_t nr = read(fd, &h, sizeof(h));
+                struct stat st; fstat(fd, &st);
+                close(fd);
+                bool dead = (nr != (ssize_t)sizeof(h) || h.magic != BLITZ_MAGIC);
+                if (!dead && h.root_len > 0 && h.root_len < PATH_MAX) {
+                    char rpath[PATH_MAX];
+                    int rfd = open(fp, O_RDONLY);
+                    if (rfd >= 0) {
+                        ssize_t rn = pread(rfd, rpath, h.root_len, (off_t)h.off_root);
+                        close(rfd);
+                        if (rn == (ssize_t)h.root_len) {
+                            rpath[h.root_len] = '\0';
+                            struct stat rst;
+                            if (stat(rpath, &rst) != 0) dead = true;
+                        }
+                    }
+                }
+                if (dead) {
+                    if (unlink(fp) == 0) { freed_bytes += (uint64_t)st.st_size; removed++; }
+                    char dfp[PATH_MAX];
+                    snprintf(dfp, sizeof(dfp), "%s/%.*s.delta", dirs[di], (int)(nl - 4), de->d_name);
+                    struct stat dst;
+                    if (stat(dfp, &dst) == 0 && unlink(dfp) == 0) { freed_bytes += (uint64_t)dst.st_size; removed++; }
+                }
+            }
+            closedir(d);
+        }
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# blitz-gc removed="); out_u64(&ob, (uint64_t)removed);
+        out_str(&ob, " freed_mb="); out_u64(&ob, freed_bytes / (1024 * 1024));
+        out_char(&ob, '\n');
+        out_flush(&ob);
+        return 0;
+    }
     /* Breakthrough 7: One-Shot Semantic Context Compiler (`z --pack "query" [-T 1200]`) */
     if (pack_query) {
         OutBuf ob; out_init(&ob, 1);

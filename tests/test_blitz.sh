@@ -711,6 +711,44 @@ if echo "$PACKOUT" | grep -q "AKIA1111222233334444" && echo "$PACKOUT" | grep -q
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 10: zero-dep .pack scanner ($PACKOUT)"
 fi
+# 42. Wave 2.2: z --gc dead /dev/shm index reaper
+if ./bin/blitz z --gc | grep -q "# blitz-gc removed="; then
+    PASS=$((PASS + 1)); echo "  [PASS] Wave 2.2: z --gc /dev/shm index reaper"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Wave 2.2: z --gc /dev/shm index reaper"
+fi
+# 43. Wave 2.3: True parallel fork() CoW workspace e --beam ({FILE})
+printf 'x = 1\n' > "$COLD_DIR/pbeam.py"
+PB_OUT=$(./bin/blitz e --beam -t "python3 -c \"assert '77' in open('{FILE}').read()\"" "$COLD_DIR/pbeam.py" "x = 1=>x = 5" "x = 1=>x = 77" "x = 1=>x = 99")
+if echo "$PB_OUT" | grep -q "BEAM WIN #2" && grep -q "x = 77" "$COLD_DIR/pbeam.py"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Wave 2.3: parallel fork() CoW e --beam ({FILE})"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Wave 2.3: parallel fork() CoW e --beam"
+fi
+# 44. Wave 2.4: String/comment-safe e --rename (never renames inside strings/comments!)
+mkdir -p "$COLD_DIR/astren"
+(cd "$COLD_DIR/astren" && git init -q && printf 'int foo = 1; // foo comment\nconst char *s = "foo string";\nint y = foo + 2;\n' > a.c && \
+ /home/ubuntu/repos/blitz/bin/blitz e --rename foo bar >/dev/null)
+if grep -q 'int bar = 1; // foo comment' "$COLD_DIR/astren/a.c" && grep -q '"foo string"' "$COLD_DIR/astren/a.c" && grep -q 'int y = bar + 2;' "$COLD_DIR/astren/a.c"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Wave 2.4: string/comment-safe e --rename"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Wave 2.4: string/comment-safe e --rename"
+fi
+# 45. Wave 2.5: Zero-dep read-only SQLite3 B-Tree table & row reader (j --table)
+python3 -c "import sqlite3; c=sqlite3.connect('$COLD_DIR/test.db'); c.execute('CREATE TABLE users(id INT, name TEXT, score REAL)'); c.execute(\"INSERT INTO users VALUES(1,'alice',9.5),(2,'bob',8.0)\"); c.commit(); c.close()"
+SQ_SCH=$(./bin/blitz j "$COLD_DIR/test.db")
+SQ_ROW=$(./bin/blitz j --table users "$COLD_DIR/test.db")
+if echo "$SQ_SCH" | grep -q "table users root=" && echo "$SQ_ROW" | grep -q "alice" && echo "$SQ_ROW" | grep -q "bob"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Wave 2.5: zero-dep read-only SQLite3 B-Tree table/row reader (j --table)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Wave 2.5: zero-dep SQLite3 B-Tree reader ($SQ_SCH | $SQ_ROW)"
+fi
+# 46. Wave 2.6: Zero-dep Python FFI SDK (sdk/blitz.py)
+if python3 sdk/blitz.py q -c FIONREAD | grep -q "f$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Wave 2.6: Python FFI SDK (sdk/blitz.py)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Wave 2.6: Python FFI SDK"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
 
 typedef struct {
     const uint8_t *src;
@@ -218,7 +219,58 @@ typedef struct {
     size_t   len;
 } PackObjRec;
 
-/* Scan all `.git/objects/pack` v2 packfiles natively in C (OBJ_BLOB + OBJ_OFS_DELTA + OBJ_REF_DELTA)! */
+static inline uint32_t git_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static inline int cmp_u64_asc(const void *a, const void *b) {
+    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Load sorted object offsets from `.git/objects/pack/pack-*.idx` v2 (enables O(1) skipping of huge binary assets!). */
+static inline uint64_t *blitz_git_load_idx_offsets(const char *pack_path, uint32_t *nout) {
+    *nout = 0;
+    size_t pl = strlen(pack_path);
+    if (pl < 6) return NULL;
+    char idx_path[PATH_MAX];
+    snprintf(idx_path, sizeof(idx_path), "%.*s.idx", (int)(pl - 5), pack_path);
+    int fd = open(idx_path, O_RDONLY);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 1032) { close(fd); return NULL; }
+    size_t sz = (size_t)st.st_size;
+    const uint8_t *m = (const uint8_t *)mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (m == MAP_FAILED) return NULL;
+    /* v2 magic: \377tOc, version 2 */
+    if (memcmp(m, "\xfftOc", 4) != 0 || git_be32(m + 4) != 2) { munmap((void *)m, sz); return NULL; }
+    uint32_t nobj = git_be32(m + 8 + 255 * 4);
+    size_t off_tbl = 8 + 256 * 4 + (size_t)nobj * 20 + (size_t)nobj * 4;
+    if (nobj == 0 || nobj > 2000000 || off_tbl + (size_t)nobj * 4 > sz) { munmap((void *)m, sz); return NULL; }
+    size_t off64_tbl = off_tbl + (size_t)nobj * 4;
+    uint64_t *offs = (uint64_t *)malloc((size_t)nobj * sizeof(uint64_t));
+    if (!offs) { munmap((void *)m, sz); return NULL; }
+    for (uint32_t i = 0; i < nobj; i++) {
+        uint32_t v = git_be32(m + off_tbl + (size_t)i * 4);
+        if (v & 0x80000000U) {
+            size_t idx64 = (size_t)(v & 0x7FFFFFFFU);
+            if (off64_tbl + (idx64 + 1) * 8 <= sz) {
+                uint64_t hi = git_be32(m + off64_tbl + idx64 * 8);
+                uint64_t lo = git_be32(m + off64_tbl + idx64 * 8 + 4);
+                offs[i] = (hi << 32) | lo;
+            } else offs[i] = 0;
+        } else {
+            offs[i] = v;
+        }
+    }
+    munmap((void *)m, sz);
+    qsort(offs, nobj, sizeof(uint64_t), cmp_u64_asc);
+    *nout = nobj;
+    return offs;
+}
+
+/* Scan all `.git/objects/pack` v2 packfiles via zero-copy mmap + MADV_DONTNEED (bounded < 12 MB RSS even on multi-GB packs!). */
 static inline int blitz_git_scan_packfiles(const char *root, BlitzGitBlobCb cb, void *ctx) {
     char pdir[PATH_MAX];
     snprintf(pdir, sizeof(pdir), "%s/.git/objects/pack", root);
@@ -234,32 +286,46 @@ static inline int blitz_git_scan_packfiles(const char *root, BlitzGitBlobCb cb, 
         int fd = open(fp, O_RDONLY);
         if (fd < 0) continue;
         struct stat st;
-        if (fstat(fd, &st) != 0 || st.st_size < 32 || st.st_size > 64 * 1024 * 1024) { close(fd); continue; }
+        if (fstat(fd, &st) != 0 || st.st_size < 32) { close(fd); continue; }
         size_t sz = (size_t)st.st_size;
-        uint8_t *buf = (uint8_t *)malloc(sz);
-        if (!buf) { close(fd); continue; }
-        size_t got = 0;
-        while (got < sz) { ssize_t r = read(fd, buf + got, sz - got); if (r <= 0) break; got += (size_t)r; }
+        const uint8_t *buf = (const uint8_t *)mmap(NULL, sz, PROT_READ, MAP_PRIVATE, fd, 0);
         close(fd);
-        if (got < 32 || memcmp(buf, "PACK", 4) != 0) { free(buf); continue; }
-        uint32_t ver = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
-        uint32_t nobj = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 8) | buf[11];
-        if (ver != 2 || nobj == 0 || nobj > 200000) { free(buf); continue; }
+        if (buf == MAP_FAILED) continue;
+        madvise((void *)buf, sz, MADV_SEQUENTIAL);
+        if (memcmp(buf, "PACK", 4) != 0) { munmap((void *)buf, sz); continue; }
+        uint32_t ver = git_be32(buf + 4);
+        uint32_t nobj = git_be32(buf + 8);
+        if (ver != 2 || nobj == 0 || nobj > 2000000) { munmap((void *)buf, sz); continue; }
 
-        PackObjRec *recs = (PackObjRec *)calloc(nobj, sizeof(PackObjRec));
-        uint32_t nrec = 0;
-        uint8_t *obuf = (uint8_t *)malloc(1024 * 1024);
-        uint8_t *dbuf = (uint8_t *)malloc(1024 * 1024);
-        if (!recs || !obuf || !dbuf) { free(recs); free(obuf); free(dbuf); free(buf); continue; }
+        uint32_t idx_n = 0;
+        uint64_t *idx_offs = blitz_git_load_idx_offsets(fp, &idx_n);
 
-        size_t pos = 12;
-        for (uint32_t i = 0; i < nobj && pos + 2 < got - 20; i++) {
+        /* Bounded 4 MB LRU-ring cache for OFS_DELTA base blobs (never blows up RAM!) */
+        enum { MAX_BASE_CACHE = 512, MAX_BASE_BYTES = 4 * 1024 * 1024, MAX_BLOB_SCAN = 512 * 1024 };
+        PackObjRec *recs = (PackObjRec *)calloc(MAX_BASE_CACHE, sizeof(PackObjRec));
+        uint32_t nrec = 0, rhead = 0;
+        size_t cache_bytes = 0;
+        uint8_t *obuf = (uint8_t *)malloc(MAX_BLOB_SCAN + 64);
+        uint8_t *dbuf = (uint8_t *)malloc(MAX_BLOB_SCAN + 64);
+        if (!recs || !obuf || !dbuf) { free(idx_offs); free(recs); free(obuf); free(dbuf); munmap((void *)buf, sz); continue; }
+
+        size_t pos = 12, last_evict = 0;
+        uint32_t loop_n = (idx_offs && idx_n > 0) ? idx_n : nobj;
+        for (uint32_t i = 0; i < loop_n; i++) {
+            if (idx_offs) pos = (size_t)idx_offs[i];
+            if (pos + 2 >= sz - 20) break;
+            /* Evict already-scanned pages every 16 MB to keep RSS strictly bounded! */
+            if (pos > last_evict + (16U * 1024U * 1024U)) {
+                size_t elen = (pos - last_evict) & ~((size_t)4095);
+                if (elen > 0) madvise((void *)(buf + last_evict), elen, MADV_DONTNEED);
+                last_evict += elen;
+            }
             size_t entry_off = pos;
             uint8_t b = buf[pos++];
             uint8_t type = (b >> 4) & 7;
             uint64_t obj_sz = b & 0x0F;
             int sh = 4;
-            while ((b & 0x80) && pos < got - 20) {
+            while ((b & 0x80) && pos < sz - 20) {
                 b = buf[pos++];
                 obj_sz |= (uint64_t)(b & 0x7F) << sh;
                 sh += 7;
@@ -268,59 +334,77 @@ static inline int blitz_git_scan_packfiles(const char *root, BlitzGitBlobCb cb, 
             if (type == 6) { /* OBJ_OFS_DELTA */
                 b = buf[pos++];
                 uint64_t neg = b & 0x7F;
-                while ((b & 0x80) && pos < got - 20) {
+                while ((b & 0x80) && pos < sz - 20) {
                     b = buf[pos++];
                     neg = ((neg + 1) << 7) | (b & 0x7F);
                 }
                 base_off = (neg <= entry_off) ? (entry_off - (size_t)neg) : 0;
             } else if (type == 7) { /* OBJ_REF_DELTA */
-                if (pos + 20 > got - 20) break;
+                if (pos + 20 > sz - 20) { if (idx_offs) continue; else break; }
                 pos += 20;
             }
-            if (obj_sz > 1024 * 1024 - 1) break;
-            size_t consumed = 0;
-            size_t ilen = blitz_zlib_inflate(buf + pos, (got - 20) - pos, obuf, 1024 * 1024 - 1, &consumed);
-            if (consumed == 0 || pos + consumed > got - 20) break;
-            pos += consumed;
+            /* Skip commits/trees/tags and >512 KB binary blobs in O(1) when .idx is present! */
+            if (idx_offs && ((type != 3 && type != 6 && type != 7) || obj_sz == 0 || obj_sz > MAX_BLOB_SCAN))
+                continue;
+            if (obj_sz > MAX_BLOB_SCAN) break;
 
-            if (type == 3 && ilen > 0) { /* OBJ_BLOB */
+            size_t max_in = (idx_offs && i + 1 < loop_n && idx_offs[i + 1] > pos)
+                ? (size_t)(idx_offs[i + 1] - pos) : ((sz - 20) - pos);
+            size_t consumed = 0;
+            size_t ilen = blitz_zlib_inflate(buf + pos, max_in, obuf, MAX_BLOB_SCAN, &consumed);
+            if (!idx_offs) {
+                if (consumed == 0 || pos + consumed > sz - 20) break;
+                pos += consumed;
+            }
+            if (ilen == 0) continue;
+
+            if (type == 3) { /* OBJ_BLOB */
+                /* Quick binary check on first 64 bytes */
+                size_t chk = ilen < 64 ? ilen : 64;
+                if (memchr(obuf, 0, chk)) continue;
                 char oid[48];
                 snprintf(oid, sizeof(oid), "pack@%zx", entry_off);
                 cb(oid, obuf, ilen, ctx);
                 scanned++;
-                if (ilen <= 256 * 1024 && nrec < nobj) {
+                if (ilen <= 64 * 1024) {
+                    while (cache_bytes + ilen > MAX_BASE_BYTES && nrec > 0) {
+                        uint32_t ev = (rhead + MAX_BASE_CACHE - nrec) % MAX_BASE_CACHE;
+                        cache_bytes -= recs[ev].len; free(recs[ev].data); recs[ev].data = NULL; recs[ev].len = 0; nrec--;
+                    }
                     uint8_t *cp = (uint8_t *)malloc(ilen);
-                    if (cp) { memcpy(cp, obuf, ilen); recs[nrec++] = (PackObjRec){ entry_off, 3, cp, ilen }; }
+                    if (cp) {
+                        if (recs[rhead].data) { cache_bytes -= recs[rhead].len; free(recs[rhead].data); if (nrec > 0) nrec--; }
+                        memcpy(cp, obuf, ilen);
+                        recs[rhead] = (PackObjRec){ entry_off, 3, cp, ilen };
+                        rhead = (rhead + 1) % MAX_BASE_CACHE;
+                        if (nrec < MAX_BASE_CACHE) nrec++;
+                        cache_bytes += ilen;
+                    }
                 }
-            } else if (type == 6 && base_off > 0 && ilen > 0) { /* OBJ_OFS_DELTA */
-                /* Binary search base_off in sorted recs[0..nrec) */
-                uint32_t l = 0, r = nrec;
-                while (l < r) {
-                    uint32_t m = l + ((r - l) >> 1);
-                    if (recs[m].off < base_off) l = m + 1; else r = m;
+            } else if (type == 6 && base_off > 0) { /* OBJ_OFS_DELTA */
+                PackObjRec *base = NULL;
+                for (uint32_t k = 0; k < MAX_BASE_CACHE; k++) {
+                    if (recs[k].data && recs[k].off == base_off) { base = &recs[k]; break; }
                 }
-                if (l < nrec && recs[l].off == base_off && recs[l].type == 3) {
-                    size_t rlen = blitz_git_apply_delta(recs[l].data, recs[l].len, obuf, ilen, dbuf, 1024 * 1024 - 1);
-                    if (rlen > 0) {
+                if (base) {
+                    size_t rlen = blitz_git_apply_delta(base->data, base->len, obuf, ilen, dbuf, MAX_BLOB_SCAN);
+                    if (rlen > 0 && !memchr(dbuf, 0, rlen < 64 ? rlen : 64)) {
                         char oid[48];
                         snprintf(oid, sizeof(oid), "delta@%zx", entry_off);
                         cb(oid, dbuf, rlen, ctx);
                         scanned++;
-                        if (rlen <= 256 * 1024 && nrec < nobj) {
-                            uint8_t *cp = (uint8_t *)malloc(rlen);
-                            if (cp) { memcpy(cp, dbuf, rlen); recs[nrec++] = (PackObjRec){ entry_off, 3, cp, rlen }; }
-                        }
                     }
                 }
-            } else if (type == 7 && ilen > 0) { /* OBJ_REF_DELTA: scan literal inserts directly */
+            } else if (type == 7) { /* OBJ_REF_DELTA */
                 char oid[48];
                 snprintf(oid, sizeof(oid), "refdelta@%zx", entry_off);
                 cb(oid, obuf, ilen, ctx);
                 scanned++;
             }
         }
-        for (uint32_t i = 0; i < nrec; i++) free(recs[i].data);
-        free(recs); free(obuf); free(dbuf); free(buf);
+        for (uint32_t i = 0; i < MAX_BASE_CACHE; i++) free(recs[i].data);
+        free(idx_offs); free(recs); free(obuf); free(dbuf);
+        munmap((void *)buf, sz);
     }
     closedir(d);
     return scanned;

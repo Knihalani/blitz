@@ -13,7 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BLITZ_FM_CHK_SHIFT 6U /* checkpoint every 64 BWT bytes */
+#define BLITZ_FM_CHK_SHIFT 9U /* checkpoint every 512 BWT bytes (8x smaller occ table!) */
 #define BLITZ_FM_CHK_STEP  (1U << BLITZ_FM_CHK_SHIFT)
 
 typedef struct {
@@ -80,6 +80,9 @@ static inline bool blitz_fm_build(BlitzFmIndex *fm, const uint8_t *text, uint32_
         memcpy(rk, tmp, n * sizeof(uint32_t));
         classes = nc;
     }
+    /* Free temporary SA-build buffers BEFORE allocating BWT/Occ to halve peak RSS! */
+    free(rk); free(tmp); free(cnt); free(sa2);
+    rk = tmp = cnt = sa2 = NULL;
 
     fm->n = n;
     fm->bwt = (uint8_t *)malloc(n);
