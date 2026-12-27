@@ -390,6 +390,7 @@ int cmd_g(int argc, char **argv) {
     bool import_mode = false;
     bool context_slice = false;
     bool dead_mode = false;
+    bool scoped_mode = false;
     const char *slice_spec = NULL;
     const char *sim_file = NULL;
     int max_callers = 30;
@@ -399,11 +400,13 @@ int cmd_g(int argc, char **argv) {
         const char *a = argv[i];
         if (strcmp(a, "--slice") == 0 && i + 1 < argc) { slice_spec = argv[++i]; continue; }
         if (strcmp(a, "--sim") == 0 && i + 1 < argc) { sim_file = argv[++i]; continue; }
+        if (strcmp(a, "--scoped") == 0) { scoped_mode = true; continue; }
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'i') import_mode = true;
                 else if (a[j] == 'c') context_slice = true;
                 else if (a[j] == 'U') dead_mode = true;
+                else if (a[j] == 'S') scoped_mode = true;
                 else if (a[j] == 'm') { max_callers = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "30")); break; }
             }
         } else if (!target) {
@@ -560,11 +563,21 @@ int cmd_g(int argc, char **argv) {
             else r = m;
         }
         int defs = 0;
+        char def_stem[128] = "";
+        uint32_t def_fid = UINT32_MAX;
         for (uint32_t i = l; i < n && idx->syms_by_hash[i].name_hash == sh && defs < 2; i++) {
             const SymEntry *se = &idx->syms_by_hash[i];
             if (blitz_is_tombstoned(idx, se->file_id)) continue;
             const FileEntry *fe = &idx->files[se->file_id];
             const char *fp = idx->paths + fe->path_off;
+            if (defs == 0) {
+                def_fid = se->file_id;
+                const char *bn = strrchr(fp, '/');
+                bn = bn ? bn + 1 : fp;
+                snprintf(def_stem, sizeof(def_stem), "%s", bn);
+                char *dt = strrchr(def_stem, '.');
+                if (dt) *dt = '\0';
+            }
             uint32_t s_ln = se->start_line > 0 ? se->start_line - 1 : 0;
             uint32_t e_ln = se->end_line > s_ln ? se->end_line - 1 : s_ln + 25;
             if (e_ln > s_ln + 35) e_ln = s_ln + 35;
@@ -608,6 +621,12 @@ int cmd_g(int argc, char **argv) {
                 bool is_t = is_test_or_doc_path(fp, fe->path_len);
                 if ((pass == 0 && is_t) || (pass == 1 && !is_t)) continue;
                 const uint8_t *fb = idx->arena + fe->arena_off;
+                /* Upgrade 5: Import-scoped caller disambiguation (`g -c -S Sym`): keep only defining file or files importing def_stem */
+                if (scoped_mode && def_stem[0] && ch->file_id != def_fid) {
+                    size_t sl = strlen(def_stem);
+                    size_t hdr_scan = fe->byte_len < 4096 ? fe->byte_len : 4096;
+                    if (!simd_memmem(fb, hdr_scan, (const uint8_t *)def_stem, sl)) continue;
+                }
                 const uint32_t *fl = idx->lines + fe->line_off;
                 for (uint32_t ln = ch->first_line; ln < ch->first_line + ch->num_lines; ln++) {
                     uint32_t ls = fl[ln], le = fl[ln + 1];
@@ -2112,12 +2131,15 @@ static void save_undo_snapshot(const char *fpath) {
 int cmd_e(int argc, char **argv) {
     bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false, dry_run = false;
     bool snap_mode = false, undo_mode = false, sandbox_mode = false, commit_sb = false, discard_sb = false, rename_mode = false;
+    bool multi_mode = false;
     const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL, *line_range = NULL;
+    const char *multi_specs[32]; int n_multi = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-s") == 0) { sub_mode = true; }
         else if (strcmp(a, "-a") == 0) { sub_mode = true; replace_all = true; }
+        else if (strcmp(a, "-M") == 0) { multi_mode = true; }
         else if (strcmp(a, "-L") == 0 && i + 1 < argc) { line_range = argv[++i]; }
         else if (strcmp(a, "-n") == 0 || strcmp(a, "--dry-run") == 0) { dry_run = true; }
         else if (strcmp(a, "-c") == 0 || strcmp(a, "--check") == 0) { syntax_check = true; }
@@ -2129,12 +2151,75 @@ int cmd_e(int argc, char **argv) {
         else if (strcmp(a, "--commit") == 0) { commit_sb = true; }
         else if (strcmp(a, "--discard") == 0) { discard_sb = true; }
         else if (strcmp(a, "--rename") == 0) { rename_mode = true; }
+        else if (multi_mode) { if (n_multi < 32) multi_specs[n_multi++] = a; }
         else if (rename_mode && !old_s) old_s = a;
         else if (rename_mode && !new_s) new_s = a;
         else if (line_range && !new_s) new_s = a;
         else if (sub_mode && !old_s) old_s = a;
         else if (sub_mode && !new_s) new_s = a;
         else if (!fpath) fpath = a;
+    }
+
+    /* Upgrade 5: Multi-File Atomic Transaction (`e -M file1:old1:new1 file2:old2:new2 ... [-t CMD]`) */
+    if (multi_mode && n_multi > 0) {
+        char mpaths[32][PATH_MAX];
+        char *morig[32] = {0}, *mnew[32] = {0};
+        size_t morig_sz[32] = {0}, mnew_sz[32] = {0};
+        mode_t mmodes[32] = {0};
+        bool all_ok = true;
+        for (int k = 0; k < n_multi; k++) {
+            const char *c1 = strchr(multi_specs[k], ':');
+            const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (!c1 || !c2) { all_ok = false; break; }
+            size_t pl = (size_t)(c1 - multi_specs[k]);
+            if (pl >= PATH_MAX) pl = PATH_MAX - 1;
+            memcpy(mpaths[k], multi_specs[k], pl); mpaths[k][pl] = '\0';
+            size_t ol = (size_t)(c2 - (c1 + 1));
+            const char *os = c1 + 1, *ns = c2 + 1;
+            size_t nl = strlen(ns);
+            int fd = open(mpaths[k], O_RDONLY);
+            if (fd < 0) { all_ok = false; break; }
+            struct stat st;
+            if (fstat(fd, &st) != 0) { close(fd); all_ok = false; break; }
+            mmodes[k] = st.st_mode & 07777;
+            morig_sz[k] = (size_t)st.st_size;
+            morig[k] = (char *)malloc(morig_sz[k] + 1);
+            size_t got = 0;
+            while (got < morig_sz[k]) { ssize_t r = read(fd, morig[k] + got, morig_sz[k] - got); if (r <= 0) break; got += (size_t)r; }
+            close(fd);
+            morig[k][got] = '\0';
+            const uint8_t *hit = simd_memmem((const uint8_t *)morig[k], got, (const uint8_t *)os, ol);
+            if (!hit) { all_ok = false; break; }
+            size_t pos = (size_t)(hit - (const uint8_t *)morig[k]);
+            mnew_sz[k] = got - ol + nl;
+            mnew[k] = (char *)malloc(mnew_sz[k] + 1);
+            memcpy(mnew[k], morig[k], pos);
+            memcpy(mnew[k] + pos, ns, nl);
+            memcpy(mnew[k] + pos + nl, morig[k] + pos + ol, got - pos - ol);
+        }
+        int rc = 1;
+        if (all_ok) {
+            for (int k = 0; k < n_multi; k++) {
+                save_undo_snapshot(mpaths[k]);
+                if (!atomic_write_file(mpaths[k], mnew[k], mnew_sz[k], mmodes[k])) { all_ok = false; break; }
+            }
+            if (all_ok && test_cmd) {
+                int tr = system(test_cmd);
+                if (tr != 0) all_ok = false;
+            }
+            if (!all_ok) {
+                for (int k = 0; k < n_multi; k++) {
+                    if (morig[k]) atomic_write_file(mpaths[k], morig[k], morig_sz[k], mmodes[k]);
+                }
+            } else {
+                rc = 0;
+            }
+        }
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, rc == 0 ? "OK MULTI " : "ROLLED_BACK MULTI ");
+        out_u64(&ob, (uint64_t)n_multi); out_str(&ob, " files\n"); out_flush(&ob);
+        for (int k = 0; k < n_multi; k++) { free(morig[k]); free(mnew[k]); }
+        return rc;
     }
 
     /* Frontier 6: Snapshot / Undo (`e --snap FILE` / `e --undo FILE`) */
