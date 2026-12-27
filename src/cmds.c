@@ -1930,6 +1930,121 @@ static uint32_t seen_check_or_record(uint64_t ph, uint32_t s, uint32_t e, uint64
     return 0;
 }
 
+/* Upgrade 3: Persistent LZ4-compressed @delta snapshots (isolated by BLITZ_SESSION_ID + active z --frame) */
+static void delta_snap_path(char *out, size_t cap, uint64_t ph, uint32_t s, uint32_t e) {
+    const char *sid = getenv("BLITZ_SESSION_ID");
+    char frame_tag[128] = "";
+    char fp[128];
+    snprintf(fp, sizeof(fp), "/dev/shm/blitz-frames-%u.txt", getuid());
+    FILE *ff = fopen(fp, "r");
+    if (ff) {
+        char lb[128];
+        while (fgets(lb, sizeof(lb), ff)) snprintf(frame_tag, sizeof(frame_tag), "%s", lb);
+        fclose(ff);
+    }
+    char key[256];
+    int kl = snprintf(key, sizeof(key), "%s|%s|%llx|%u|%u",
+                      sid ? sid : "default", frame_tag, (unsigned long long)ph, s, e);
+    uint64_t kh = blitz_hash64(key, kl > 0 ? (size_t)kl : 0);
+    snprintf(out, cap, "/dev/shm/blitz-delta-%u-%016llx.lz4", getuid(), (unsigned long long)kh);
+}
+
+static bool delta_try_emit_and_save(OutBuf *ob, const char *fpath, uint64_t ph, uint32_t s, uint32_t e,
+                                    const uint8_t *cur, size_t cur_len) {
+    if (cur_len == 0 || cur_len > 65536) return false;
+    char sp[256];
+    delta_snap_path(sp, sizeof(sp), ph, s, e);
+    bool emitted_delta = false;
+
+    FILE *f = fopen(sp, "rb");
+    if (f) {
+        uint32_t orig_len = 0;
+        if (fread(&orig_len, 4, 1, f) == 1 && orig_len > 0 && orig_len <= 65536) {
+            fseek(f, 0, SEEK_END);
+            long fsz = ftell(f);
+            if (fsz > 4 && fsz <= 131072) {
+                fseek(f, 4, SEEK_SET);
+                size_t clen = (size_t)(fsz - 4);
+                uint8_t *cbuf = (uint8_t *)malloc(clen);
+                uint8_t *old = (uint8_t *)malloc(orig_len + 1);
+                if (cbuf && old && fread(cbuf, 1, clen, f) == clen) {
+                    size_t dl = lz4_mini_decompress(cbuf, clen, old, orig_len);
+                    if (dl == orig_len) {
+                        old[dl] = '\0';
+                        /* Line-by-line minimal diff */
+                        const uint8_t *op = old, *oend = old + dl;
+                        const uint8_t *np = cur, *nend = cur + cur_len;
+                        uint32_t ln = s, adds = 0, dels = 0;
+                        OutBuf dob;
+                        char *dbuf = NULL;
+                        size_t dcap = 4096, dlen = 0;
+                        dbuf = (char *)malloc(dcap);
+                        (void)dob;
+                        while (op < oend || np < nend) {
+                            const uint8_t *onl = op < oend ? (const uint8_t *)memchr(op, '\n', (size_t)(oend - op)) : NULL;
+                            const uint8_t *nnl = np < nend ? (const uint8_t *)memchr(np, '\n', (size_t)(nend - np)) : NULL;
+                            size_t ol = op < oend ? (onl ? (size_t)(onl - op) : (size_t)(oend - op)) : 0;
+                            size_t nl = np < nend ? (nnl ? (size_t)(nnl - np) : (size_t)(nend - np)) : 0;
+                            bool has_o = (op < oend), has_n = (np < nend);
+                            if (!(has_o && has_n && ol == nl && memcmp(op, np, ol) == 0)) {
+                                char tmp[512];
+                                if (has_o) {
+                                    dels++;
+                                    size_t cp = ol < 200 ? ol : 200;
+                                    int n = snprintf(tmp, sizeof(tmp), "-%u:%.*s\n", ln, (int)cp, (const char *)op);
+                                    if (n > 0) {
+                                        if (dlen + (size_t)n >= dcap) { dcap = (dlen + (size_t)n) * 2; dbuf = (char *)realloc(dbuf, dcap); }
+                                        memcpy(dbuf + dlen, tmp, (size_t)n); dlen += (size_t)n;
+                                    }
+                                }
+                                if (has_n) {
+                                    adds++;
+                                    size_t cp = nl < 200 ? nl : 200;
+                                    int n = snprintf(tmp, sizeof(tmp), "+%u:%.*s\n", ln, (int)cp, (const char *)np);
+                                    if (n > 0) {
+                                        if (dlen + (size_t)n >= dcap) { dcap = (dlen + (size_t)n) * 2; dbuf = (char *)realloc(dbuf, dcap); }
+                                        memcpy(dbuf + dlen, tmp, (size_t)n); dlen += (size_t)n;
+                                    }
+                                }
+                            }
+                            if (has_o) op = onl ? onl + 1 : oend;
+                            if (has_n) np = nnl ? nnl + 1 : nend;
+                            ln++;
+                        }
+                        if (dlen > 0 && dlen < cur_len) {
+                            out_str(ob, "@delta "); out_str(ob, fpath); out_char(ob, ':'); out_u64(ob, s);
+                            if (e > s) { out_char(ob, '-'); out_u64(ob, e); }
+                            out_str(ob, " (+"); out_u64(ob, adds); out_str(ob, "/-"); out_u64(ob, dels); out_str(ob, ")\n");
+                            out_bytes(ob, dbuf, dlen);
+                            emitted_delta = true;
+                        }
+                        free(dbuf);
+                    }
+                }
+                free(cbuf); free(old);
+            }
+        }
+        fclose(f);
+    }
+
+    /* Save compressed snapshot for next @delta check */
+    uint8_t *comp = (uint8_t *)malloc(cur_len + 256);
+    if (comp) {
+        size_t cl = lz4_mini_compress(cur, cur_len, comp, cur_len + 256);
+        if (cl > 0) {
+            FILE *wf = fopen(sp, "wb");
+            if (wf) {
+                uint32_t ul = (uint32_t)cur_len;
+                fwrite(&ul, 4, 1, wf);
+                fwrite(comp, 1, cl, wf);
+                fclose(wf);
+            }
+        }
+        free(comp);
+    }
+    return emitted_delta;
+}
+
 /* Frontier 7: Fast bounded Levenshtein edit distance for 1-line "did you mean?" hints */
 static int fast_edit_dist(const char *a, size_t al, const char *b, size_t bl) {
     if (al > 64 || bl > 64) return 99;
@@ -2309,6 +2424,9 @@ static int cmd_v(int argc, char **argv) {
                     out_char(&ob, ':'); out_u64(&ob, s);
                     if (e > s) { out_char(&ob, '-'); out_u64(&ob, e); }
                     out_str(&ob, " (unchanged, "); out_u64(&ob, e - s + 1); out_str(&ob, "L)\n");
+                    continue;
+                }
+                if (delta_try_emit_and_save(&ob, fpath, ph, s, e, fbuf + b0, b1 > b0 ? (size_t)(b1 - b0) : 0)) {
                     continue;
                 }
             }
