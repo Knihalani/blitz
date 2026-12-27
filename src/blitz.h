@@ -8,8 +8,8 @@
 #include <unistd.h>
 #include <stdlib.h>
 
-#define BLITZ_MAGIC   0x375A4C42U /* "BLZ7" — succinct LZ4 arena + compact bitsets */
-#define BLITZ_VERSION 7U
+#define BLITZ_MAGIC   0x385A4C42U /* "BLZ8" — zero-arena page-cache + dedup symbols + compact postings */
+#define BLITZ_VERSION 8U
 #define DELTA_MAGIC   0x31544C44U /* "DLT1" */
 
 /* Alignment helper */

@@ -2081,7 +2081,8 @@ static void delta_snap_path(char *out, size_t cap, uint64_t ph, uint32_t s, uint
     snprintf(out, cap, "/dev/shm/blitz-delta-%u-%016llx.lz4", getuid(), (unsigned long long)kh);
 }
 
-static bool delta_try_emit_and_save(OutBuf *ob, const char *fpath, uint64_t ph, uint32_t s, uint32_t e,
+static bool delta_try_emit_and_save(OutBuf *ob, const BlitzIndex *idx, int32_t fid,
+                                    const char *fpath, uint64_t ph, uint32_t s, uint32_t e,
                                     const uint8_t *cur, size_t cur_len) {
     if (cur_len == 0 || cur_len > 65536) return false;
     char sp[256];
@@ -2112,6 +2113,7 @@ static bool delta_try_emit_and_save(OutBuf *ob, const char *fpath, uint64_t ph, 
                         size_t dcap = 4096, dlen = 0;
                         dbuf = (char *)malloc(dcap);
                         (void)dob;
+                        const SymEntry *last_se = NULL;
                         while (op < oend || np < nend) {
                             const uint8_t *onl = op < oend ? (const uint8_t *)memchr(op, '\n', (size_t)(oend - op)) : NULL;
                             const uint8_t *nnl = np < nend ? (const uint8_t *)memchr(np, '\n', (size_t)(nend - np)) : NULL;
@@ -2120,6 +2122,18 @@ static bool delta_try_emit_and_save(OutBuf *ob, const char *fpath, uint64_t ph, 
                             bool has_o = (op < oend), has_n = (np < nend);
                             if (!(has_o && has_n && ol == nl && memcmp(op, np, ol) == 0)) {
                                 char tmp[512];
+                                /* Wave D: Symbol-scoped @delta hunk header (`@@ sym_name @@`) */
+                                if (idx && fid >= 0) {
+                                    const SymEntry *se = blitz_enclosing_sym(idx, (uint32_t)fid, ln);
+                                    if (se && se != last_se) {
+                                        last_se = se;
+                                        int hn = snprintf(tmp, sizeof(tmp), "@@ %s @@\n", idx->sym_names + se->name_off);
+                                        if (hn > 0) {
+                                            if (dlen + (size_t)hn >= dcap) { dcap = (dlen + (size_t)hn) * 2; dbuf = (char *)realloc(dbuf, dcap); }
+                                            memcpy(dbuf + dlen, tmp, (size_t)hn); dlen += (size_t)hn;
+                                        }
+                                    }
+                                }
                                 if (has_o) {
                                     dels++;
                                     size_t cp = ol < 200 ? ol : 200;
@@ -2263,12 +2277,12 @@ static int cmd_v(int argc, char **argv) {
             uint32_t l = 0, r = ns;
             while (l < r) {
                 uint32_t m = l + ((r - l) >> 1);
-                if (idx->syms_by_hash[m].name_hash < sh) l = m + 1;
+                if (blitz_sym_hash(idx, m)->name_hash < sh) l = m + 1;
                 else r = m;
             }
             bool found_sym = false;
-            for (uint32_t si = l; si < ns && idx->syms_by_hash[si].name_hash == sh; si++) {
-                const SymEntry *se = &idx->syms_by_hash[si];
+            for (uint32_t si = l; si < ns && blitz_sym_hash(idx, si)->name_hash == sh; si++) {
+                const SymEntry *se = blitz_sym_hash(idx, si);
                 if (se->name_len != slen || memcmp(idx->sym_names + se->name_off, sym_name, slen) != 0) continue;
                 if (blitz_is_tombstoned(idx, se->file_id)) continue;
                 const FileEntry *fe = &idx->files[se->file_id];
@@ -2558,7 +2572,8 @@ static int cmd_v(int argc, char **argv) {
                     out_str(&ob, " (unchanged, "); out_u64(&ob, e - s + 1); out_str(&ob, "L)\n");
                     continue;
                 }
-                if (delta_try_emit_and_save(&ob, fpath, ph, s, e, fbuf + b0, b1 > b0 ? (size_t)(b1 - b0) : 0)) {
+                int32_t dfid = idx ? blitz_find_file(idx, fpath) : -1;
+                if (delta_try_emit_and_save(&ob, idx, dfid, fpath, ph, s, e, fbuf + b0, b1 > b0 ? (size_t)(b1 - b0) : 0)) {
                     continue;
                 }
             }
@@ -2866,12 +2881,12 @@ static int cmd_k(int argc, char **argv) {
     uint32_t lo = 0, hi = idx->hdr->num_syms;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
-        if (idx->syms_by_hash[mid].name_hash < shash) lo = mid + 1;
+        if (blitz_sym_hash(idx, mid)->name_hash < shash) lo = mid + 1;
         else hi = mid;
     }
 
-    while (lo < idx->hdr->num_syms && idx->syms_by_hash[lo].name_hash == shash) {
-        const SymEntry *se = &idx->syms_by_hash[lo++];
+    while (lo < idx->hdr->num_syms && blitz_sym_hash(idx, lo)->name_hash == shash) {
+        const SymEntry *se = blitz_sym_hash(idx, lo++);
         if (se->name_len != slen || memcmp(idx->sym_names + se->name_off, sym_name, slen) != 0) continue;
         if (se->file_id < file_lo || se->file_id >= file_hi) continue;
         if (blitz_is_tombstoned(idx, se->file_id)) continue;
@@ -3746,6 +3761,36 @@ static int cmd_z(int argc, char **argv) {
         char tbuf[16]; snprintf(tbuf, sizeof(tbuf), "%d", pack_tok > 200 ? pack_tok - 150 : pack_tok);
         char *qav[] = { "q", "-R", "-T", tbuf, (char *)pack_query, NULL };
         cmd_q(5, qav);
+        /* Wave D: Instant symbol-graph definitions for query tokens */
+        char proot[PATH_MAX];
+        if (blitz_find_root(NULL, proot, sizeof(proot))) {
+            BlitzIndex *pidx = blitz_get_index(proot, false);
+            if (pidx && pidx->hdr->num_syms > 0) {
+                char qcopy[256]; snprintf(qcopy, sizeof(qcopy), "%s", pack_query);
+                char *sp = NULL;
+                int shown = 0;
+                for (char *tok = strtok_r(qcopy, " \t/|:,", &sp); tok && shown < 10; tok = strtok_r(NULL, " \t/|:,", &sp)) {
+                    size_t tl = strlen(tok);
+                    if (tl < 3) continue;
+                    uint64_t sh = blitz_hash64(tok, tl);
+                    uint32_t lo = 0, hi = pidx->hdr->num_syms;
+                    while (lo < hi) {
+                        uint32_t m = lo + (hi - lo) / 2;
+                        if (blitz_sym_hash(pidx, m)->name_hash < sh) lo = m + 1; else hi = m;
+                    }
+                    while (lo < pidx->hdr->num_syms && blitz_sym_hash(pidx, lo)->name_hash == sh && shown < 10) {
+                        const SymEntry *se = blitz_sym_hash(pidx, lo++);
+                        if (se->name_len != tl || memcmp(pidx->sym_names + se->name_off, tok, tl) != 0) continue;
+                        if (shown == 0) out_str(&ob, "## symbol-defs\n");
+                        out_str(&ob, pidx->paths + pidx->files[se->file_id].path_off);
+                        out_char(&ob, ':'); out_u64(&ob, se->start_line);
+                        out_char(&ob, ' '); out_str(&ob, pidx->sym_names + se->name_off);
+                        out_char(&ob, '\n');
+                        shown++;
+                    }
+                }
+            }
+        }
         out_str(&ob, "## recent-commits\n");
         FILE *gfp = popen("git log -n 3 --format='%h %s' --no-color 2>/dev/null", "r");
         if (gfp) {

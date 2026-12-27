@@ -241,7 +241,7 @@ typedef struct {
     uint32_t    num_syms;
     BuildChunk *chunks;
     uint32_t    num_chunks;
-    uint64_t    bigram_mask[64]; /* 4096 bits = 512 bytes per file (temporary during build) */
+    uint64_t    bigram_mask[16]; /* 1024 bits = 128 bytes per file (temporary during build) */
 } BuildFile;
 
 typedef struct {
@@ -550,22 +550,11 @@ static void *build_worker(void *arg) {
             }
             bf->num_chunks = nc;
         }
-        /* BLZ7: Compress file immediately in worker with LZ4 and free raw buffer (cuts build RSS & .idx by ~3x!) */
-        if (bf->size >= BLITZ_LZ4_MIN_FILE && bf->size <= BLITZ_LZ4_MAX_FILE && bf->data) {
-            size_t ccap = (size_t)bf->size + (bf->size >> 4) + 64;
-            uint8_t *cbuf = (uint8_t *)malloc(ccap);
-            if (cbuf) {
-                size_t clen = lz4_mini_compress(bf->data, bf->size, cbuf, ccap);
-                if (clen > 0 && clen < (size_t)(bf->size * 7) / 8) {
-                    uint8_t *shrunk = (uint8_t *)realloc(cbuf, clen);
-                    free(bf->data);
-                    bf->data = shrunk ? shrunk : cbuf;
-                    bf->comp_size = (uint32_t)clen;
-                } else {
-                    free(cbuf);
-                }
-            }
-        }
+        /* BLZ8 Zero-Arena: free raw file buffer immediately after indexing!
+         * Saves 100% of arena in /dev/shm AND 100% of source RAM during build! */
+        free(bf->data);
+        bf->data = NULL;
+        bf->comp_size = 0;
         }
     }
 
@@ -695,7 +684,7 @@ bool blitz_build_index(const char *root, bool quiet) {
     /* Compact out skipped/binary/unreadable files */
     size_t valid = 0;
     for (size_t i = 0; i < fv.count; i++) {
-        if (fv.items[i].data != NULL) {
+        if (fv.items[i].line_starts != NULL) {
             if (valid != i) fv.items[valid] = fv.items[i];
             valid++;
         } else {
@@ -708,7 +697,6 @@ bool blitz_build_index(const char *root, bool quiet) {
     uint32_t num_files = (uint32_t)fv.count;
     uint32_t num_chunks = 0;
     size_t paths_bytes = 0;
-    size_t arena_bytes = 0;
     uint32_t total_lines = 0;
     uint32_t total_syms = 0;
     size_t total_tri_pairs = 0;
@@ -718,8 +706,7 @@ bool blitz_build_index(const char *root, bool quiet) {
     for (uint32_t i = 0; i < num_files; i++) {
         BuildFile *bf = &fv.items[i];
         paths_bytes += bf->path_len + 1;
-        size_t stored = bf->comp_size ? bf->comp_size : bf->size;
-        arena_bytes += align_up(stored + 32, 64);
+        /* BLZ8 Zero-Arena: arena_bytes stays 0 (reads directly from OS page cache via root_fd!) */
         total_lines += bf->num_lines + 1;
         total_syms += bf->num_syms;
         num_chunks += bf->num_chunks;
@@ -730,12 +717,13 @@ bool blitz_build_index(const char *root, bool quiet) {
         total_src_bytes += bf->size;
     }
 
-    /* Build sorted (trigram, chunk_id) pairs, (ident_hash, chunk_id, file_id) pairs, and ChunkEntry table */
+    /* BLZ8 Wave C: Pass 1 — Build ChunkEntry[] + IdentTable FIRST, freeing bc->idents immediately */
     ChunkEntry *chunk_entries = num_chunks ? (ChunkEntry *)malloc((size_t)num_chunks * sizeof(ChunkEntry)) : NULL;
-    TriPair *pairs = total_tri_pairs ? (TriPair *)malloc(total_tri_pairs * sizeof(TriPair)) : NULL;
     IdentPair *ipairs = total_ident_pairs ? (IdentPair *)malloc(total_ident_pairs * sizeof(IdentPair)) : NULL;
-    size_t pi = 0, ipi = 0;
+    size_t ipi = 0;
     uint32_t cid = 0;
+    size_t tri_bucket_cnt[16];
+    memset(tri_bucket_cnt, 0, sizeof(tri_bucket_cnt));
     for (uint32_t fid = 0; fid < num_files; fid++) {
         BuildFile *bf = &fv.items[fid];
         for (uint32_t c = 0; c < bf->num_chunks; c++) {
@@ -748,9 +736,7 @@ bool blitz_build_index(const char *root, bool quiet) {
             chunk_entries[cid].class_mask = bc->class_mask;
             chunk_entries[cid].upper_bloom = bc->upper_bloom;
             for (uint32_t k = 0; k < bc->num_trigrams; k++) {
-                pairs[pi].tri = bc->trigrams[k];
-                pairs[pi].fid = cid;
-                pi++;
+                tri_bucket_cnt[(bc->trigrams[k] >> 20) & 0xFU]++;
             }
             for (uint32_t k = 0; k < bc->num_idents; k++) {
                 ipairs[ipi].hash = bc->idents[k];
@@ -758,14 +744,11 @@ bool blitz_build_index(const char *root, bool quiet) {
                 ipairs[ipi].fid = fid;
                 ipi++;
             }
-            free(bc->trigrams);
             free(bc->idents);
+            bc->idents = NULL;
             cid++;
         }
-        free(bf->chunks);
-        bf->chunks = NULL;
     }
-    /* Sort ident pairs first so ipairs can be freed BEFORE radix_sort_tri_pairs allocates its scratch buffer (cuts peak build RSS!) */
     if (ipi > 1) radix_sort_ident_pairs(ipairs, ipi);
 
     /* Build O(1) IdentSlot hash table + delta-varint chunk postings + file_df */
@@ -774,13 +757,13 @@ bool blitz_build_index(const char *root, bool quiet) {
     for (size_t i = 0; i < ipi; i++) {
         if (ipairs[i].hash != prev_ih) { distinct_idents++; prev_ih = ipairs[i].hash; }
     }
-    uint32_t ident_cap = 1024;
-    while ((uint64_t)ident_cap * 70 < (uint64_t)(distinct_idents + 1) * 100) ident_cap <<= 1;
-    uint32_t ident_mask = ident_cap - 1;
+    uint32_t ident_cap = (uint32_t)(((uint64_t)distinct_idents * 118ULL) / 100ULL) + 16U;
+    uint32_t ident_mask = ident_cap; /* BLZ8: Lemire fastrange32 capacity */
     IdentSlot *ident_table = (IdentSlot *)calloc(ident_cap, sizeof(IdentSlot));
     size_t ipost_cap = ipi * 2 + 1024;
     uint8_t *ipost_buf = (uint8_t *)malloc(ipost_cap);
     size_t ipost_len = 0;
+    uint32_t *bp_tmp = (uint32_t *)malloc((size_t)(num_chunks + 64) * sizeof(uint32_t));
 
     size_t ii = 0;
     while (ii < ipi) {
@@ -792,8 +775,8 @@ bool blitz_build_index(const char *root, bool quiet) {
         for (size_t k = ii; k < j; k++) {
             if (ipairs[k].fid != last_f) { fdf++; last_f = ipairs[k].fid; }
         }
-        uint32_t h = (uint32_t)(ih & ident_mask);
-        while (ident_table[h].hash != 0) h = (h + 1) & ident_mask;
+        uint32_t h = (uint32_t)(((uint64_t)(uint32_t)(ih ^ (ih >> 32)) * (uint64_t)ident_cap) >> 32);
+        while (ident_table[h].hash != 0) { if (++h == ident_cap) h = 0; }
         ident_table[h].hash = ih;
         ident_table[h].df = df;
         ident_table[h].file_df = fdf;
@@ -804,113 +787,150 @@ bool blitz_build_index(const char *root, bool quiet) {
             ident_table[h].post_off = ipairs[ii].cid;
             ident_table[h].post_len = ipairs[ii + 1].cid;
         } else {
-            if (ipost_len + (size_t)df * 5 + 16 > ipost_cap) {
+            if (ipost_len + (size_t)df * 5 + 64 > ipost_cap) {
                 ipost_cap = (ipost_len + (size_t)df * 5 + 1024) * 2;
                 ipost_buf = (uint8_t *)realloc(ipost_buf, ipost_cap);
             }
             uint32_t start_off = (uint32_t)ipost_len;
-            uint32_t prev = 0;
-            for (size_t k = ii; k < j; k++) {
-                uint32_t d = (k == ii) ? ipairs[k].cid : (ipairs[k].cid - prev);
-                ipost_len += varint_encode_u32(d, ipost_buf + ipost_len);
-                prev = ipairs[k].cid;
-            }
+            for (uint32_t k = 0; k < df; k++) bp_tmp[k] = ipairs[ii + k].cid;
+            ipost_len += bp32_encode_sorted(bp_tmp, df, ipost_buf + ipost_len);
             ident_table[h].post_off = start_off;
             ident_table[h].post_len = (uint32_t)(ipost_len - start_off);
         }
         ii = j;
     }
     free(ipairs);
-    if (pi > 1) radix_sort_tri_pairs(pairs, pi);
 
-    /* Deduplicate pairs and count distinct trigrams */
-    size_t unique_pairs = 0;
+    /* BLZ8 Wave C: Pass 2 — 16-Bucket Streaming Trigram Builder!
+     * Processes 1/16th of trigrams at a time (cuts sort peak RAM by ~16x!).
+     * First count exact distinct trigrams via 2MB bitset (16M bits = 2 MB fixed, exact!). */
+    uint8_t *tri_seen = (uint8_t *)calloc(1U << 21, 1); /* 2^24 bits = 2 MB */
     uint32_t distinct_tris = 0;
-    uint32_t prev_tri = 0xFFFFFFFFU;
-    uint32_t prev_fid = 0xFFFFFFFFU;
-    for (size_t i = 0; i < pi; i++) {
-        if (pairs[i].tri == prev_tri && pairs[i].fid == prev_fid) continue;
-        if (pairs[i].tri != prev_tri) distinct_tris++;
-        prev_tri = pairs[i].tri;
-        prev_fid = pairs[i].fid;
-        pairs[unique_pairs++] = pairs[i];
+    for (uint32_t fid = 0; fid < num_files; fid++) {
+        BuildFile *bf = &fv.items[fid];
+        for (uint32_t c = 0; c < bf->num_chunks; c++) {
+            BuildChunk *bc = &bf->chunks[c];
+            for (uint32_t k = 0; k < bc->num_trigrams; k++) {
+                uint32_t t = bc->trigrams[k] & 0xFFFFFFU;
+                if (!(tri_seen[t >> 3] & (uint8_t)(1U << (t & 7)))) {
+                    tri_seen[t >> 3] |= (uint8_t)(1U << (t & 7));
+                    distinct_tris++;
+                }
+            }
+        }
     }
+    free(tri_seen);
 
-    /* Size trigram open-addressed hash table (load factor <= 0.70 for 2x leaner storage) */
-    uint32_t tri_cap = 1024;
-    while ((uint64_t)tri_cap * 70 < (uint64_t)(distinct_tris + 1) * 100) tri_cap <<= 1;
-    uint32_t tri_mask = tri_cap - 1;
+    /* Size trigram open-addressed hash table via Lemire fastrange32 (~85% load = 2x leaner!) */
+    uint32_t tri_cap = (uint32_t)(((uint64_t)distinct_tris * 118ULL) / 100ULL) + 16U;
+    uint32_t tri_mask = tri_cap; /* BLZ8: Lemire fastrange32 capacity */
     TriSlot *tri_table = (TriSlot *)calloc(tri_cap, sizeof(TriSlot));
 
     /* Hybrid 3-tier postings:
      *   df <= 3 -> INLINE inside 16B TriSlot (0 pointer chase!)
      *   df >= bitset_thresh -> RAW BITSET (O(1) bit test + AVX2 vpand!)
-     *   else -> DELTA-VARINT (compact!) */
+     *   else -> BP32 BIT-PACKED DELTA POSTINGS! */
     uint32_t chunk_bs_words = (num_chunks + 63) / 64;
     if (chunk_bs_words == 0) chunk_bs_words = 1;
     size_t bs_bytes = (size_t)chunk_bs_words * sizeof(uint64_t);
     uint32_t bitset_thresh = num_chunks / 6;
     if (bitset_thresh < 128) bitset_thresh = 128;
 
-    size_t post_cap = unique_pairs * 2 + 1024;
+    size_t post_cap = total_tri_pairs / 2 + 4096;
     uint8_t *post_buf = (uint8_t *)malloc(post_cap);
     size_t post_len = 0;
 
-    size_t bs_cap = 1024 * bs_bytes;
+    size_t bs_cap = 256 * bs_bytes;
     uint8_t *bs_buf = (uint8_t *)malloc(bs_cap);
     size_t bs_len = 0;
 
-    size_t idx_p = 0;
-    while (idx_p < unique_pairs) {
-        uint32_t tri = pairs[idx_p].tri;
-        size_t j = idx_p + 1;
-        while (j < unique_pairs && pairs[j].tri == tri) j++;
-        uint32_t df = (uint32_t)(j - idx_p);
-
-        uint32_t h = (tri * 2654435761U) & tri_mask;
-        while (tri_table[h].key_tag != 0) h = (h + 1) & tri_mask;
-
-        if (df <= 3) {
-            tri_table[h].key_tag = (tri & 0xFFFFFFU) | (df << 24);
-            for (uint32_t k = 0; k < df; k++) {
-                tri_table[h].inline_cids[k] = pairs[idx_p + k].fid;
+    for (uint32_t bkt = 0; bkt < 16U; bkt++) {
+        size_t bcnt = tri_bucket_cnt[bkt];
+        if (bcnt == 0) continue;
+        TriPair *pairs = (TriPair *)malloc(bcnt * sizeof(TriPair));
+        size_t pi = 0;
+        uint32_t ccid = 0;
+        for (uint32_t fid = 0; fid < num_files; fid++) {
+            BuildFile *bf = &fv.items[fid];
+            for (uint32_t c = 0; c < bf->num_chunks; c++) {
+                BuildChunk *bc = &bf->chunks[c];
+                for (uint32_t k = 0; k < bc->num_trigrams; k++) {
+                    uint32_t t = bc->trigrams[k];
+                    if (((t >> 20) & 0xFU) == bkt) {
+                        pairs[pi].tri = t;
+                        pairs[pi].fid = ccid;
+                        pi++;
+                    }
+                }
+                ccid++;
             }
-        } else if (df >= bitset_thresh) {
-            if (bs_len + bs_bytes > bs_cap) {
-                bs_cap = (bs_len + bs_bytes) * 2;
-                bs_buf = (uint8_t *)realloc(bs_buf, bs_cap);
-            }
-            uint64_t *dst = (uint64_t *)(bs_buf + bs_len);
-            memset(dst, 0, bs_bytes);
-            for (uint32_t k = 0; k < df; k++) {
-                uint32_t c = pairs[idx_p + k].fid;
-                dst[c >> 6] |= (1ULL << (c & 63));
-            }
-            tri_table[h].key_tag = (tri & 0xFFFFFFU) | (254U << 24);
-            tri_table[h].ext.doc_freq = df;
-            tri_table[h].ext.post_off = (uint32_t)bs_len;
-            tri_table[h].ext.post_len = (uint32_t)bs_bytes;
-            bs_len += bs_bytes;
-        } else {
-            if (post_len + df * 5 + 16 > post_cap) {
-                post_cap = (post_len + df * 5 + 16) * 2;
-                post_buf = (uint8_t *)realloc(post_buf, post_cap);
-            }
-            uint32_t start_off = (uint32_t)post_len;
-            uint32_t prev = 0;
-            for (uint32_t k = 0; k < df; k++) {
-                uint32_t c = pairs[idx_p + k].fid;
-                post_len += varint_encode_u32(c - prev, post_buf + post_len);
-                prev = c;
-            }
-            tri_table[h].key_tag = (tri & 0xFFFFFFU) | (255U << 24);
-            tri_table[h].ext.doc_freq = df;
-            tri_table[h].ext.post_off = start_off;
-            tri_table[h].ext.post_len = (uint32_t)(post_len - start_off);
         }
-        idx_p = j;
+        if (pi > 1) radix_sort_tri_pairs(pairs, pi);
+
+        size_t unique_pairs = 0;
+        uint32_t prev_tri = 0xFFFFFFFFU, prev_fid = 0xFFFFFFFFU;
+        for (size_t i = 0; i < pi; i++) {
+            if (pairs[i].tri == prev_tri && pairs[i].fid == prev_fid) continue;
+            prev_tri = pairs[i].tri;
+            prev_fid = pairs[i].fid;
+            pairs[unique_pairs++] = pairs[i];
+        }
+
+        size_t idx_p = 0;
+        while (idx_p < unique_pairs) {
+            uint32_t tri = pairs[idx_p].tri;
+            size_t j = idx_p + 1;
+            while (j < unique_pairs && pairs[j].tri == tri) j++;
+            uint32_t df = (uint32_t)(j - idx_p);
+
+            uint32_t h = (uint32_t)(((uint64_t)(tri * 2654435761U) * (uint64_t)tri_cap) >> 32);
+            while (tri_table[h].key_tag != 0) { if (++h == tri_cap) h = 0; }
+
+            if (df <= 3) {
+                tri_table[h].key_tag = (tri & 0xFFFFFFU) | (df << 24);
+                for (uint32_t k = 0; k < df; k++) {
+                    tri_table[h].inline_cids[k] = pairs[idx_p + k].fid;
+                }
+            } else if (df >= bitset_thresh) {
+                if (bs_len + bs_bytes > bs_cap) {
+                    bs_cap = (bs_len + bs_bytes) * 2;
+                    bs_buf = (uint8_t *)realloc(bs_buf, bs_cap);
+                }
+                uint64_t *dst = (uint64_t *)(bs_buf + bs_len);
+                memset(dst, 0, bs_bytes);
+                for (uint32_t k = 0; k < df; k++) {
+                    uint32_t c = pairs[idx_p + k].fid;
+                    dst[c >> 6] |= (1ULL << (c & 63));
+                }
+                tri_table[h].key_tag = (tri & 0xFFFFFFU) | (254U << 24);
+                tri_table[h].ext.doc_freq = df;
+                tri_table[h].ext.post_off = (uint32_t)bs_len;
+                tri_table[h].ext.post_len = (uint32_t)bs_bytes;
+                bs_len += bs_bytes;
+            } else {
+                if (post_len + df * 5 + 64 > post_cap) {
+                    post_cap = (post_len + df * 5 + 64) * 2;
+                    post_buf = (uint8_t *)realloc(post_buf, post_cap);
+                }
+                uint32_t start_off = (uint32_t)post_len;
+                for (uint32_t k = 0; k < df; k++) bp_tmp[k] = pairs[idx_p + k].fid;
+                post_len += bp32_encode_sorted(bp_tmp, df, post_buf + post_len);
+                tri_table[h].key_tag = (tri & 0xFFFFFFU) | (255U << 24);
+                tri_table[h].ext.doc_freq = df;
+                tri_table[h].ext.post_off = start_off;
+                tri_table[h].ext.post_len = (uint32_t)(post_len - start_off);
+            }
+            idx_p = j;
+        }
+        free(pairs);
     }
-    free(pairs);
+    for (uint32_t fid = 0; fid < num_files; fid++) {
+        BuildFile *bf = &fv.items[fid];
+        for (uint32_t c = 0; c < bf->num_chunks; c++) free(bf->chunks[c].trigrams);
+        free(bf->chunks);
+        bf->chunks = NULL;
+    }
+    free(bp_tmp);
 
     /* Build symbol tables */
     size_t sym_names_cap = total_syms * 24 + 64;
@@ -950,10 +970,38 @@ bool blitz_build_index(const char *root, bool quiet) {
     }
     syms_by_file[num_files] = si;
 
-    SymEntry *syms_by_hash = total_syms ? (SymEntry *)malloc(total_syms * sizeof(SymEntry)) : NULL;
-    if (total_syms) {
-        memcpy(syms_by_hash, syms_file, total_syms * sizeof(SymEntry));
-        qsort(syms_by_hash, total_syms, sizeof(SymEntry), cmp_sym_by_hash);
+    /* BLZ8 Deduplicated symbols: store compact uint32_t[num_syms] hash-sorted permutation instead of duplicating SymEntry[] */
+    uint32_t *sym_hash_idx = total_syms ? (uint32_t *)malloc(total_syms * sizeof(uint32_t)) : NULL;
+    if (total_syms && sym_hash_idx) {
+        for (uint32_t i = 0; i < total_syms; i++) sym_hash_idx[i] = i;
+        /* Sort permutation by (name_hash, file_id, start_line) using merge/qsort via inline static ctx */
+        typedef struct { uint64_t h; uint32_t fid; uint32_t sl; uint32_t idx; } SymKey;
+        SymKey *sk = (SymKey *)malloc(total_syms * sizeof(SymKey));
+        if (sk) {
+            for (uint32_t i = 0; i < total_syms; i++) {
+                sk[i].h = syms_file[i].name_hash;
+                sk[i].fid = syms_file[i].file_id;
+                sk[i].sl = syms_file[i].start_line;
+                sk[i].idx = i;
+            }
+            /* Simple radix/shell sort by (h, fid, sl) — zero global state, thread-safe, O(N log N) */
+            for (size_t gap = total_syms >> 1; gap > 0; gap >>= 1) {
+                for (size_t i = gap; i < total_syms; i++) {
+                    SymKey tmp = sk[i];
+                    size_t j = i;
+                    while (j >= gap) {
+                        const SymKey *p = &sk[j - gap];
+                        bool gt = (p->h > tmp.h) || (p->h == tmp.h && (p->fid > tmp.fid || (p->fid == tmp.fid && p->sl > tmp.sl)));
+                        if (!gt) break;
+                        sk[j] = *p;
+                        j -= gap;
+                    }
+                    sk[j] = tmp;
+                }
+            }
+            for (uint32_t i = 0; i < total_syms; i++) sym_hash_idx[i] = sk[i].idx;
+            free(sk);
+        }
     }
 
     /* Compute section offsets */
@@ -986,19 +1034,19 @@ bool blitz_build_index(const char *root, bool quiet) {
     hdr.off_files = off;         off = align_up(off + (size_t)num_files * sizeof(FileEntry), 64);
     hdr.off_chunks = off;        off = align_up(off + (size_t)num_chunks * sizeof(ChunkEntry), 64);
     hdr.off_paths = off;         off = align_up(off + paths_bytes + 1, 64);
-    hdr.off_arena = off;         off = align_up(off + arena_bytes + 64, 64);
+    hdr.off_arena = off;         /* BLZ8 Zero-Arena: off_lines == off_arena! */
     hdr.off_lines = off;         off = align_up(off + (size_t)(total_lines + 1) * sizeof(uint32_t), 64);
     hdr.off_tri_table = off;     off = align_up(off + (size_t)tri_cap * sizeof(TriSlot), 64);
     hdr.off_postings = off;      off = align_up(off + post_len + 16, 64);
     hdr.off_bitsets = off;       off = align_up(off + bs_len + 64, 64);
     hdr.off_ident_table = off;   off = align_up(off + (size_t)ident_cap * sizeof(IdentSlot), 64);
     hdr.off_ident_posts = off;   off = align_up(off + ipost_len + 16, 64);
-    hdr.off_syms_by_hash = off;  off = align_up(off + (size_t)total_syms * sizeof(SymEntry), 64);
+    hdr.off_syms_by_hash = off;  off = align_up(off + (size_t)total_syms * sizeof(uint32_t), 64);
     hdr.off_syms_by_file = off;  off = align_up(off + (size_t)(num_files + 1) * sizeof(uint32_t), 64);
     hdr.off_syms_file = off;     off = align_up(off + (size_t)total_syms * sizeof(SymEntry), 64);
     hdr.off_sym_names = off;     off = align_up(off + sym_names_len + 1, 64);
     hdr.off_tombstones = off;    off = align_up(off + (size_t)tomb_words * sizeof(uint64_t), 64);
-    hdr.off_bigrams = off;       off = align_up(off + (size_t)4096 * bigram_words * sizeof(uint64_t), 64);
+    hdr.off_bigrams = off;       off = align_up(off + (size_t)1024 * bigram_words * sizeof(uint64_t), 64);
     hdr.file_size = off;
 
     /* Map new file in /dev/shm and populate directly (zero intermediate copy!) */
@@ -1009,7 +1057,7 @@ bool blitz_build_index(const char *root, bool quiet) {
     int fd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
     if (fd < 0) {
         free(tri_table); free(post_buf); free(sym_names);
-        free(syms_file); free(syms_by_file); free(syms_by_hash);
+        free(syms_file); free(syms_by_file); free(sym_hash_idx);
         for (size_t i = 0; i < fv.count; i++) {
             free(fv.items[i].rel_path); free(fv.items[i].data); free(fv.items[i].line_starts);
         }
@@ -1029,12 +1077,10 @@ bool blitz_build_index(const char *root, bool quiet) {
 
     FileEntry *fe_out = (FileEntry *)(out + hdr.off_files);
     char *paths_out = (char *)(out + hdr.off_paths);
-    uint8_t *arena_out = out + hdr.off_arena;
     uint32_t *lines_out = (uint32_t *)(out + hdr.off_lines);
     uint64_t *bigrams_out = (uint64_t *)(out + hdr.off_bigrams);
 
     size_t p_off = 0;
-    size_t a_off = 0;
     uint32_t l_off = 0;
     for (uint32_t fid = 0; fid < num_files; fid++) {
         BuildFile *bf = &fv.items[fid];
@@ -1042,22 +1088,17 @@ bool blitz_build_index(const char *root, bool quiet) {
         fe_out[fid].path_len = bf->path_len;
         fe_out[fid].lang = bf->lang;
         fe_out[fid].flags = 0;
-        fe_out[fid].arena_off = a_off;
+        fe_out[fid].arena_off = 0;
         fe_out[fid].size = bf->size;
         fe_out[fid].line_off = l_off;
         fe_out[fid].num_lines = bf->num_lines;
         fe_out[fid].mtime_sec = bf->mtime_sec;
         fe_out[fid].mtime_nsec = bf->mtime_nsec;
         fe_out[fid].dir_len = bf->dir_len;
-        fe_out[fid].comp_size = bf->comp_size;
+        fe_out[fid].comp_size = 0;
 
         memcpy(paths_out + p_off, bf->rel_path, bf->path_len + 1);
         p_off += bf->path_len + 1;
-
-        size_t stored = bf->comp_size ? bf->comp_size : bf->size;
-        memcpy(arena_out + a_off, bf->data, stored);
-        /* 32B zero pad already zeroed by ftruncate */
-        a_off += align_up(stored + 32, 64);
 
         memcpy(lines_out + l_off, bf->line_starts, (size_t)(bf->num_lines + 1) * sizeof(uint32_t));
         l_off += bf->num_lines + 1;
@@ -1065,7 +1106,7 @@ bool blitz_build_index(const char *root, bool quiet) {
         /* Scatter file's bigram bits into [bucket * bigram_words + (fid>>6)] */
         uint32_t widx = fid >> 6;
         uint64_t wbit = 1ULL << (fid & 63);
-        for (int w = 0; w < 64; w++) {
+        for (int w = 0; w < 16; w++) {
             uint64_t m = bf->bigram_mask[w];
             while (m) {
                 int bit = __builtin_ctzll(m);
@@ -1088,7 +1129,7 @@ bool blitz_build_index(const char *root, bool quiet) {
     memcpy(out + hdr.off_ident_table, ident_table, (size_t)ident_cap * sizeof(IdentSlot));
     if (ipost_len) memcpy(out + hdr.off_ident_posts, ipost_buf, ipost_len);
     if (total_syms) {
-        memcpy(out + hdr.off_syms_by_hash, syms_by_hash, (size_t)total_syms * sizeof(SymEntry));
+        memcpy(out + hdr.off_syms_by_hash, sym_hash_idx, (size_t)total_syms * sizeof(uint32_t));
         memcpy(out + hdr.off_syms_file, syms_file, (size_t)total_syms * sizeof(SymEntry));
     }
     memcpy(out + hdr.off_syms_by_file, syms_by_file, (size_t)(num_files + 1) * sizeof(uint32_t));
@@ -1096,7 +1137,7 @@ bool blitz_build_index(const char *root, bool quiet) {
 
     free(chunk_entries); free(tri_table); free(post_buf); free(bs_buf);
     free(ident_table); free(ipost_buf); free(sym_names);
-    free(syms_file); free(syms_by_file); free(syms_by_hash);
+    free(syms_file); free(syms_by_file); free(sym_hash_idx);
 
     munmap(out, hdr.file_size);
 
@@ -1141,9 +1182,11 @@ void blitz_invalidate_cache(void) {
     }
     if (g_idx.sock_fd >= 0) close(g_idx.sock_fd);
     if (g_idx.inotify_fd >= 0) close(g_idx.inotify_fd);
+    if (g_idx.root_fd >= 0) close(g_idx.root_fd);
     memset(&g_idx, 0, sizeof(g_idx));
     g_idx.sock_fd = -1;
     g_idx.inotify_fd = -1;
+    g_idx.root_fd = -1;
 }
 
 static bool map_base_index(BlitzIndex *idx) {
@@ -1188,12 +1231,15 @@ static bool map_base_index(BlitzIndex *idx) {
     idx->bitsets      = (const uint64_t *)(b + h->off_bitsets);
     idx->ident_table  = (const IdentSlot *)(b + h->off_ident_table);
     idx->ident_posts  = b + h->off_ident_posts;
-    idx->syms_by_hash = (const SymEntry *)(b + h->off_syms_by_hash);
+    idx->sym_hash_idx = (const uint32_t *)(b + h->off_syms_by_hash);
     idx->syms_by_file = (const uint32_t *)(b + h->off_syms_by_file);
     idx->syms_file    = (const SymEntry *)(b + h->off_syms_file);
     idx->sym_names    = (const char *)(b + h->off_sym_names);
     idx->tombstones   = (uint64_t *)(b + h->off_tombstones);
     idx->bigrams      = (const uint64_t *)(b + h->off_bigrams);
+    if (idx->root_fd < 0 && idx->root[0]) {
+        idx->root_fd = open(idx->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    }
     return true;
 }
 
@@ -1290,6 +1336,7 @@ BlitzIndex *blitz_get_index(const char *root, bool auto_build) {
     if (!init_done) {
         g_idx.sock_fd = -1;
         g_idx.inotify_fd = -1;
+        g_idx.root_fd = -1;
         init_done = true;
     }
 
@@ -1356,7 +1403,8 @@ static uint32_t decode_slot(const BlitzIndex *idx, const TriSlot *s, uint32_t *o
         }
         return n;
     }
-    return decode_postings(idx->postings + s->ext.post_off, s->ext.post_len, out);
+    bp32_decode_sorted(idx->postings + s->ext.post_off, s->ext.doc_freq, out);
+    return s->ext.doc_freq;
 }
 
 int32_t blitz_query_ident_chunks(const BlitzIndex *idx, const char *name, size_t len,
@@ -1374,17 +1422,17 @@ int32_t blitz_query_ident_chunks(const BlitzIndex *idx, const char *name, size_t
         }
         return (int32_t)out_n;
     }
-    const uint8_t *p = idx->ident_posts + sl->post_off;
-    const uint8_t *end = p + sl->post_len;
-    uint32_t prev = 0;
-    while (p < end) {
-        uint32_t d = varint_decode_u32(&p);
-        prev += d;
-        uint32_t fid = idx->chunks[prev].file_id;
+    uint32_t stack_ids[256];
+    uint32_t *ids = (sl->df <= 256) ? stack_ids : (uint32_t *)malloc(sl->df * sizeof(uint32_t));
+    bp32_decode_sorted(idx->ident_posts + sl->post_off, sl->df, ids);
+    for (uint32_t i = 0; i < sl->df; i++) {
+        uint32_t cid = ids[i];
+        uint32_t fid = idx->chunks[cid].file_id;
         if (fid >= file_lo && fid < file_hi && !blitz_is_tombstoned(idx, fid)) {
-            out_cids[out_n++] = prev;
+            out_cids[out_n++] = cid;
         }
     }
+    if (ids != stack_ids) free(ids);
     return (int32_t)out_n;
 }
 

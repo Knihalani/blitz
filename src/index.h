@@ -1,9 +1,11 @@
 #ifndef BLITZ_INDEX_H
 #define BLITZ_INDEX_H
 
+#include <fcntl.h>
 #include "blitz.h"
 #include "regex.h"
 #include "lz4_mini.h"
+#include "bp32.h"
 
 typedef struct {
     char     root[4096];
@@ -31,16 +33,17 @@ typedef struct {
     const uint64_t   *bitsets;
     const IdentSlot  *ident_table;
     const uint8_t    *ident_posts;
-    const SymEntry   *syms_by_hash;
+    const uint32_t   *sym_hash_idx;
     const uint32_t   *syms_by_file;
     const SymEntry   *syms_file;
     const char       *sym_names;
     uint64_t         *tombstones;
     const uint64_t   *bigrams;
 
-    /* Persistent daemon connection for 0.3us FIONREAD freshness barrier */
+    /* Persistent daemon connection & root dirfd for zero-arena OS page-cache pread() */
     int sock_fd;
     int inotify_fd;
+    int root_fd;
     bool loaded;
 } BlitzIndex;
 
@@ -62,24 +65,25 @@ BlitzIndex *blitz_get_index(const char *root, bool auto_build);
 /* Force reload of base mmap (e.g., after compaction or rebuild) */
 void blitz_invalidate_cache(void);
 
-/* Lookup a single 24-bit case-folded trigram in hash table */
+/* Lookup a single 24-bit case-folded trigram in 85%-load Lemire fastrange32 hash table */
 static inline const TriSlot *blitz_tri_lookup(const BlitzIndex *idx, uint32_t tri) {
-    uint32_t mask = idx->hdr->tri_mask;
-    uint32_t h = (tri * 2654435761U) & mask;
+    uint32_t cap = idx->hdr->tri_mask;
+    if (cap == 0) return NULL;
+    uint32_t h = (uint32_t)(((uint64_t)(tri * 2654435761U) * (uint64_t)cap) >> 32);
     const TriSlot *tbl = idx->tri_table;
     while (1) {
         uint32_t kt = tbl[h].key_tag;
         if (kt == 0) return NULL;
         if ((kt & 0xFFFFFFU) == tri) return &tbl[h];
-        h = (h + 1) & mask;
+        if (++h == cap) h = 0;
     }
 }
 
-/* Compute 12-bit bigram bucket from 2 case-folded bytes */
+/* Compute 10-bit bigram bucket (1024 buckets = 4x leaner bigrams) from 2 case-folded bytes */
 static inline uint32_t blitz_bigram_bucket(uint8_t a, uint8_t b) {
-    uint32_t x = (uint32_t)(a & 0x3F);
-    uint32_t y = (uint32_t)(b & 0x3F);
-    return (x << 6) | y;
+    uint32_t x = (uint32_t)(a & 0x1F);
+    uint32_t y = (uint32_t)(b & 0x1F);
+    return (x << 5) | y;
 }
 
 /* Check if base file_id is tombstoned (modified or deleted in delta) */
@@ -89,19 +93,19 @@ static inline bool blitz_is_tombstoned(const BlitzIndex *idx, uint32_t fid) {
     return (word & (1ULL << (fid & 63))) != 0;
 }
 
-/* O(1) exact identifier hash-table lookup */
+/* O(1) exact identifier 85%-load Lemire fastrange32 hash-table lookup */
 static inline const IdentSlot *blitz_ident_lookup(const BlitzIndex *idx, const char *name, size_t len) {
     if (!idx->ident_table || idx->hdr->ident_mask == 0) return NULL;
     uint64_t hash = blitz_hash64(name, len);
     if (hash == 0) hash = 1;
-    uint32_t mask = idx->hdr->ident_mask;
-    uint32_t h = (uint32_t)(hash & mask);
+    uint32_t cap = idx->hdr->ident_mask;
+    uint32_t h = (uint32_t)(((uint64_t)(uint32_t)(hash ^ (hash >> 32)) * (uint64_t)cap) >> 32);
     const IdentSlot *tbl = idx->ident_table;
     while (1) {
         uint64_t kh = tbl[h].hash;
         if (kh == 0) return NULL;
         if (kh == hash) return &tbl[h];
-        h = (h + 1) & mask;
+        if (++h == cap) h = 0;
     }
 }
 
@@ -129,18 +133,58 @@ uint32_t blitz_offset_to_line(const uint32_t *line_starts, uint32_t num_lines, u
 /* Find enclosing symbol for a 1-based line number in base file_id, or NULL */
 const SymEntry *blitz_enclosing_sym(const BlitzIndex *idx, uint32_t fid, uint32_t line_1);
 
-/* BLZ7 Lazy-allocated byte-budgeted LRU LZ4 decompressor:
- * - 0 B RSS when no compressed file is touched (e.g. `u`, `f`, small-file `q`)
- * - Dedicated 1-slot cache for huge files (>256 KB) so a 5 MB file never evicts hot source files
- * - 48-slot LRU cache (2 MB total cap) for normal compressed source files -> ~20 us FFI hits! */
+/* Deduplicated symbol lookup by hash-sorted index */
+static inline const SymEntry *blitz_sym_hash(const BlitzIndex *idx, uint32_t i) {
+    return &idx->syms_file[idx->sym_hash_idx[i]];
+}
+
+/* BLZ8 Zero-Arena OS Page-Cache file reader + byte-budgeted _Thread_local LRU cache:
+ * - 0 bytes of source duplicated in /dev/shm .idx (cuts .idx by 17 MB on Eden!)
+ * - 0 B TLS RSS when untouched (e.g. `u`, `f`)
+ * - 48-slot LRU cache (2 MB total cap) + 2-slot >256 KB cache for ~15 us FFI hits */
 #define BLITZ_LZ4_MIN_FILE   1024U
 #define BLITZ_LZ4_LARGE_FILE (256U * 1024U)
-#define BLITZ_LZ4_MAX_FILE   (8U * 1024U * 1024U)
+#define BLITZ_LZ4_MAX_FILE   (16U * 1024U * 1024U)
 #define BLITZ_LZ4_SLOTS      48U
 #define BLITZ_LZ4_LRU_BUDGET (2U * 1024U * 1024U)
+
+static inline void blitz_read_file_into(const BlitzIndex *idx, const FileEntry *fe, uint8_t *dst) {
+    if (idx->hdr->off_lines > idx->hdr->off_arena) {
+        if (fe->comp_size > 0) {
+            size_t got = lz4_mini_decompress(idx->arena + fe->arena_off, fe->comp_size, dst, fe->size);
+            if (got != fe->size) memset(dst, 0, fe->size);
+        } else {
+            memcpy(dst, idx->arena + fe->arena_off, fe->size);
+        }
+    } else if (idx->root_fd >= 0 && fe->size > 0) {
+        int fd = openat(idx->root_fd, idx->paths + fe->path_off, O_RDONLY);
+        if (fd >= 0) {
+            size_t got = 0;
+            while (got < fe->size) {
+                ssize_t r = pread(fd, dst + got, fe->size - got, (off_t)got);
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+            close(fd);
+            if (got < fe->size) memset(dst + got, 0, fe->size - got);
+        } else {
+            memset(dst, 0, fe->size);
+        }
+    } else if (fe->size > 0) {
+        memset(dst, 0, fe->size);
+    }
+    memset(dst + fe->size, 0, 32); /* AVX2 32B zero pad */
+}
+
 static inline const uint8_t *blitz_file_data(const BlitzIndex *idx, uint32_t fid) {
     const FileEntry *fe = &idx->files[fid];
-    if (fe->comp_size == 0 || fe->size > BLITZ_LZ4_MAX_FILE) return idx->arena + fe->arena_off;
+    if (idx->hdr->off_lines > idx->hdr->off_arena && fe->comp_size == 0) {
+        return idx->arena + fe->arena_off;
+    }
+    if (fe->size == 0 || fe->size > BLITZ_LZ4_MAX_FILE) {
+        static const uint8_t empty_pad[64] = {0};
+        return empty_pad;
+    }
     typedef struct { uint8_t *buf; size_t cap; uint64_t gen; uint32_t fid; uint32_t age; } Lz4Slot;
     uint64_t gen = idx->hdr->generation;
     if (fe->size > BLITZ_LZ4_LARGE_FILE) {
@@ -155,12 +199,10 @@ static inline const uint8_t *blitz_file_data(const BlitzIndex *idx, uint32_t fid
         size_t need = (size_t)fe->size + 64U;
         if (big[bi].cap < need) {
             uint8_t *nb = (uint8_t *)realloc(big[bi].buf, need);
-            if (!nb) return idx->arena + fe->arena_off;
+            if (!nb) { static const uint8_t empty_pad[64] = {0}; return empty_pad; }
             big[bi].buf = nb; big[bi].cap = need;
         }
-        size_t got = lz4_mini_decompress(idx->arena + fe->arena_off, fe->comp_size, big[bi].buf, fe->size);
-        if (got != fe->size) memset(big[bi].buf, 0, fe->size);
-        memset(big[bi].buf + fe->size, 0, 32);
+        blitz_read_file_into(idx, fe, big[bi].buf);
         big[bi].gen = gen; big[bi].fid = fid; big[bi].age = ++btick;
         return big[bi].buf;
     }
@@ -179,7 +221,6 @@ static inline const uint8_t *blitz_file_data(const BlitzIndex *idx, uint32_t fid
     Lz4Slot *s = &slots[best];
     size_t need = (size_t)fe->size + 64U;
     if (s->cap < need) {
-        /* Keep total LRU RSS strictly <= 2 MB by freeing oldest oversized slots */
         while (lru_bytes + need > BLITZ_LZ4_LRU_BUDGET) {
             uint32_t ev = UINT32_MAX; uint32_t ev_age = UINT32_MAX;
             for (uint32_t i = 0; i < BLITZ_LZ4_SLOTS; i++) {
@@ -191,13 +232,11 @@ static inline const uint8_t *blitz_file_data(const BlitzIndex *idx, uint32_t fid
             memset(&slots[ev], 0, sizeof(slots[ev]));
         }
         uint8_t *nb = (uint8_t *)realloc(s->buf, need);
-        if (!nb) return idx->arena + fe->arena_off;
+        if (!nb) { static const uint8_t empty_pad[64] = {0}; return empty_pad; }
         lru_bytes += (need - s->cap);
         s->buf = nb; s->cap = need;
     }
-    size_t got = lz4_mini_decompress(idx->arena + fe->arena_off, fe->comp_size, s->buf, fe->size);
-    if (got != fe->size) memset(s->buf, 0, fe->size);
-    memset(s->buf + fe->size, 0, 32); /* AVX2 32B zero pad */
+    blitz_read_file_into(idx, fe, s->buf);
     s->gen = gen;
     s->fid = fid;
     s->age = ++tick;

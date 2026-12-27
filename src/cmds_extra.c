@@ -75,11 +75,11 @@ static uint32_t count_sym_defs(const BlitzIndex *idx, uint64_t hash) {
     uint32_t l = 0, r = n;
     while (l < r) {
         uint32_t m = l + ((r - l) >> 1);
-        if (idx->syms_by_hash[m].name_hash < hash) l = m + 1;
+        if (blitz_sym_hash(idx, m)->name_hash < hash) l = m + 1;
         else r = m;
     }
     uint32_t cnt = 0;
-    while (l + cnt < n && idx->syms_by_hash[l + cnt].name_hash == hash) cnt++;
+    while (l + cnt < n && blitz_sym_hash(idx, l + cnt)->name_hash == hash) cnt++;
     return cnt ? cnt : 1;
 }
 
@@ -534,7 +534,7 @@ int cmd_g(int argc, char **argv) {
         out_char(&ob, '\n');
         int found = 0;
         for (uint32_t i = 0; i < n && found < max_callers; i++) {
-            const SymEntry *se = &idx->syms_by_hash[i];
+            const SymEntry *se = blitz_sym_hash(idx, i);
             if (blitz_is_tombstoned(idx, se->file_id)) continue;
             if (se->name_len < 4) continue;
             const FileEntry *fe = &idx->files[se->file_id];
@@ -561,14 +561,14 @@ int cmd_g(int argc, char **argv) {
         uint32_t l = 0, r = n;
         while (l < r) {
             uint32_t m = l + ((r - l) >> 1);
-            if (idx->syms_by_hash[m].name_hash < sh) l = m + 1;
+            if (blitz_sym_hash(idx, m)->name_hash < sh) l = m + 1;
             else r = m;
         }
         int defs = 0;
         char def_stem[128] = "";
         uint32_t def_fid = UINT32_MAX;
-        for (uint32_t i = l; i < n && idx->syms_by_hash[i].name_hash == sh && defs < 2; i++) {
-            const SymEntry *se = &idx->syms_by_hash[i];
+        for (uint32_t i = l; i < n && blitz_sym_hash(idx, i)->name_hash == sh && defs < 2; i++) {
+            const SymEntry *se = blitz_sym_hash(idx, i);
             if (blitz_is_tombstoned(idx, se->file_id)) continue;
             const FileEntry *fe = &idx->files[se->file_id];
             const char *fp = idx->paths + fe->path_off;
@@ -723,14 +723,14 @@ int cmd_g(int argc, char **argv) {
     uint32_t lo = 0, hi = nsyms;
     while (lo < hi) {
         uint32_t mid = lo + ((hi - lo) >> 1);
-        if (idx->syms_by_hash[mid].name_hash < thash) lo = mid + 1;
+        if (blitz_sym_hash(idx, mid)->name_hash < thash) lo = mid + 1;
         else hi = mid;
     }
 
     const SymEntry *first_def = NULL;
     uint32_t ndefs = 0;
-    for (uint32_t si = lo; si < nsyms && idx->syms_by_hash[si].name_hash == thash; si++) {
-        const SymEntry *se = &idx->syms_by_hash[si];
+    for (uint32_t si = lo; si < nsyms && blitz_sym_hash(idx, si)->name_hash == thash; si++) {
+        const SymEntry *se = blitz_sym_hash(idx, si);
         if (se->name_len != tlen || memcmp(idx->sym_names + se->name_off, target, tlen) != 0) continue;
         if (blitz_is_tombstoned(idx, se->file_id)) continue;
         const FileEntry *fe = &idx->files[se->file_id];
@@ -827,14 +827,14 @@ int cmd_g(int argc, char **argv) {
                             uint32_t slo = 0, shi = nsyms;
                             while (slo < shi) {
                                 uint32_t mid = slo + ((shi - slo) >> 1);
-                                if (idx->syms_by_hash[mid].name_hash < ih) slo = mid + 1;
+                                if (blitz_sym_hash(idx, mid)->name_hash < ih) slo = mid + 1;
                                 else shi = mid;
                             }
-                            if (slo < nsyms && idx->syms_by_hash[slo].name_hash == ih &&
-                                idx->syms_by_hash[slo].name_len == il &&
-                                memcmp(idx->sym_names + idx->syms_by_hash[slo].name_off, fbuf + st, il) == 0) {
+                            if (slo < nsyms && blitz_sym_hash(idx, slo)->name_hash == ih &&
+                                blitz_sym_hash(idx, slo)->name_len == il &&
+                                memcmp(idx->sym_names + blitz_sym_hash(idx, slo)->name_off, fbuf + st, il) == 0) {
                                 seen_callees[ncallees++] = ih;
-                                const SymEntry *ce = &idx->syms_by_hash[slo];
+                                const SymEntry *ce = blitz_sym_hash(idx, slo);
                                 const FileEntry *cfe = &idx->files[ce->file_id];
                                 out_str(&ob, "=> ");
                                 out_bytes(&ob, (const char *)(fbuf + st), il);
