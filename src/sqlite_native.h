@@ -189,9 +189,12 @@ static inline void blitz_sqlite_inspect(int fd, const uint8_t hdr100[100], const
         }
         out_str(ob, "# sqlite3 table="); out_str(ob, table_name);
         out_str(ob, " root="); out_u64(ob, find.found_root); out_char(ob, '\n');
-        SqWalkCtx dump = { NULL, 0, ob, 0, 50, false };
+        SqWalkCtx dump = { NULL, 0, ob, 0, 500, false };
         sq_walk_page(fd, find.found_root, psz, 0, &dump);
-        out_str(ob, "# rows="); out_u64(ob, (uint64_t)dump.row_count); out_char(ob, '\n');
+        if (dump.row_count > dump.max_rows) {
+            out_str(ob, "... (truncated at 500 rows)\n");
+        }
+        out_str(ob, "# rows="); out_u64(ob, (uint64_t)(dump.row_count > dump.max_rows ? dump.max_rows : dump.row_count)); out_char(ob, '\n');
     }
 }
 

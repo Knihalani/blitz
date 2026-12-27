@@ -121,6 +121,7 @@ static void fre_parse_atom(FreParser *ps) {
             if (ps->pos + 1 < ps->len && ps->p[ps->pos] == '-' && ps->p[ps->pos + 1] != ']') {
                 ps->pos++;
                 uint8_t end_c = (uint8_t)ps->p[ps->pos++];
+                if ((uint8_t)ch > end_c) { ps->err = true; return; } /* invalid reversed range like [z-a] */
                 for (uint32_t k = (uint8_t)ch; k <= end_c; k++) {
                     cls_set(ps->f->cls[cid], (uint8_t)k);
                     if (ps->f->ignore_case) {
@@ -946,10 +947,36 @@ static void extract_branch_lits(const char *s, size_t len, LitBranch *b) {
 bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
                            bool ignore_case, bool whole_word) {
     memset(p, 0, sizeof(*p));
+    /* Support inline PCRE/Rust regex flags (?i) / (?-i) at pattern start */
+    if (!force_fixed) {
+        while (pat[0] == '(' && pat[1] == '?') {
+            if (pat[2] == 'i' && pat[3] == ')') { ignore_case = true; pat += 4; }
+            else if (pat[2] == '-' && pat[3] == 'i' && pat[4] == ')') { ignore_case = false; pat += 5; }
+            else break;
+        }
+    }
+    /* Fast-path \b<pure_ident>\b -> literal + whole_word (hits zero-disk IdentSlot!) */
+    size_t len = strlen(pat);
+    if (!force_fixed && len >= 5 && len - 4 < sizeof(p->raw_lit) &&
+        pat[0] == '\\' && pat[1] == 'b' && pat[len - 2] == '\\' && pat[len - 1] == 'b') {
+        bool all_id = true;
+        for (size_t k = 2; k < len - 2; k++) {
+            if (!is_word_char((unsigned char)pat[k])) { all_id = false; break; }
+        }
+        if (all_id) {
+            static _Thread_local char wb_buf[256];
+            if (len - 4 < sizeof(wb_buf)) {
+                memcpy(wb_buf, pat + 2, len - 4);
+                wb_buf[len - 4] = '\0';
+                pat = wb_buf;
+                len -= 4;
+                whole_word = true;
+            }
+        }
+    }
     p->ignore_case = ignore_case;
     p->whole_word = whole_word;
 
-    size_t len = strlen(pat);
     if (len == 0) return false;
 
     bool has_meta = false;

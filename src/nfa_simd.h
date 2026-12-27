@@ -33,7 +33,9 @@ static inline bool blitz_nfa_compile_fixed(BlitzGlushkovNfa *nfa, const char *pa
                 for (int c = 'a'; c <= 'z'; c++) cls[c] = 1;
                 cls['_'] = 1;
             } else if (*p == 's') { cls[' '] = cls['\t'] = cls['\r'] = cls['\n'] = 1; }
-            else cls[(uint8_t)*p] = 1;
+            else if (*p == 'b' || *p == 'B' || *p == 'D' || *p == 'W' || *p == 'S' || (*p >= '1' && *p <= '9')) {
+                return false; /* assertions / negated classes / backrefs -> Thompson NFA / ERE */
+            } else cls[(uint8_t)*p] = 1;
             p++;
         } else if (*p == '[') {
             p++;
@@ -44,6 +46,7 @@ static inline bool blitz_nfa_compile_fixed(BlitzGlushkovNfa *nfa, const char *pa
                 if (*p == '-' && p[1] && p[1] != ']') {
                     p++;
                     uint8_t b = (uint8_t)*p++;
+                    if (a > b) return false; /* invalid reversed range like [z-a] */
                     for (int c = a; c <= b; c++) cls[c] = 1;
                 } else cls[a] = 1;
             }

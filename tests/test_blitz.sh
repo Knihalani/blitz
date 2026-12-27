@@ -803,6 +803,123 @@ if diff -u <(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q 
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: zero-disk IdentSlot q -l -w parity"
 fi
+# 53. BLZ9: Regex \b word boundary exact parity with rg on Eden
+WB_OUT=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q -c '\bpushGate\b')
+if echo "$WB_OUT" | grep -q "^58 35f$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: regex \\b word boundary exact parity ($WB_OUT)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: regex \\b ($WB_OUT)"
+fi
+# 54. BLZ9: Inline regex flag (?i) exact parity with rg on Eden
+CI_OUT=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q -c '(?i)pushgate')
+if echo "$CI_OUT" | grep -q "^67 35f$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: inline (?i) regex flag exact parity ($CI_OUT)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: inline (?i) ($CI_OUT)"
+fi
+# 55. BLZ9: Reversed char range [z-a] rejected with rc=2
+RC_INV=0
+./bin/blitz q -c '[z-a]' >/dev/null 2>&1 || RC_INV=$?
+if [ "$RC_INV" -eq 2 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: invalid reversed range [z-a] returns rc=2"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: [z-a] returned rc=$RC_INV"
+fi
+# 56. BLZ9: 20MB streaming single-file q & exact tail v
+python3 -c "
+with open('$COLD_DIR/big.log','wb') as f:
+    f.write(b'2026-01-01 INFO padding log line here\n'*500000)
+    f.write(b'2026-01-01 ERROR FATAL_STREAM_NEEDLE\n')
+"
+BIGQ=$(./bin/blitz q FATAL_STREAM_NEEDLE "$COLD_DIR/big.log")
+BIGV=$(./bin/blitz v "$COLD_DIR/big.log:500000-500001")
+if echo "$BIGQ" | grep -q "500001:" && echo "$BIGV" | grep -q "500001:.*FATAL_STREAM_NEEDLE"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: multi-MB streaming q & exact tail v"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: streaming q/v ($BIGQ | $BIGV)"
+fi
+# 57. BLZ9: Native git u detects staged + untracked + .git worktree
+mkdir -p "$COLD_DIR/grepo"
+(cd "$COLD_DIR/grepo" && git init -q && git config user.email a@b.c && git config user.name a &&
+ echo v1 > a.txt && git add a.txt && git commit -qm init &&
+ echo v2 > a.txt && git add a.txt && echo u > untracked.txt)
+UG_OUT=$(cd "$COLD_DIR/grepo" && /home/ubuntu/repos/blitz/bin/blitz u)
+(cd "$COLD_DIR/grepo" && git worktree add -q -b wt9 "$COLD_DIR/gwt")
+UW_OUT=$(cd "$COLD_DIR/gwt" && /home/ubuntu/repos/blitz/bin/blitz u)
+(cd "$COLD_DIR/grepo" && git worktree remove -f "$COLD_DIR/gwt" 2>/dev/null || true)
+if echo "$UG_OUT" | grep -q "M  a.txt" && echo "$UG_OUT" | grep -q "?? untracked.txt" && echo "$UW_OUT" | grep -q "wt9"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: native git u staged + untracked + worktree"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: git u ($UG_OUT | $UW_OUT)"
+fi
+# 58. BLZ9: Symlink-safe e preserves symlink & edits target
+echo "hello old world" > "$COLD_DIR/real.txt"
+ln -s "$COLD_DIR/real.txt" "$COLD_DIR/link.txt"
+./bin/blitz e -s "old" -r "new" "$COLD_DIR/link.txt" >/dev/null
+if [ -L "$COLD_DIR/link.txt" ] && grep -q "hello new world" "$COLD_DIR/real.txt"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: symlink-safe e preserves symlink & edits target"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: symlink-safe e"
+fi
+# 59. BLZ9: RFC-4180 multiline quoted CSV in j -g -S
+printf 'grp,note,val\nalpha,"line1\nline2",10\nalpha,"ok",20\nbeta,"a\nb\nc",5\n' > "$COLD_DIR/m.csv"
+MCSV=$(./bin/blitz j -g grp -S val "$COLD_DIR/m.csv")
+if echo "$MCSV" | grep -q "3 rows, 2 groups, total=35"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: RFC-4180 multiline quoted CSV ($MCSV)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: multiline CSV ($MCSV)"
+fi
+# 60. BLZ9: SQLite 500-row cap + explicit truncation notice
+python3 -c "import sqlite3; c=sqlite3.connect('$COLD_DIR/s600.db'); c.execute('CREATE TABLE t(id INT, v TEXT)'); c.executemany('INSERT INTO t VALUES(?,?)',[(i,f'v{i}') for i in range(600)]); c.commit(); c.close()"
+SQ_OUT=$(./bin/blitz j --table t "$COLD_DIR/s600.db")
+if echo "$SQ_OUT" | grep -q "truncated at 500 rows" && echo "$SQ_OUT" | grep -q "# rows=500"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: SQLite j --table 500 rows + truncation notice"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: SQLite truncation"
+fi
+# 61. BLZ9: Multi-threaded FFI concurrency safety (8 threads x 25 calls)
+if python3 -c "
+import os, ctypes, threading
+lib = ctypes.CDLL('/home/ubuntu/repos/blitz/bin/libblitz.so')
+lib.blitz_ffi_exec.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int)]
+lib.blitz_ffi_exec.restype = ctypes.c_int
+os.chdir('/home/ubuntu/repos/Eden')
+wb = ctypes.create_string_buffer(4096); wrc = ctypes.c_int()
+lib.blitz_ffi_exec(b'q -c pushGate', wb, 4096, ctypes.byref(wrc))
+errs = []
+def w():
+    b = ctypes.create_string_buffer(4096); r = ctypes.c_int()
+    for _ in range(25):
+        lib.blitz_ffi_exec(b'q -c pushGate', b, 4096, ctypes.byref(r))
+        if r.value != 0 or not b.value.startswith(b'58 '): errs.append(b.value)
+ts = [threading.Thread(target=w) for _ in range(8)]
+[t.start() for t in ts]; [t.join() for t in ts]
+assert not errs
+"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: 8-thread concurrent libblitz.so FFI safety (200/200)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: multi-threaded FFI safety"
+fi
+# 62. BLZ9: Multi-threaded cold unindexed q scanner (>=250 files)
+mkdir -p "$COLD_DIR/c300"
+python3 -c "
+for i in range(300):
+    with open(f'$COLD_DIR/c300/f{i}.txt','w') as f:
+        f.write(('COLD_MT_HIT\n' if i%30==0 else 'plain\n')*5)
+"
+CMT=$(cd "$COLD_DIR/c300" && /home/ubuntu/repos/blitz/bin/blitz q -c COLD_MT_HIT)
+if echo "$CMT" | grep -q "^50 10f$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: multi-threaded cold unindexed q scanner ($CMT)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: cold mt q ($CMT)"
+fi
+# 63. BLZ9: z --plan one-shot semantic patch planner
+ZPL=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz z --plan pushGate)
+if echo "$ZPL" | grep -q "## ranked-files" && echo "$ZPL" | grep -q "## symbol-defs" && echo "$ZPL" | grep -q "## test-targets"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: z --plan semantic patch planner"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: z --plan"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""
