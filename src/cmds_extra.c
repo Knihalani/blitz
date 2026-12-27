@@ -2290,6 +2290,63 @@ static void save_undo_snapshot(const char *fpath) {
     (void)cow_clone_file(fpath, sp);
 }
 
+typedef struct {
+    uint8_t *mm;
+    size_t   start;
+    size_t   end;
+    const uint8_t *old_s;
+    const uint8_t *new_s;
+    size_t   olen;
+    size_t   hits;
+} InplaceJob;
+
+static void *inplace_worker(void *arg) {
+    InplaceJob *j = (InplaceJob *)arg;
+    size_t pos = j->start, hits = 0;
+    while (pos + j->olen <= j->end) {
+        const uint8_t *m = simd_memmem(j->mm + pos, j->end - pos, j->old_s, j->olen);
+        if (!m) break;
+        size_t mp = (size_t)(m - j->mm);
+        memcpy(j->mm + mp, j->new_s, j->olen);
+        pos = mp + j->olen;
+        hits++;
+    }
+    j->hits = hits;
+    return NULL;
+}
+
+static int cmd_e_inplace_mmap(uint8_t *mm, size_t sz, const char *old_s, const char *new_s, size_t olen, size_t *out_hits) {
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int nthr = (sz >= 4U * 1024U * 1024U && !memchr(old_s, '\n', olen) && ncpu > 1) ? (int)(ncpu > 8 ? 8 : ncpu) : 1;
+    if (nthr <= 1) {
+        InplaceJob j = { mm, 0, sz, (const uint8_t *)old_s, (const uint8_t *)new_s, olen, 0 };
+        inplace_worker(&j);
+        *out_hits = j.hits;
+        return 0;
+    }
+    InplaceJob jobs[8];
+    pthread_t th[8];
+    size_t prev = 0;
+    int launched = 0;
+    for (int t = 0; t < nthr; t++) {
+        size_t end = (t == nthr - 1) ? sz : ((size_t)(t + 1) * sz) / (size_t)nthr;
+        if (end < sz) {
+            const uint8_t *nl = (const uint8_t *)memchr(mm + end, '\n', sz - end);
+            end = nl ? (size_t)(nl - mm) + 1 : sz;
+        }
+        if (end <= prev) continue;
+        jobs[launched] = (InplaceJob){ mm, prev, end, (const uint8_t *)old_s, (const uint8_t *)new_s, olen, 0 };
+        prev = end;
+        launched++;
+    }
+    for (int t = 1; t < launched; t++) pthread_create(&th[t], NULL, inplace_worker, &jobs[t]);
+    if (launched > 0) inplace_worker(&jobs[0]);
+    size_t tot = launched > 0 ? jobs[0].hits : 0;
+    for (int t = 1; t < launched; t++) { pthread_join(th[t], NULL); tot += jobs[t].hits; }
+    *out_hits = tot;
+    return 0;
+}
+
 int cmd_e(int argc, char **argv) {
     bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false, dry_run = false;
     bool snap_mode = false, undo_mode = false, sandbox_mode = false, commit_sb = false, discard_sb = false, rename_mode = false;
@@ -2716,15 +2773,8 @@ int cmd_e(int argc, char **argv) {
             uint8_t *mm = (uint8_t *)mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_SHARED, rwfd, 0);
             if (mm != MAP_FAILED) {
                 madvise(mm, sz, MADV_SEQUENTIAL);
-                size_t pos = 0, total_hits = 0;
-                while (pos + olen <= sz) {
-                    const uint8_t *m = simd_memmem(mm + pos, sz - pos, (const uint8_t *)old_s, olen);
-                    if (!m) break;
-                    size_t mp = (size_t)(m - mm);
-                    memcpy(mm + mp, new_s, olen);
-                    pos = mp + olen;
-                    total_hits++;
-                }
+                size_t total_hits = 0;
+                cmd_e_inplace_mmap(mm, sz, old_s, new_s, olen, &total_hits);
                 munmap(mm, sz);
                 close(rwfd);
                 close(fd);

@@ -1088,12 +1088,14 @@ if [ "$(echo "$SH_PSUB" | tr -d ' ')" = "1" ] && [ "$(echo "$SH_BRE" | tr -d ' '
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: psub/BRE/sed-i/-C ($SH_PSUB | $SH_BRE | $SH_SEDI | $SH_C10)"
 fi
-# 82. Shell: in-memory jq fast path (.a.b with -r over stdin & file)
+# 82. Shell: in-memory jq fast path (.a.b with -r over stdin & file) + zero-fork git branch/rev-parse
 SH_JQ=$(./bin/blitz-sh -c 'echo "{\"meta\":{\"ver\":\"2.1\"}}" | jq -r .meta.ver')
-if [ "$SH_JQ" = "2.1" ]; then
-    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork in-memory jq -r .a.b"
+SH_GBR=$(./bin/blitz-sh -c 'git branch --show-current')
+SH_GSHA=$(./bin/blitz-sh -c 'git rev-parse HEAD')
+if [ "$SH_JQ" = "2.1" ] && [ "$SH_GBR" = "$(git branch --show-current)" ] && [ "$SH_GSHA" = "$(git rev-parse HEAD)" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork in-memory jq + git branch/rev-parse ($SH_GBR)"
 else
-    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: in-memory jq ($SH_JQ)"
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: jq/git ($SH_JQ | $SH_GBR | $SH_GSHA)"
 fi
 rm -rf "$COLD_DIR"
 

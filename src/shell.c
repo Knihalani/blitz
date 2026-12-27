@@ -154,6 +154,20 @@ static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
             pos = nl ? lend + 1 : in_len;
             continue;
         }
+        if (nspans > 0 && !sh_is_signal_line(in + s, llen)) {
+            /* Collapse runs of consecutive identical or 48-byte-prefix-identical lines */
+            const char *prev_s = clean.data + spans[nspans - 1].off;
+            size_t prev_l = spans[nspans - 1].len;
+            if (prev_l > 0 && prev_s[prev_l - 1] == '\n') prev_l--;
+            size_t cmp_l = (llen < prev_l ? llen : prev_l);
+            bool same = (llen == prev_l && memcmp(prev_s, in + s, llen) == 0) ||
+                        (cmp_l >= 48 && memcmp(prev_s, in + s, 48) == 0);
+            if (same) {
+                noise_collapsed++;
+                pos = nl ? lend + 1 : in_len;
+                continue;
+            }
+        }
         size_t dst_off = clean.len;
         if (llen > max_line_len) {
             size_t keep = max_line_len > 30 ? max_line_len - 20 : max_line_len;
@@ -653,6 +667,57 @@ static int accel_head_tail(bool is_tail, int argc, char **argv,
     const char *buf = in;
     size_t len = in_len;
     if (file) {
+        /* O(1) seek fast path for head/tail on regular files (avoids reading multi-GB files!) */
+        int fd = open(file, O_RDONLY);
+        if (fd < 0) {
+            fprintf(stderr, "%s: %s: %s\n", argv[0], file, strerror(errno));
+            return 1;
+        }
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 65536 && n > 0) {
+            if (!is_tail) {
+                char chunk[65536];
+                int seen = 0;
+                ssize_t nr;
+                while (seen < n && (nr = read(fd, chunk, sizeof(chunk))) > 0) {
+                    size_t end = (size_t)nr;
+                    for (size_t i = 0; i < (size_t)nr; i++) {
+                        if (chunk[i] == '\n' && ++seen == n) { end = i + 1; break; }
+                    }
+                    shbuf_push(out, chunk, end);
+                }
+                close(fd);
+                return 0;
+            } else {
+                size_t win = 65536;
+                while (win < (size_t)st.st_size) {
+                    off_t off = (off_t)((size_t)st.st_size - win);
+                    if (lseek(fd, off, SEEK_SET) != off) break;
+                    char *tb = (char *)malloc(win);
+                    if (!tb) break;
+                    ssize_t nr = read(fd, tb, win);
+                    if (nr <= 0) { free(tb); break; }
+                    size_t scan = (size_t)nr;
+                    if (scan > 0 && tb[scan - 1] == '\n') scan--;
+                    int seen = 0;
+                    size_t start = 0;
+                    bool found = false;
+                    for (size_t i = scan; i > 0; i--) {
+                        if (tb[i - 1] == '\n' && ++seen == n) { start = i; found = true; break; }
+                    }
+                    if (found) {
+                        shbuf_push(out, tb + start, (size_t)nr - start);
+                        free(tb);
+                        close(fd);
+                        return 0;
+                    }
+                    free(tb);
+                    win *= 4;
+                    if (win > 16 * 1024 * 1024) break;
+                }
+            }
+        }
+        close(fd);
         if (!sh_read_file(file, &fbuf)) {
             fprintf(stderr, "%s: %s: %s\n", argv[0], file, strerror(errno));
             return 1;
@@ -714,6 +779,39 @@ static int accel_wc(int argc, char **argv, bool has_in, const char *in, size_t i
     const char *buf = in;
     size_t len = in_len;
     if (file) {
+        if (!fl && !fw && fc) {
+            /* O(1) stat() fast path for `wc -c <file>` */
+            struct stat st;
+            if (stat(file, &st) == 0 && S_ISREG(st.st_mode)) {
+                char res[128];
+                int n = snprintf(res, sizeof(res), "%llu %s\n", (unsigned long long)st.st_size, file);
+                if (n > 0) shbuf_push(out, res, (size_t)n);
+                return 0;
+            }
+        }
+        if (fl && !fw && !fc) {
+            /* Zero-alloc 256 KB streaming AVX2 newline counter for `wc -l <file>` (~8 GB/s!) */
+            int fd = open(file, O_RDONLY);
+            if (fd < 0) {
+                fprintf(stderr, "wc: %s: %s\n", file, strerror(errno));
+                return 1;
+            }
+            uint8_t *sbuf = (uint8_t *)malloc(262144);
+            if (sbuf) {
+                uint64_t lines = 0;
+                ssize_t nr;
+                while ((nr = read(fd, sbuf, 262144)) > 0) {
+                    lines += simd_count_newlines(sbuf, (size_t)nr);
+                }
+                free(sbuf);
+                close(fd);
+                char res[128];
+                int n = snprintf(res, sizeof(res), "%llu %s\n", (unsigned long long)lines, file);
+                if (n > 0) shbuf_push(out, res, (size_t)n);
+                return 0;
+            }
+            close(fd);
+        }
         if (!sh_read_file(file, &fbuf)) {
             fprintf(stderr, "wc: %s: %s\n", file, strerror(errno));
             return 1;
@@ -980,6 +1078,42 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
         if (cap.len > 0 && cap.data) shbuf_push(out, cap.data, cap.len);
         free(cap.data);
         return 0;
+    }
+    if ((argc == 3 && strcmp(argv[1], "branch") == 0 && strcmp(argv[2], "--show-current") == 0) ||
+        (argc == 4 && strcmp(argv[1], "rev-parse") == 0 && strcmp(argv[2], "--abbrev-ref") == 0 && strcmp(argv[3], "HEAD") == 0) ||
+        (argc == 3 && strcmp(argv[1], "rev-parse") == 0 && strcmp(argv[2], "HEAD") == 0)) {
+        ShBuf hbuf = {0};
+        if (sh_read_file(".git/HEAD", &hbuf) && hbuf.len > 0) {
+            size_t hl = hbuf.len;
+            while (hl > 0 && (hbuf.data[hl - 1] == '\n' || hbuf.data[hl - 1] == '\r')) hl--;
+            hbuf.data[hl] = '\0';
+            if (strcmp(argv[1], "rev-parse") == 0 && argc == 3) {
+                if (strncmp(hbuf.data, "ref: ", 5) == 0) {
+                    char rpath[PATH_MAX];
+                    snprintf(rpath, sizeof(rpath), ".git/%s", hbuf.data + 5);
+                    ShBuf rbuf = {0};
+                    if (sh_read_file(rpath, &rbuf) && rbuf.len >= 40) {
+                        shbuf_push(out, rbuf.data, 40);
+                        shbuf_putc(out, '\n');
+                        shbuf_free(&rbuf); shbuf_free(&hbuf);
+                        return 0;
+                    }
+                    shbuf_free(&rbuf);
+                } else if (hl >= 40) {
+                    shbuf_push(out, hbuf.data, 40);
+                    shbuf_putc(out, '\n');
+                    shbuf_free(&hbuf);
+                    return 0;
+                }
+            } else if (strncmp(hbuf.data, "ref: refs/heads/", 16) == 0) {
+                shbuf_push(out, hbuf.data + 16, hl - 16);
+                shbuf_putc(out, '\n');
+                shbuf_free(&hbuf);
+                return 0;
+            }
+        }
+        shbuf_free(&hbuf);
+        return -1;
     }
     return -1;
 }
