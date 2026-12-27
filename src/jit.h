@@ -27,4 +27,15 @@ void blitz_jit_free(BlitzJitCode *jc);
 /* Global shared JIT DFA runner (compiled once per process, zero per-query mmap overhead!) */
 BlitzJitDfaFn blitz_jit_get_dfa_runner(uint8_t start_state);
 
+/* Breakthrough 4: Native x86_64 SSE2 JIT for `j -w` numeric filter predicates
+ * op: 0:>, 1:>=, 2:<, 3:<=, 4:==, 5:!= */
+typedef int (*BlitzJitNumPredFn)(double val);
+typedef struct {
+    void             *mem;
+    size_t            size;
+    BlitzJitNumPredFn fn;
+} BlitzJitNumPred;
+bool blitz_jit_compile_num_pred(BlitzJitNumPred *out, int op, double threshold);
+void blitz_jit_free_num_pred(BlitzJitNumPred *jp);
+
 #endif /* BLITZ_JIT_H */

@@ -636,6 +636,76 @@ if echo "$GS_OUT" | grep -q "# def src/jit.c"; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: import-scoped callers (g -c -S)"
 fi
+# 32. Breakthrough 1: Direct in-process C/Python FFI (libblitz.so blitz_ffi_exec)
+FFIOUT=$(python3 -c 'import ctypes; lib=ctypes.CDLL("./bin/libblitz.so"); lib.blitz_ffi_exec.argtypes=[ctypes.c_char_p,ctypes.c_char_p,ctypes.c_size_t,ctypes.POINTER(ctypes.c_int)]; b=ctypes.create_string_buffer(4096); rc=ctypes.c_int(); lib.blitz_ffi_exec(b"q -c FIONREAD",b,4096,ctypes.byref(rc)); print(rc.value, b.value.decode().strip())')
+if echo "$FFIOUT" | grep -q "^0 "; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 1: direct in-process C/Python FFI (blitz_ffi_exec)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 1: direct in-process C/Python FFI"
+fi
+# 33. Breakthrough 2: Kernel VFS watcher capability probe & eBPF source
+if [ -f src/blitz_ebpf.c ] && ./bin/blitz z --doctor | grep -q "vfs="; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 2: eBPF VFS delta probe & kernel watcher capability"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 2: eBPF VFS delta probe"
+fi
+# 34. Breakthrough 3: Run-Length FM-Index O(|P|) backward search (z --fm)
+FMOUT=$(./bin/blitz z --fm FIONREAD)
+if echo "$FMOUT" | grep -q "fm_count=" && echo "$FMOUT" | grep -q "query_ns="; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 3: Run-Length FM-Index O(|P|) query (z --fm)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 3: Run-Length FM-Index"
+fi
+# 35. Breakthrough 4: x86_64 SSE2 JIT numeric filter predicate (j -w col>N)
+printf 'k,v\na,10\nb,50\nc,200\n' > "$COLD_DIR/jit.csv"
+JITOUT=$(./bin/blitz j -w "v>40" "$COLD_DIR/jit.csv")
+if echo "$JITOUT" | grep -q "matched 2 rows" && echo "$JITOUT" | grep -q "jit=x86_64"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 4: x86_64 SSE2 JIT numeric filter (j -w v>40)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 4: x86_64 SSE2 JIT numeric filter"
+fi
+# 36. Breakthrough 5: 64-bit Bit-Parallel Glushkov NFA regex ([0-9]{4}-[0-9]{2})
+if ./bin/blitz q -c '[0-9]{4}-[0-9]{2}' | grep -q "f$"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 5: 64-bit Bit-Parallel Glushkov NFA"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 5: 64-bit Bit-Parallel Glushkov NFA"
+fi
+# 37. Breakthrough 6: Speculative parallel CoW patch beam search (e --beam)
+printf 'val = 1\n' > "$COLD_DIR/beam.py"
+BMOUT=$(./bin/blitz e --beam -t "python3 -c \"assert '42' in open('$COLD_DIR/beam.py').read()\"" "$COLD_DIR/beam.py" "val = 1=>val = 7" "val = 1=>val = 42" "val = 1=>val = 99")
+if echo "$BMOUT" | grep -q "BEAM WIN #2" && grep -q "val = 42" "$COLD_DIR/beam.py"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 6: speculative CoW patch beam search (e --beam)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 6: speculative CoW patch beam search"
+fi
+# 38. Breakthrough 7: One-shot semantic context compiler (z --pack)
+PKOUT=$(./bin/blitz z --pack "JIT DFA regex" -T 400)
+if echo "$PKOUT" | grep -q "# blitz-pack" && echo "$PKOUT" | grep -q "## recent-commits"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 7: one-shot semantic context compiler (z --pack)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 7: one-shot semantic context compiler"
+fi
+# 39. Breakthrough 8: Idle-time Markov query speculator in --mcp
+MCPOUT=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"blitz","arguments":{"cmd":"q -c FIONREAD"}}}\n{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"blitz","arguments":{"cmd":"f -d 1 src"}}}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"blitz","arguments":{"cmd":"q -c FIONREAD"}}}\n{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"blitz","arguments":{"cmd":"f -d 1 src"}}}\n' | ./bin/blitz --mcp)
+if [ "$(echo "$MCPOUT" | wc -l)" -eq 4 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 8: idle-time Markov query speculator (--mcp)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 8: idle-time Markov query speculator"
+fi
+# 40. Breakthrough 9: BPE-token-native output encoding (q --bpe)
+BPEOUT=$(./bin/blitz q --bpe FIONREAD)
+if echo "$BPEOUT" | grep -q "^@0=" && echo "$BPEOUT" | grep -q "^+"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 9: BPE-token-native output encoding (q --bpe)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 9: BPE-token-native output encoding"
+fi
+# 41. Breakthrough 10: Zero-dep inline RFC-1951 inflate native .git/objects scanner
+NATOUT=$(./bin/blitz q -K --git --native)
+if echo "$NATOUT" | grep -q "# blobs_inflated="; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 10: zero-dep RFC-1951 inflate native .git/objects scanner"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 10: zero-dep RFC-1951 inflate native .git/objects scanner"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

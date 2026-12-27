@@ -6,7 +6,7 @@ CFLAGS := -O3 -march=native -mtune=native -flto=auto -fno-plt -fomit-frame-point
 LDFLAGS := -O3 -march=native -flto=auto -Wl,--gc-sections -pthread
 
 SRCS := src/jit.c src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c src/ffi.c
-HDRS := src/blitz.h src/simd.h src/struct_idx.h src/roaring.h src/lz4_mini.h src/iouring_mini.h src/shm_bus.h src/blitz_abi.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
+HDRS := src/blitz.h src/simd.h src/struct_idx.h src/roaring.h src/lz4_mini.h src/iouring_mini.h src/shm_bus.h src/blitz_abi.h src/vfs_watch.h src/fm_index.h src/nfa_simd.h src/git_native.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
 
 CMDS := q f v o k n u b z w g j t e
 

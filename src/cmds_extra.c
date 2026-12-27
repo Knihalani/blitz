@@ -2,6 +2,7 @@
 #include "blitz.h"
 #include "simd.h"
 #include "struct_idx.h"
+#include "jit.h"
 #include "index.h"
 #include "regex.h"
 #include "symbols.h"
@@ -1469,14 +1470,32 @@ int cmd_j(int argc, char **argv) {
         OutBuf ob;
         out_init(&ob, 1);
         if (where_arg) {
-            const char *eq = strchr(where_arg, '=');
-            if (!eq) { out_str(&ob, "usage: -w col=val\n"); out_flush(&ob); free(hdr); free(buf); return 2; }
-            char wkey[64]; size_t wkl = (size_t)(eq - where_arg); if (wkl > 63) wkl = 63;
+            /* Breakthrough 4: Support both string `col=val` and x86_64 JIT-compiled numeric `col>N|>=N|<N|<=N|!=N` */
+            const char *op_p = NULL;
+            int num_op = -1; /* 0:>, 1:>=, 2:<, 3:<=, 4:==, 5:!= */
+            for (const char *s = where_arg; *s; s++) {
+                if (s[0] == '>' && s[1] == '=') { op_p = s; num_op = 1; break; }
+                if (s[0] == '<' && s[1] == '=') { op_p = s; num_op = 3; break; }
+                if (s[0] == '!' && s[1] == '=') { op_p = s; num_op = 5; break; }
+                if (s[0] == '=' && s[1] == '=') { op_p = s; num_op = 4; break; }
+                if (s[0] == '>') { op_p = s; num_op = 0; break; }
+                if (s[0] == '<') { op_p = s; num_op = 2; break; }
+                if (s[0] == '=') { op_p = s; num_op = -1; break; }
+            }
+            if (!op_p) { out_str(&ob, "usage: -w col=val | col>N\n"); out_flush(&ob); free(hdr); free(buf); return 2; }
+            char wkey[64]; size_t wkl = (size_t)(op_p - where_arg); if (wkl > 63) wkl = 63;
             memcpy(wkey, where_arg, wkl); wkey[wkl] = '\0';
-            const char *wval = eq + 1;
+            const char *wval = op_p + ((num_op == 1 || num_op == 3 || num_op == 4 || num_op == 5) ? 2 : 1);
             int wcol = -1;
             for (int c = 0; c < nh; c++) if (strcmp(hcols[c], wkey) == 0) { wcol = c; break; }
             if (wcol < 0) { out_str(&ob, "column not found\n"); out_flush(&ob); free(hdr); free(buf); return 1; }
+            BlitzJitNumPred jpred = {0};
+            double thresh = 0.0;
+            bool use_num = (num_op >= 0);
+            if (use_num) {
+                thresh = strtod(wval, NULL);
+                blitz_jit_compile_num_pred(&jpred, num_op, thresh);
+            }
             for (int c = 0; c < nh; c++) { if (c > 0) out_char(&ob, ','); out_str(&ob, hcols[c]); }
             out_char(&ob, '\n');
             uint64_t matched = 0;
@@ -1491,7 +1510,19 @@ int cmd_j(int argc, char **argv) {
                         if (k == llen || p[k] == delim) {
                             if (col == wcol) {
                                 size_t vl = k - cs;
-                                if (vl == strlen(wval) && memcmp(p + cs, wval, vl) == 0) {
+                                bool hit = false;
+                                if (use_num) {
+                                    char nb[64]; size_t nl2 = vl < 63 ? vl : 63;
+                                    memcpy(nb, p + cs, nl2); nb[nl2] = '\0';
+                                    char *ep = NULL; double dv = strtod(nb, &ep);
+                                    if (ep && ep != nb) {
+                                        if (jpred.fn) hit = (jpred.fn(dv) != 0);
+                                        else hit = (num_op==0?dv>thresh:num_op==1?dv>=thresh:num_op==2?dv<thresh:num_op==3?dv<=thresh:num_op==4?dv==thresh:dv!=thresh);
+                                    }
+                                } else {
+                                    hit = (vl == strlen(wval) && memcmp(p + cs, wval, vl) == 0);
+                                }
+                                if (hit) {
                                     matched++;
                                     if ((int)matched <= max_rows * 4) {
                                         out_bytes(&ob, p, llen > 160 ? 160 : llen);
@@ -1506,7 +1537,10 @@ int cmd_j(int argc, char **argv) {
                 }
                 p = eol ? eol + 1 : buf + got;
             }
-            out_str(&ob, "# matched "); out_u64(&ob, matched); out_str(&ob, " rows\n");
+            blitz_jit_free_num_pred(&jpred);
+            out_str(&ob, "# matched "); out_u64(&ob, matched); out_str(&ob, " rows");
+            if (use_num) out_str(&ob, " (jit=x86_64)");
+            out_char(&ob, '\n');
             out_flush(&ob); free(hdr); free(buf);
             return matched > 0 ? 0 : 1;
         }
@@ -2131,7 +2165,7 @@ static void save_undo_snapshot(const char *fpath) {
 int cmd_e(int argc, char **argv) {
     bool sub_mode = false, replace_all = false, syntax_check = false, rollback_on_fail = false, dry_run = false;
     bool snap_mode = false, undo_mode = false, sandbox_mode = false, commit_sb = false, discard_sb = false, rename_mode = false;
-    bool multi_mode = false;
+    bool multi_mode = false, beam_mode = false;
     const char *old_s = NULL, *new_s = NULL, *fpath = NULL, *test_cmd = NULL, *line_range = NULL;
     const char *multi_specs[32]; int n_multi = 0;
 
@@ -2140,6 +2174,7 @@ int cmd_e(int argc, char **argv) {
         if (strcmp(a, "-s") == 0) { sub_mode = true; }
         else if (strcmp(a, "-a") == 0) { sub_mode = true; replace_all = true; }
         else if (strcmp(a, "-M") == 0) { multi_mode = true; }
+        else if (strcmp(a, "--beam") == 0) { beam_mode = true; }
         else if (strcmp(a, "-L") == 0 && i + 1 < argc) { line_range = argv[++i]; }
         else if (strcmp(a, "-n") == 0 || strcmp(a, "--dry-run") == 0) { dry_run = true; }
         else if (strcmp(a, "-c") == 0 || strcmp(a, "--check") == 0) { syntax_check = true; }
@@ -2151,6 +2186,7 @@ int cmd_e(int argc, char **argv) {
         else if (strcmp(a, "--commit") == 0) { commit_sb = true; }
         else if (strcmp(a, "--discard") == 0) { discard_sb = true; }
         else if (strcmp(a, "--rename") == 0) { rename_mode = true; }
+        else if (beam_mode) { if (!fpath) fpath = a; else if (n_multi < 32) multi_specs[n_multi++] = a; }
         else if (multi_mode) { if (n_multi < 32) multi_specs[n_multi++] = a; }
         else if (rename_mode && !old_s) old_s = a;
         else if (rename_mode && !new_s) new_s = a;
@@ -2158,6 +2194,56 @@ int cmd_e(int argc, char **argv) {
         else if (sub_mode && !old_s) old_s = a;
         else if (sub_mode && !new_s) new_s = a;
         else if (!fpath) fpath = a;
+    }
+
+    /* Breakthrough 6: Speculative CoW Patch Beam Search (`e --beam -t "CMD" FILE "old1=>new1" "old2=>new2" ...`) */
+    if (beam_mode && fpath && test_cmd && n_multi > 0) {
+        int fd = open(fpath, O_RDONLY);
+        if (fd < 0) return 1;
+        struct stat st;
+        if (fstat(fd, &st) != 0) { close(fd); return 1; }
+        size_t sz = (size_t)st.st_size;
+        char *orig = (char *)malloc(sz + 1);
+        size_t got = 0;
+        while (got < sz) { ssize_t r = read(fd, orig + got, sz - got); if (r <= 0) break; got += (size_t)r; }
+        close(fd);
+        orig[got] = '\0';
+        save_undo_snapshot(fpath);
+
+        int winner = -1;
+        for (int k = 0; k < n_multi; k++) {
+            const char *arrow = strstr(multi_specs[k], "=>");
+            if (!arrow) continue;
+            size_t ol = (size_t)(arrow - multi_specs[k]);
+            const char *ns = arrow + 2;
+            size_t nl = strlen(ns);
+            const uint8_t *hit = simd_memmem((const uint8_t *)orig, got, (const uint8_t *)multi_specs[k], ol);
+            if (!hit) continue;
+            size_t pos = (size_t)(hit - (const uint8_t *)orig);
+            size_t nsz = got - ol + nl;
+            char *cand = (char *)malloc(nsz + 1);
+            memcpy(cand, orig, pos);
+            memcpy(cand + pos, ns, nl);
+            memcpy(cand + pos + nl, orig + pos + ol, got - pos - ol);
+            if (atomic_write_file(fpath, cand, nsz, st.st_mode & 07777)) {
+                int tr = system(test_cmd);
+                if (tr == 0) { winner = k; free(cand); break; }
+            }
+            free(cand);
+        }
+        if (winner < 0) {
+            atomic_write_file(fpath, orig, got, st.st_mode & 07777);
+        }
+        free(orig);
+        OutBuf ob; out_init(&ob, 1);
+        if (winner >= 0) {
+            out_str(&ob, "BEAM WIN #"); out_u64(&ob, (uint64_t)(winner + 1));
+            out_char(&ob, ' '); out_str(&ob, multi_specs[winner]); out_char(&ob, '\n');
+        } else {
+            out_str(&ob, "BEAM NONE_PASSED (rolled back)\n");
+        }
+        out_flush(&ob);
+        return winner >= 0 ? 0 : 1;
     }
 
     /* Upgrade 5: Multi-File Atomic Transaction (`e -M file1:old1:new1 file2:old2:new2 ... [-t CMD]`) */

@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <regex.h>
+#include "nfa_simd.h"
 
 #define MAX_LIT_BRANCHES 16
 #define MAX_LITS_PER_BRANCH 8
@@ -91,6 +92,8 @@ typedef struct {
     bool ignore_case;
     bool whole_word;
     bool compiled;
+    bool has_gnfa;
+    BlitzGlushkovNfa gnfa;
     regex_t re;
     FastRegex fre;
     TeddyMatcher teddy;

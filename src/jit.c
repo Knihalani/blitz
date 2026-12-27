@@ -144,6 +144,48 @@ BlitzJitDfaFn blitz_jit_get_dfa_runner(uint8_t start_state) {
     return g_jit_start0.fn;
 }
 
+/* Breakthrough 4: Emit native x86_64 SSE2 numeric predicate:
+ *   movabs rax, imm64(threshold)
+ *   movq   xmm1, rax
+ *   ucomisd xmm0, xmm1
+ *   set<cc> al
+ *   movzx  eax, al
+ *   ret
+ */
+bool blitz_jit_compile_num_pred(BlitzJitNumPred *out, int op, double threshold) {
+    memset(out, 0, sizeof(*out));
+    if (op < 0 || op > 5) return false;
+    size_t pg = 4096;
+    void *mem = mmap(NULL, pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return false;
+    uint8_t *p = (uint8_t *)mem;
+    size_t n = 0;
+    uint64_t bits = 0;
+    memcpy(&bits, &threshold, 8);
+    /* 48 B8 <imm64> : movabs rax, bits */
+    p[n++] = 0x48; p[n++] = 0xB8;
+    memcpy(p + n, &bits, 8); n += 8;
+    /* 66 48 0F 6E C8 : movq xmm1, rax */
+    p[n++] = 0x66; p[n++] = 0x48; p[n++] = 0x0F; p[n++] = 0x6E; p[n++] = 0xC8;
+    /* 66 0F 2E C1 : ucomisd xmm0, xmm1 */
+    p[n++] = 0x66; p[n++] = 0x0F; p[n++] = 0x2E; p[n++] = 0xC1;
+    /* 0F <cc> C0 : set<cc> al (a=97, ae=93, b=92, be=96, e=94, ne=95) */
+    static const uint8_t cc_op[6] = { 0x97, 0x93, 0x92, 0x96, 0x94, 0x95 };
+    p[n++] = 0x0F; p[n++] = cc_op[op]; p[n++] = 0xC0;
+    /* 0F B6 C0 : movzx eax, al */
+    p[n++] = 0x0F; p[n++] = 0xB6; p[n++] = 0xC0;
+    /* C3 : ret */
+    p[n++] = 0xC3;
+    if (mprotect(mem, pg, PROT_READ | PROT_EXEC) != 0) { munmap(mem, pg); return false; }
+    out->mem = mem; out->size = pg;
+    out->fn = (BlitzJitNumPredFn)(uintptr_t)mem;
+    return true;
+}
+
+void blitz_jit_free_num_pred(BlitzJitNumPred *jp) {
+    if (jp && jp->mem) { munmap(jp->mem, jp->size); jp->mem = NULL; jp->fn = NULL; }
+}
+
 #else
 
 bool blitz_jit_compile_dfa(BlitzJitCode *out, uint8_t start_state) {
@@ -155,5 +197,9 @@ BlitzJitDfaFn blitz_jit_get_dfa_runner(uint8_t start_state) {
     (void)start_state;
     return NULL;
 }
+bool blitz_jit_compile_num_pred(BlitzJitNumPred *out, int op, double threshold) {
+    (void)out; (void)op; (void)threshold; return false;
+}
+void blitz_jit_free_num_pred(BlitzJitNumPred *jp) { (void)jp; }
 
 #endif

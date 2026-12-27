@@ -50,7 +50,7 @@ int blitz_ffi_exec(const char *cmd_line, char *out_buf, size_t out_cap, int *exi
         return -2;
     }
 
-    BlitzMemCapture cap = { NULL, 0, 0 };
+    BlitzMemCapture cap = {0};
     BlitzMemCapture *prev = g_blitz_capture;
     g_blitz_capture = &cap;
     int rc = blitz_dispatch(argv[0][0], argc, argv);

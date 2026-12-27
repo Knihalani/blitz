@@ -116,9 +116,21 @@ static void json_extract_id(const char *json, char *out, size_t cap) {
     if (w == 0) snprintf(out, cap, "null");
 }
 
-/* Zero-copy in-memory JSON-RPC 2.0 MCP stdio server (`blitz --mcp`): ~5 us/call, 0 tmpfile/dup2! */
+/* Breakthrough 8: Idle-Time Markov Query Speculator + L2 Prefetch Cache for `--mcp` */
+typedef struct {
+    uint64_t prev_hash;
+    char     next_cmd[256];
+} MarkovEdge;
+
 static int run_mcp(void) {
     char line[32768];
+    MarkovEdge markov[32];
+    memset(markov, 0, sizeof(markov));
+    uint64_t prev_cmd_hash = 0;
+    char spec_cmd[256] = "";
+    char *spec_data = NULL;
+    size_t spec_len = 0;
+    int spec_rc = 0;
     while (fgets(line, sizeof(line), stdin)) {
         char id[128], method[128];
         json_extract_id(line, id, sizeof(id));
@@ -169,23 +181,62 @@ static int run_mcp(void) {
                 fflush(stdout);
                 continue;
             }
-            BlitzMemCapture cap = {0};
-            g_blitz_capture = &cap;
-            char *argv[128];
-            int argc = split_cmdline(cmd, argv, 128);
-            int rc = 2;
-            if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
-                rc = blitz_dispatch(argv[0][0], argc, argv);
+            char cmd_copy[256];
+            snprintf(cmd_copy, sizeof(cmd_copy), "%s", cmd);
+            uint64_t chash = blitz_hash64(cmd_copy, strlen(cmd_copy));
+            bool is_ro = (cmd[0] == 'q' || cmd[0] == 'f' || cmd[0] == 'v' || cmd[0] == 'o' || cmd[0] == 'k' || cmd[0] == 'g' || cmd[0] == 'w');
+
+            if (is_ro && spec_data && strcmp(cmd, spec_cmd) == 0) {
+                printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
+                       id, spec_rc != 0 ? "true" : "false");
+                json_write_escaped(spec_data, spec_len);
+                fputs("}]}}\n", stdout);
+                fflush(stdout);
+            } else {
+                BlitzMemCapture cap = {0};
+                g_blitz_capture = &cap;
+                char *argv[128];
+                int argc = split_cmdline(cmd, argv, 128);
+                int rc = 2;
+                if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
+                    rc = blitz_dispatch(argv[0][0], argc, argv);
+                }
+                g_blitz_capture = NULL;
+                printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
+                       id, rc != 0 ? "true" : "false");
+                json_write_escaped(cap.data ? cap.data : "", cap.len);
+                fputs("}]}}\n", stdout);
+                fflush(stdout);
+                free(cap.data);
             }
-            g_blitz_capture = NULL;
-            printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
-                   id, rc != 0 ? "true" : "false");
-            json_write_escaped(cap.data ? cap.data : "", cap.len);
-            fputs("}]}}\n", stdout);
-            fflush(stdout);
-            free(cap.data);
+
+            if (prev_cmd_hash && is_ro) {
+                uint32_t sl = (uint32_t)(prev_cmd_hash & 31U);
+                markov[sl].prev_hash = prev_cmd_hash;
+                snprintf(markov[sl].next_cmd, sizeof(markov[sl].next_cmd), "%s", cmd_copy);
+            }
+            if (!is_ro) { free(spec_data); spec_data = NULL; spec_cmd[0] = '\0'; }
+            else {
+                uint32_t nsl = (uint32_t)(chash & 31U);
+                if (markov[nsl].prev_hash == chash && markov[nsl].next_cmd[0] && strcmp(markov[nsl].next_cmd, spec_cmd) != 0) {
+                    char pcmd[256];
+                    snprintf(pcmd, sizeof(pcmd), "%s", markov[nsl].next_cmd);
+                    BlitzMemCapture scap = {0};
+                    g_blitz_capture = &scap;
+                    char *sargv[64];
+                    int sargc = split_cmdline(pcmd, sargv, 64);
+                    int src = 2;
+                    if (sargc > 0 && sargv[0][0] && sargv[0][1] == '\0') src = blitz_dispatch(sargv[0][0], sargc, sargv);
+                    g_blitz_capture = NULL;
+                    free(spec_data);
+                    spec_data = scap.data; spec_len = scap.len; spec_rc = src;
+                    snprintf(spec_cmd, sizeof(spec_cmd), "%s", markov[nsl].next_cmd);
+                }
+            }
+            prev_cmd_hash = chash;
         }
     }
+    free(spec_data);
     return 0;
 }
 

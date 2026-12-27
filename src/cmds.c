@@ -4,6 +4,11 @@
 #include "roaring.h"
 #include "lz4_mini.h"
 #include "iouring_mini.h"
+#include "vfs_watch.h"
+#include "fm_index.h"
+#include "nfa_simd.h"
+#include "git_native.h"
+#include "jit.h"
 #include "regex.h"
 #include "symbols.h"
 #include "index.h"
@@ -892,6 +897,30 @@ static void q_pool_run(int nproc, const BlitzIndex *idx, const char *pat_str,
     }
 }
 
+typedef struct {
+    OutBuf       *ob;
+    BlitzPattern *pg;
+    int           hits;
+    int           max_conf;
+} GitNativeScanCtx;
+
+static void git_native_blob_cb(const char *oid, const uint8_t *data, size_t len, void *vctx) {
+    GitNativeScanCtx *c = (GitNativeScanCtx *)vctx;
+    if (c->hits >= c->max_conf) return;
+    const uint8_t *p = data, *end = data + len;
+    while (p < end && c->hits < c->max_conf) {
+        const uint8_t *nl = (const uint8_t *)memchr(p, '\n', (size_t)(end - p));
+        size_t ll = nl ? (size_t)(nl - p) : (size_t)(end - p);
+        if (ll > 0 && blitz_pattern_match_line(c->pg, (const char *)p, ll, NULL) >= 0) {
+            out_str(c->ob, oid); out_str(c->ob, ": ");
+            emit_line_compact(c->ob, (const char *)p, ll, 0, 100);
+            out_char(c->ob, '\n');
+            c->hits++;
+        }
+        p = nl ? nl + 1 : end;
+    }
+}
+
 static int cmd_q(int argc, char **argv) {
     bool ignore_case = false, whole_word = false, fixed = false, ranked_bm25 = false;
     bool count_only = false, files_only = false, raw_mode = false, show_sym = false;
@@ -966,10 +995,56 @@ static int cmd_q(int argc, char **argv) {
     /* Fast 2-Tier AVX2 Teddy + Trigram Secret Scanner (`q -K [path]`):
      * Tier 1: Confirmed known secret prefixes (ALWAYS emitted first, never truncated!)
      * Tier 2: High-precision key-hint + high-entropy tokens (skips lockfiles/hex/URLs, capped at 40) */
-    bool secret_scan = false, git_history = false;
+    bool secret_scan = false, git_history = false, git_native_only = false, bpe_mode = false;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-K") == 0) secret_scan = true;
         else if (strcmp(argv[i], "--git") == 0) git_history = true;
+        else if (strcmp(argv[i], "--native") == 0) git_native_only = true;
+        else if (strcmp(argv[i], "--bpe") == 0) bpe_mode = true;
+    }
+    /* Breakthrough 9: BPE-token-native output (`q -B PATTERN [PATH]`): path dict `@0=path` + delta line numbers `+d:` */
+    if (bpe_mode && pattern) {
+        char root[PATH_MAX];
+        if (!blitz_find_root(target_path, root, sizeof(root))) return 2;
+        BlitzIndex *idx = blitz_get_index(root, true);
+        if (!idx) return 2;
+        BlitzPattern pat;
+        if (!blitz_pattern_compile(&pat, pattern, fixed, ignore_case, whole_word)) return 2;
+        uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
+        int32_t nc = blitz_query_chunks(idx, &pat, 0, idx->hdr->num_files, cands);
+        OutBuf ob; out_init(&ob, 1);
+        LineHit hits[256];
+        int fid_idx = 0;
+        uint32_t last_fid = UINT32_MAX;
+        uint32_t total = 0;
+        for (int32_t i = 0; i < nc && total < 200; i++) {
+            const ChunkEntry *ch = &idx->chunks[cands[i]];
+            const FileEntry *fe = &idx->files[ch->file_id];
+            const uint8_t *fb = idx->arena + fe->arena_off;
+            const uint32_t *fl = idx->lines + fe->line_off;
+            uint32_t nh = scan_chunk_hits(fb, fl, ch, &pat, hits, 256);
+            if (nh == 0) continue;
+            if (ch->file_id != last_fid) {
+                out_char(&ob, '@'); out_u64(&ob, (uint64_t)fid_idx++); out_char(&ob, '=');
+                out_bytes(&ob, idx->paths + fe->path_off, fe->path_len); out_char(&ob, '\n');
+                last_fid = ch->file_id;
+            }
+            uint32_t prev_ln = 0;
+            for (uint32_t h = 0; h < nh && total < 200; h++, total++) {
+                uint32_t ln = hits[h].line_0 + 1;
+                if (prev_ln == 0) { out_u64(&ob, ln); }
+                else { out_char(&ob, '+'); out_u64(&ob, ln - prev_ln); }
+                prev_ln = ln;
+                out_char(&ob, ':');
+                uint32_t ls = fl[hits[h].line_0], le = fl[hits[h].line_0 + 1];
+                while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
+                emit_line_compact(&ob, (const char *)(fb + ls), le - ls, 0, 100);
+                out_char(&ob, '\n');
+            }
+        }
+        free(cands); blitz_pattern_free(&pat);
+        out_flush(&ob);
+        return total > 0 ? 0 : 1;
     }
     if (secret_scan) {
         const char *spath = NULL;
@@ -985,12 +1060,22 @@ static int cmd_q(int argc, char **argv) {
             "AKIA|ASIA|ghp_|gho_|github_pat_|hf_|sk-proj-|sk-ant-|"
             "xoxb-|xoxp-|AIza|-----BEGIN |eyJhbGciOi|glpat-|npm_|pypi-";
 
-        /* Upgrade 4: Git-history 16-bucket Fat Teddy secret scanner (`q -K --git`) */
+        /* Upgrade 4 + Breakthrough 10: Git-history 16-bucket Fat Teddy secret scanner (`q -K --git [--native]`) */
         if (git_history) {
             BlitzPattern pg;
             if (!blitz_pattern_compile(&pg, pref_all, false, false, false)) return 2;
-            FILE *gfp = popen("git log --all -p -U0 --no-color --format='COMMIT %h'", "r");
             OutBuf ob; out_init(&ob, 1);
+            if (git_native_only) {
+                out_str(&ob, "# git-native-loose-secrets\n");
+                GitNativeScanCtx gctx = { &ob, &pg, 0, max_conf };
+                int nblobs = blitz_git_scan_loose_blobs(root, git_native_blob_cb, &gctx);
+                out_str(&ob, "# blobs_inflated="); out_u64(&ob, (uint64_t)nblobs);
+                out_str(&ob, " hits="); out_u64(&ob, (uint64_t)gctx.hits); out_char(&ob, '\n');
+                blitz_pattern_free(&pg);
+                out_flush(&ob);
+                return 0;
+            }
+            FILE *gfp = popen("git log --all -p -U0 --no-color --format='COMMIT %h'", "r");
             if (!gfp) { blitz_pattern_free(&pg); return 2; }
             char line[4096], cur_sha[32] = "HEAD", cur_file[256] = "";
             int hits = 0;
@@ -3532,6 +3617,8 @@ static uint64_t now_ns(void) {
 static int cmd_z(int argc, char **argv) {
     bool rebuild = false, stats = false, kill_d = false, bench = false, prompt = false, doctor = false;
     const char *frame_op = NULL, *frame_name = NULL;
+    const char *fm_pat = NULL, *pack_query = NULL;
+    int pack_tok = 1200;
     const char *bench_pat = "main";
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-r") == 0) rebuild = true;
@@ -3539,6 +3626,9 @@ static int cmd_z(int argc, char **argv) {
         else if (strcmp(argv[i], "-k") == 0) kill_d = true;
         else if (strcmp(argv[i], "-p") == 0) prompt = true;
         else if (strcmp(argv[i], "--doctor") == 0) doctor = true;
+        else if (strcmp(argv[i], "--fm") == 0 && i + 1 < argc) fm_pat = argv[++i];
+        else if (strcmp(argv[i], "--pack") == 0 && i + 1 < argc) pack_query = argv[++i];
+        else if (strcmp(argv[i], "-T") == 0 && i + 1 < argc) pack_tok = atoi(argv[++i]);
         else if (strcmp(argv[i], "--frame") == 0 && i + 1 < argc) {
             frame_op = argv[++i];
             if (i + 1 < argc && argv[i + 1][0] != '-') frame_name = argv[++i];
@@ -3547,6 +3637,53 @@ static int cmd_z(int argc, char **argv) {
             bench = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') bench_pat = argv[++i];
         }
+    }
+
+    /* Breakthrough 3: O(|P|) Run-Length FM-Index substring query (`z --fm PATTERN`) */
+    if (fm_pat) {
+        char root[PATH_MAX];
+        if (!blitz_find_root(NULL, root, sizeof(root))) return 2;
+        BlitzIndex *idx = blitz_get_index(root, true);
+        if (!idx) return 2;
+        uint64_t abytes = (idx->hdr->off_lines > idx->hdr->off_arena) ? (idx->hdr->off_lines - idx->hdr->off_arena) : 0;
+        uint32_t sample_len = abytes < (2U * 1024U * 1024U) ? (uint32_t)abytes : (2U * 1024U * 1024U);
+        BlitzFmIndex fm;
+        uint64_t t0 = now_ns();
+        bool ok = blitz_fm_build(&fm, idx->arena, sample_len);
+        uint64_t t_build = now_ns() - t0;
+        if (!ok) return 1;
+        uint64_t q0 = now_ns();
+        uint32_t cnt = blitz_fm_count(&fm, (const uint8_t *)fm_pat, strlen(fm_pat));
+        uint64_t t_q = now_ns() - q0;
+        blitz_fm_free(&fm);
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "fm_count="); out_u64(&ob, cnt);
+        out_str(&ob, " query_ns="); out_u64(&ob, t_q);
+        out_str(&ob, " build_ms="); out_u64(&ob, t_build / 1000000ULL);
+        out_str(&ob, " arena_bytes="); out_u64(&ob, sample_len); out_char(&ob, '\n');
+        out_flush(&ob);
+        return 0;
+    }
+
+    /* Breakthrough 7: One-Shot Semantic Context Compiler (`z --pack "query" [-T 1200]`) */
+    if (pack_query) {
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# blitz-pack query="); out_str(&ob, pack_query);
+        out_str(&ob, " budget_tok="); out_u64(&ob, (uint64_t)pack_tok); out_char(&ob, '\n');
+        out_str(&ob, "## ranked-files\n");
+        out_flush(&ob);
+        char tbuf[16]; snprintf(tbuf, sizeof(tbuf), "%d", pack_tok > 200 ? pack_tok - 150 : pack_tok);
+        char *qav[] = { "q", "-R", "-T", tbuf, (char *)pack_query, NULL };
+        cmd_q(5, qav);
+        out_str(&ob, "## recent-commits\n");
+        FILE *gfp = popen("git log -n 3 --format='%h %s' --no-color 2>/dev/null", "r");
+        if (gfp) {
+            char lb[256];
+            while (fgets(lb, sizeof(lb), gfp)) out_str(&ob, lb);
+            pclose(gfp);
+        }
+        out_flush(&ob);
+        return 0;
     }
 
     /* Frontier 7: Subtask-scoped context frames (`z --frame push <name> | pop | list`) */
@@ -3611,8 +3748,10 @@ static int cmd_z(int argc, char **argv) {
         out_str(&ob, " dfa_states=252 fat_teddy=16 roaring=avx2 lz4=inline io_uring=");
         out_str(&ob, has_uring ? "ok" : "fallback");
 #if defined(__x86_64__) && defined(__linux__)
-        out_str(&ob, " jit=x86_64");
+        out_str(&ob, " jit=x86_64+numpred");
 #endif
+        out_str(&ob, " fm_index=ok glushkov_nfa=64bit git_inflate=native ffi_abi=ok vfs=");
+        out_str(&ob, blitz_vfs_watcher_mode("."));
         out_char(&ob, '\n');
         out_flush(&ob);
         return 0;

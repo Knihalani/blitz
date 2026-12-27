@@ -1022,6 +1022,11 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
     }
     p->num_branches = all_branches_have_lits ? nb : 0;
 
+    /* Breakthrough 5: 64-bit Bit-Parallel Glushkov NFA for fixed-width char-class regexes (2 insns/byte!) */
+    if (!ignore_case && !whole_word && blitz_nfa_compile_fixed(&p->gnfa, pat)) {
+        p->has_gnfa = true;
+    }
+
     /* Pure literal alternation (e.g. TODO|FIXME, pushGate|BM25): use AVX2 Teddy! */
     if (all_branches_pure_lit && nb >= 2 && nb <= MAX_LIT_BRANCHES) {
         teddy_compile(&p->teddy, p->branches, nb, ignore_case);
@@ -1106,6 +1111,12 @@ int blitz_pattern_match_line(const BlitzPattern *p, const char *line, size_t len
             if (!simd_memmem((const uint8_t *)line, len, (const uint8_t *)p->branches[0].lits[bi], blen))
                 return -1;
         }
+    }
+
+    if (p->has_gnfa) {
+        if (!blitz_nfa_match(&p->gnfa, (const uint8_t *)line, len)) return -1;
+        if (match_len_out) *match_len_out = (int)p->gnfa.len;
+        return 0;
     }
 
     if (p->fre.valid) {
