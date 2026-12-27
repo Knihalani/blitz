@@ -7,18 +7,20 @@
  * 1. Generation-Keyed Command Memoization (~1 us repeat answers)
  * ========================================================================= */
 static uint64_t sh_current_gen(BlitzShell *sh) {
+    if (sh->eval_depth > 1 && sh->cached_gen != 0) return sh->cached_gen;
     uint64_t g = sh->mut_gen * 0x9e3779b97f4a7c15ULL;
     struct stat st;
     if (stat(".git/index", &st) == 0) {
         g ^= ((uint64_t)st.st_mtime << 20) ^ (uint64_t)st.st_size;
     }
-    return g;
+    sh->cached_gen = g ? g : 1ULL;
+    return sh->cached_gen;
 }
 
 static bool sh_is_readonly_cmd_name(const char *name) {
     if (!name || !name[0]) return false;
     if (name[1] == '\0') {
-        return strchr("qfvoknuwg", name[0]) != NULL;
+        return strchr("qfvoknuwgj", name[0]) != NULL;
     }
     return strcmp(name, "grep") == 0 || strcmp(name, "rg") == 0 ||
            strcmp(name, "find") == 0 || strcmp(name, "head") == 0 ||
@@ -26,6 +28,7 @@ static bool sh_is_readonly_cmd_name(const char *name) {
            strcmp(name, "sort") == 0 || strcmp(name, "uniq") == 0 ||
            strcmp(name, "ls") == 0   || strcmp(name, "cut") == 0 ||
            strcmp(name, "tr") == 0   || strcmp(name, "sed") == 0 ||
+           strcmp(name, "awk") == 0  || strcmp(name, "jq") == 0 ||
            strcmp(name, "diff") == 0 || strcmp(name, "pwd") == 0 ||
            strcmp(name, "echo") == 0 || strcmp(name, "cat") == 0;
 }
@@ -1096,6 +1099,131 @@ static int accel_awk(int argc, char **argv, bool has_in, const char *in, size_t 
             }
         }
         cur = nl ? nl + 1 : end;
+    }
+    shbuf_free(&fbuf);
+    return 0;
+}
+
+/* =========================================================================
+ * 7. In-Memory `jq` Fast Path (zero-fork `.a.b` / `-r` over files OR stdin)
+ * ========================================================================= */
+static const char *jq_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+    return p;
+}
+
+static const char *jq_skip_val(const char *p, const char *end) {
+    p = jq_skip_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') {
+        p++;
+        while (p < end) {
+            if (*p == '\\' && p + 1 < end) { p += 2; continue; }
+            if (*p == '"') return p + 1;
+            p++;
+        }
+        return end;
+    }
+    if (*p == '{' || *p == '[') {
+        char open_c = *p, close_c = (*p == '{') ? '}' : ']';
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') { p = jq_skip_val(p, end); continue; }
+            if (*p == open_c) depth++;
+            else if (*p == close_c) depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
+    return p;
+}
+
+static int accel_jq(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    bool raw = false;
+    const char *filter = NULL;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-r") == 0 || strcmp(argv[i], "--raw-output") == 0) raw = true;
+        else if (argv[i][0] == '-') return -1;
+        else if (!filter) filter = argv[i];
+        else if (!file) file = argv[i];
+        else return -1;
+    }
+    if (!filter || filter[0] != '.' || filter[1] == '\0') return -1;
+    for (const char *p = filter + 1; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '_' && *p != '.' && *p != '-') return -1;
+    }
+    ShBuf fbuf = {0};
+    const char *buf = in;
+    size_t blen = in_len;
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) return -1;
+        buf = fbuf.data; blen = fbuf.len;
+    } else if (!has_in) {
+        return -1;
+    }
+    const char *cur = jq_skip_ws(buf, buf + blen);
+    const char *end = buf + blen;
+    const char *kp = filter + 1;
+    while (*kp) {
+        const char *dot = strchr(kp, '.');
+        size_t klen = dot ? (size_t)(dot - kp) : strlen(kp);
+        if (cur >= end || *cur != '{') { shbuf_free(&fbuf); return -1; }
+        cur++;
+        bool found = false;
+        while (cur < end) {
+            cur = jq_skip_ws(cur, end);
+            if (cur >= end || *cur == '}') break;
+            if (*cur != '"') { shbuf_free(&fbuf); return -1; }
+            const char *ks = cur + 1;
+            const char *ke = jq_skip_val(cur, end);
+            if (ke <= ks) { shbuf_free(&fbuf); return -1; }
+            size_t found_klen = (size_t)((ke - 1) - ks);
+            cur = jq_skip_ws(ke, end);
+            if (cur >= end || *cur != ':') { shbuf_free(&fbuf); return -1; }
+            cur = jq_skip_ws(cur + 1, end);
+            const char *vs = cur;
+            const char *ve = jq_skip_val(vs, end);
+            if (found_klen == klen && memcmp(ks, kp, klen) == 0) {
+                cur = vs;
+                end = ve;
+                found = true;
+                break;
+            }
+            cur = jq_skip_ws(ve, end);
+            if (cur < end && *cur == ',') cur++;
+        }
+        if (!found) {
+            shbuf_push(out, "null\n", 5);
+            shbuf_free(&fbuf);
+            return 0;
+        }
+        kp = dot ? dot + 1 : kp + klen;
+    }
+    if (raw && cur < end && *cur == '"' && end - cur >= 2 && *(end - 1) == '"') {
+        /* Unescape simple JSON string or fall back if complex \u escape */
+        for (const char *s = cur + 1; s < end - 1; s++) {
+            if (*s == '\\' && s + 1 < end - 1) {
+                char nc = *(++s);
+                if (nc == 'n') shbuf_putc(out, '\n');
+                else if (nc == 't') shbuf_putc(out, '\t');
+                else if (nc == 'r') shbuf_putc(out, '\r');
+                else if (nc == '"' || nc == '\\' || nc == '/') shbuf_putc(out, nc);
+                else { shbuf_free(&fbuf); return -1; }
+            } else {
+                shbuf_putc(out, *s);
+            }
+        }
+        shbuf_putc(out, '\n');
+    } else if (cur < end && (*cur == '{' || *cur == '[')) {
+        shbuf_free(&fbuf);
+        return -1; /* pretty-printing objects/arrays -> let real jq format */
+    } else {
+        shbuf_push(out, cur, (size_t)(end - cur));
+        shbuf_putc(out, '\n');
     }
     shbuf_free(&fbuf);
     return 0;

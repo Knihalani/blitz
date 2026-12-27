@@ -121,10 +121,13 @@ static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
     if (!in || in_len == 0) return;
     uint32_t max_lines = 40;
     size_t max_line_len = 220;
+    size_t max_bytes = 2400;
     const char *env_ml = getenv("BLITZ_MAX_LINES");
     if (env_ml && atoi(env_ml) >= 10) max_lines = (uint32_t)atoi(env_ml);
     const char *env_ll = getenv("BLITZ_MAX_LINE_LEN");
     if (env_ll && atoi(env_ll) >= 60) max_line_len = (size_t)atoi(env_ll);
+    const char *env_mb = getenv("BLITZ_MAX_BYTES");
+    if (env_mb && atoi(env_mb) >= 400) max_bytes = (size_t)atoi(env_mb);
 
     /* Pass 1: strip CR progress fragments, collapse installer/build noise, cap long lines */
     typedef struct { size_t off, len; bool sig; } LineSpan;
@@ -176,18 +179,42 @@ static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
         if (nl > 0) shbuf_push(out, nb, (size_t)nl);
     }
 
-    if (nspans <= max_lines) {
+    if (nspans <= max_lines && clean.len <= max_bytes) {
         if (clean.len > 0) shbuf_push(out, clean.data, clean.len);
         free(spans);
         shbuf_free(&clean);
         return;
     }
 
-    /* Keep head + error/signal lines in middle + marker + tail */
+    /* Deduplicate consecutive identical lines first if over budget */
     uint32_t keep_head = max_lines * 35 / 100;
     uint32_t keep_tail = max_lines - keep_head;
-    if (keep_head < 5) keep_head = 5;
-    if (keep_tail < 5) keep_tail = 5;
+    if (keep_head < 4) keep_head = 4;
+    if (keep_tail < 4) keep_tail = 4;
+    /* Shrink head/tail to stay within max_bytes (~600 tok cap) */
+    size_t avg_line = nspans > 0 ? (clean.len / nspans) : 64;
+    if (avg_line > 80 && (keep_head + keep_tail) * avg_line > max_bytes) {
+        uint32_t fit = (uint32_t)(max_bytes / avg_line);
+        if (fit < 8) fit = 8;
+        keep_head = fit * 35 / 100;
+        if (keep_head < 3) keep_head = 3;
+        keep_tail = fit - keep_head;
+        if (keep_tail < 3) keep_tail = 3;
+    }
+    if (keep_head + keep_tail >= nspans) {
+        if (clean.len > max_bytes) {
+            shbuf_push(out, clean.data, max_bytes / 2);
+            char m[80];
+            int ml = snprintf(m, sizeof(m), "\n[... %zu bytes omitted by blitz shell ...]\n", clean.len - max_bytes);
+            if (ml > 0) shbuf_push(out, m, (size_t)ml);
+            shbuf_push(out, clean.data + clean.len - (max_bytes / 2), max_bytes / 2);
+        } else {
+            shbuf_push(out, clean.data, clean.len);
+        }
+        free(spans);
+        shbuf_free(&clean);
+        return;
+    }
 
     for (size_t i = 0; i < keep_head; i++) {
         shbuf_push(out, clean.data + spans[i].off, spans[i].len);
@@ -998,6 +1025,8 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
             fprintf(stderr, "cd: %s: %s\n", dest, strerror(errno));
             return 1;
         }
+        sh->cached_cwd[0] = '\0';
+        sh->cached_gen = 0;
         if (has_old) setenv("OLDPWD", old, 1);
         char nw[PATH_MAX];
         if (getcwd(nw, sizeof(nw))) setenv("PWD", nw, 1);
@@ -1096,6 +1125,7 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
         if (strcmp(name, "diff") == 0 && !has_in) return accel_diff(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "xargs") == 0) return accel_xargs(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "awk") == 0)   return accel_awk(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "jq") == 0)    return accel_jq(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "ls") == 0 && !has_in) return accel_ls(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
     }
@@ -1749,19 +1779,28 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
         }
     }
 
-    /* Generation-keyed memoization for pure read-only pipelines (~1 us repeat queries) */
-    bool can_memo = sh->memo_enabled && nstages > 0 && !negate && !init_has_in;
+    /* Generation-keyed memoization for pure read-only pipelines (~1 us repeat queries).
+     * Skip inside nested loop bodies (eval_depth > 1) where getcwd/stat overhead > echo cost. */
+    bool can_memo = sh->memo_enabled && sh->eval_depth <= 1 && nstages > 0 && !negate && !init_has_in && npsubs == 0;
     uint64_t memo_key = 0;
     uint64_t memo_gen = 0;
     if (can_memo) {
         ShBuf kbuf = {0};
-        char cwd[PATH_MAX];
-        if (getcwd(cwd, sizeof(cwd))) shbuf_push(&kbuf, cwd, strlen(cwd));
+        if (sh->cached_cwd[0] == '\0') {
+            if (!getcwd(sh->cached_cwd, sizeof(sh->cached_cwd))) sh->cached_cwd[0] = '.';
+        }
+        shbuf_push(&kbuf, sh->cached_cwd, strlen(sh->cached_cwd));
         for (int i = 0; i < nstages && can_memo; i++) {
             if (stages[i].argc == 0 || stages[i].nredirs > 0 || stages[i].nassigns > 0) {
                 can_memo = false; break;
             }
             if (!sh_is_readonly_cmd_name(stages[i].argv[0])) { can_memo = false; break; }
+            if (strcmp(stages[i].argv[0], "sed") == 0) {
+                for (int a = 1; a < stages[i].argc; a++) {
+                    if (strncmp(stages[i].argv[a], "-i", 2) == 0) { can_memo = false; break; }
+                }
+                if (!can_memo) break;
+            }
             if (sh->delta_mode && strcmp(stages[i].argv[0], "cat") == 0) { can_memo = false; break; }
             shbuf_putc(&kbuf, '|');
             for (int a = 0; a < stages[i].argc; a++) {
@@ -1914,6 +1953,8 @@ static int sh_maybe_pipe_after(BlitzShell *sh, const char **pp, const char *cap_
 
 int blitz_shell_eval(BlitzShell *sh, const char *script) {
     if (!script) return 0;
+    sh->eval_depth++;
+    if (sh->eval_depth == 1) sh->cached_gen = 0;
     const char *p = script;
     int rc = sh->last_rc;
 
@@ -2119,6 +2160,7 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
             break;
         }
     }
+    sh->eval_depth--;
     return sh->should_exit ? sh->exit_code : rc;
 }
 

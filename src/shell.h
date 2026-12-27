@@ -43,6 +43,9 @@ typedef struct {
     bool     safe_mode;    /* guardrails: block catastrophic ops, auto-snap, redact secrets */
     bool     errexit;      /* POSIX set -e */
     uint64_t mut_gen;      /* incremented on any mutating command */
+    int      eval_depth;   /* nested eval depth (skip redundant stat/getcwd in loops) */
+    uint64_t cached_gen;
+    char     cached_cwd[1024];
 
     ShMemoSlot  memo[SH_MEMO_SLOTS];
     uint64_t    memo_hits;
