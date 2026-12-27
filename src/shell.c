@@ -92,15 +92,52 @@ static bool sh_read_file(const char *path, ShBuf *out) {
 /* =========================================================================
  * Smart external-output compression (progress bars + long noisy logs)
  * ========================================================================= */
+/* Check if a line is noisy build/installer boilerplate safe to collapse in -C mode */
+static bool sh_is_noise_line(const char *s, size_t n) {
+    while (n > 0 && (*s == ' ' || *s == '\t')) { s++; n--; }
+    static const char *const prefs[] = {
+        "checking for ", "checking whether ", "checking if ", "checking how ",
+        "Setting up ", "Unpacking ", "Selecting previously ", "Preparing to unpack ",
+        "Reading package lists", "Building dependency tree", "Reading state information",
+        "Get:", "Hit:", "Ign:", "Fetched ", "Downloading ", "Requirement already satisfied:",
+        "Installing collected packages:", "Collecting ", "Using cached ",
+        "Processing triggers for ", "Updating certificates in ", "Removing intermediate container"
+    };
+    for (size_t i = 0; i < sizeof(prefs) / sizeof(prefs[0]); i++) {
+        size_t pl = strlen(prefs[i]);
+        if (n >= pl && memcmp(s, prefs[i], pl) == 0) return true;
+    }
+    return false;
+}
+
+static bool sh_is_signal_line(const char *s, size_t n) {
+    if (n < 4) return false;
+    return memmem(s, n, "error:", 6) || memmem(s, n, "ERROR", 5) ||
+           memmem(s, n, "FAIL", 4) || memmem(s, n, "Traceback", 9) ||
+           memmem(s, n, "fatal:", 6) || memmem(s, n, "AssertionError", 14);
+}
+
 static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
-    /* First strip CR-overwritten progress bar fragments */
+    if (!in || in_len == 0) return;
+    uint32_t max_lines = 40;
+    size_t max_line_len = 220;
+    const char *env_ml = getenv("BLITZ_MAX_LINES");
+    if (env_ml && atoi(env_ml) >= 10) max_lines = (uint32_t)atoi(env_ml);
+    const char *env_ll = getenv("BLITZ_MAX_LINE_LEN");
+    if (env_ll && atoi(env_ll) >= 60) max_line_len = (size_t)atoi(env_ll);
+
+    /* Pass 1: strip CR progress fragments, collapse installer/build noise, cap long lines */
+    typedef struct { size_t off, len; bool sig; } LineSpan;
     ShBuf clean = {0};
+    LineSpan *spans = NULL;
+    size_t nspans = 0, scap = 0;
+    uint32_t noise_collapsed = 0;
+
     size_t pos = 0;
     while (pos < in_len) {
         const char *nl = (const char *)memchr(in + pos, '\n', in_len - pos);
         size_t lstart = pos;
         size_t lend = nl ? (size_t)(nl - in) : in_len;
-        /* If line contains '\r' (not just trailing CRLF), keep text after last '\r' */
         size_t eff_end = lend;
         if (eff_end > lstart && in[eff_end - 1] == '\r') eff_end--;
         const char *last_cr = NULL;
@@ -108,44 +145,68 @@ static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
             if (in[i] == '\r') last_cr = in + i;
         }
         size_t s = last_cr ? (size_t)(last_cr - in + 1) : lstart;
-        shbuf_push(&clean, in + s, eff_end - s);
+        size_t llen = eff_end - s;
+        if (sh_is_noise_line(in + s, llen) && !sh_is_signal_line(in + s, llen)) {
+            noise_collapsed++;
+            pos = nl ? lend + 1 : in_len;
+            continue;
+        }
+        size_t dst_off = clean.len;
+        if (llen > max_line_len) {
+            size_t keep = max_line_len > 30 ? max_line_len - 20 : max_line_len;
+            shbuf_push(&clean, in + s, keep);
+            char tail[48];
+            int tl = snprintf(tail, sizeof(tail), " ... [+%zu chars]", llen - keep);
+            if (tl > 0) shbuf_push(&clean, tail, (size_t)tl);
+        } else {
+            shbuf_push(&clean, in + s, llen);
+        }
         if (nl) shbuf_putc(&clean, '\n');
+        if (nspans == scap) {
+            scap = scap ? scap * 2 : 64;
+            spans = (LineSpan *)realloc(spans, scap * sizeof(LineSpan));
+        }
+        spans[nspans++] = (LineSpan){ dst_off, clean.len - dst_off, sh_is_signal_line(in + s, llen) };
         pos = nl ? lend + 1 : in_len;
     }
 
-    /* Count lines */
-    uint32_t total_lines = simd_count_newlines((const uint8_t *)clean.data, clean.len);
-    if (total_lines <= 200) {
-        shbuf_push(out, clean.data, clean.len);
+    if (noise_collapsed > 0) {
+        char nb[96];
+        int nl = snprintf(nb, sizeof(nb), "[... %u build/install noise lines collapsed ...]\n", noise_collapsed);
+        if (nl > 0) shbuf_push(out, nb, (size_t)nl);
+    }
+
+    if (nspans <= max_lines) {
+        if (clean.len > 0) shbuf_push(out, clean.data, clean.len);
+        free(spans);
         shbuf_free(&clean);
         return;
     }
 
-    /* Keep first 80 lines + marker + last 80 lines */
-    uint32_t keep_head = 80, keep_tail = 80;
-    size_t head_end = 0;
-    uint32_t seen = 0;
-    for (size_t i = 0; i < clean.len; i++) {
-        if (clean.data[i] == '\n') {
-            seen++;
-            if (seen == keep_head) { head_end = i + 1; break; }
+    /* Keep head + error/signal lines in middle + marker + tail */
+    uint32_t keep_head = max_lines * 35 / 100;
+    uint32_t keep_tail = max_lines - keep_head;
+    if (keep_head < 5) keep_head = 5;
+    if (keep_tail < 5) keep_tail = 5;
+
+    for (size_t i = 0; i < keep_head; i++) {
+        shbuf_push(out, clean.data + spans[i].off, spans[i].len);
+    }
+    uint32_t mid_sigs = 0;
+    for (size_t i = keep_head; i + keep_tail < nspans && mid_sigs < 8; i++) {
+        if (spans[i].sig) {
+            shbuf_push(out, clean.data + spans[i].off, spans[i].len);
+            mid_sigs++;
         }
     }
-    size_t tail_start = clean.len;
-    seen = 0;
-    for (size_t i = clean.len; i > head_end; i--) {
-        if (clean.data[i - 1] == '\n') {
-            seen++;
-            if (seen == keep_tail + 1) { tail_start = i; break; }
-        }
-    }
-    shbuf_push(out, clean.data, head_end);
+    uint32_t omitted = (uint32_t)(nspans - keep_head - keep_tail - mid_sigs);
     char marker[128];
-    int mlen = snprintf(marker, sizeof(marker),
-                        "[... %u lines omitted by blitz shell ...]\n",
-                        total_lines - keep_head - keep_tail);
+    int mlen = snprintf(marker, sizeof(marker), "[... %u lines omitted by blitz shell ...]\n", omitted);
     if (mlen > 0) shbuf_push(out, marker, (size_t)mlen);
-    if (tail_start < clean.len) shbuf_push(out, clean.data + tail_start, clean.len - tail_start);
+    for (size_t i = nspans - keep_tail; i < nspans; i++) {
+        shbuf_push(out, clean.data + spans[i].off, spans[i].len);
+    }
+    free(spans);
     shbuf_free(&clean);
 }
 
@@ -238,6 +299,24 @@ static bool is_blitz_cmd(const char *name) {
 }
 
 /* In-memory grep/rg over piped stdin buffer */
+/* Lower GNU BRE `\|` alternation to ERE `|` when not in fixed-string mode */
+static char *sh_lower_bre_alt(const char *pat, bool fixed) {
+    if (fixed || !pat || !strstr(pat, "\\|")) return NULL;
+    size_t n = strlen(pat);
+    char *out = (char *)malloc(n + 1);
+    size_t j = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (pat[i] == '\\' && i + 1 < n && pat[i + 1] == '|') {
+            out[j++] = '|';
+            i++;
+        } else {
+            out[j++] = pat[i];
+        }
+    }
+    out[j] = '\0';
+    return out;
+}
+
 static int accel_grep_mem(int argc, char **argv, const char *in, size_t in_len, ShBuf *out) {
     bool icase = false, invert = false, count_only = false, fixed = false, whole_word = false, line_nums = false;
     int max_hits = 0;
@@ -265,8 +344,13 @@ static int accel_grep_mem(int argc, char **argv, const char *in, size_t in_len, 
     }
     if (!pat) return -1;
 
+    char *bre_pat = sh_lower_bre_alt(pat, fixed);
     BlitzPattern bp;
-    if (!blitz_pattern_compile(&bp, pat, fixed, icase, whole_word)) return -1;
+    if (!blitz_pattern_compile(&bp, bre_pat ? bre_pat : pat, fixed, icase, whole_word)) {
+        free(bre_pat);
+        return -1;
+    }
+    free(bre_pat);
 
     size_t pos = 0;
     uint32_t lineno = 0;
@@ -373,7 +457,8 @@ static int accel_grep_files(int argc, char **argv, ShBuf *out) {
     if (fixed)      qargv[qargc++] = "-F";
     if (max_str)  { qargv[qargc++] = "-m"; qargv[qargc++] = (char *)max_str; }
     else if (!files_only && !count_only) { qargv[qargc++] = "-m"; qargv[qargc++] = "100000"; }
-    qargv[qargc++] = (char *)pat;
+    char *bre_pat = sh_lower_bre_alt(pat, fixed);
+    qargv[qargc++] = bre_pat ? bre_pat : (char *)pat;
     if (target)     qargv[qargc++] = (char *)target;
     qargv[qargc] = NULL;
 
@@ -382,6 +467,7 @@ static int accel_grep_files(int argc, char **argv, ShBuf *out) {
     g_blitz_capture = &cap;
     int rc = blitz_dispatch('q', qargc, qargv);
     g_blitz_capture = prev;
+    free(bre_pat);
     if (cap.len > 0 && cap.data) {
         if (files_only || count_only) {
             shbuf_push(out, cap.data, cap.len);
@@ -1087,6 +1173,29 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
                 dup2(fd, 1); dup2(fd, 2); close(fd);
             }
         }
+        /* Auto-parallelize bare `make` -> `make -j<nproc>` when no -j/--jobs is supplied */
+        if (sh->accel_unix && strcmp(cmd->argv[0], "make") == 0) {
+            bool has_j = false;
+            for (int i = 1; i < cmd->argc; i++) {
+                if (strncmp(cmd->argv[i], "-j", 2) == 0 || strncmp(cmd->argv[i], "--jobs", 6) == 0) {
+                    has_j = true;
+                    break;
+                }
+            }
+            long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+            if (!has_j && ncpu > 1) {
+                char jflag[16];
+                snprintf(jflag, sizeof(jflag), "-j%ld", ncpu);
+                char **margv = (char **)malloc(((size_t)cmd->argc + 2) * sizeof(char *));
+                if (margv) {
+                    margv[0] = cmd->argv[0];
+                    margv[1] = jflag;
+                    for (int i = 1; i < cmd->argc; i++) margv[i + 1] = cmd->argv[i];
+                    margv[cmd->argc + 1] = NULL;
+                    execvp(margv[0], margv);
+                }
+            }
+        }
         execvp(cmd->argv[0], cmd->argv);
         fprintf(stderr, "blitz: %s: %s\n", cmd->argv[0], strerror(errno));
         _exit(127);
@@ -1234,16 +1343,27 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
         if (!redirected_stdout && local_out.len > 0) {
             if (is_pipe_out) {
                 shbuf_push(pipe_out, local_out.data, local_out.len);
-            } else if (sh->safe_mode) {
-                ShBuf red = {0};
-                if (sh_redact_secrets(local_out.data, local_out.len, &red)) {
-                    sh_emit(1, red.data, red.len);
-                } else {
-                    sh_emit(1, local_out.data, local_out.len);
-                }
-                shbuf_free(&red);
             } else {
-                sh_emit(1, local_out.data, local_out.len);
+                ShBuf final_b = {0};
+                const char *emit_d = local_out.data;
+                size_t emit_n = local_out.len;
+                if (sh->compact_ext) {
+                    sh_compress_output(emit_d, emit_n, &final_b);
+                    emit_d = final_b.data ? final_b.data : "";
+                    emit_n = final_b.len;
+                }
+                if (sh->safe_mode) {
+                    ShBuf red = {0};
+                    if (sh_redact_secrets(emit_d, emit_n, &red)) {
+                        sh_emit(1, red.data, red.len);
+                    } else {
+                        sh_emit(1, emit_d, emit_n);
+                    }
+                    shbuf_free(&red);
+                } else {
+                    sh_emit(1, emit_d, emit_n);
+                }
+                shbuf_free(&final_b);
             }
         }
         shbuf_free(&local_out);
@@ -1457,6 +1577,9 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
     ShCmd stages[32];
     int nstages = 0;
     memset(stages, 0, sizeof(stages));
+    char *psub_files[16];
+    int npsubs = 0;
+    static unsigned int psub_seq = 0;
 
     while (**pp && nstages < 32) {
         ShCmd *c = &stages[nstages];
@@ -1509,6 +1632,40 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
                 /* Store placeholder; body will be read right after the newline */
                 shcmd_add_redir(c, REDIR_HEREDOC, delim);
                 (void)quoted_hd;
+                continue;
+            }
+            if (p[0] == '<' && p[1] == '(' && npsubs < 16) {
+                *pp += 2;
+                const char *ps = *pp;
+                int depth = 1, pq = 0;
+                while (**pp && depth > 0) {
+                    char ch = **pp;
+                    if (pq) {
+                        if (ch == '\\' && pq == '"' && (*pp)[1]) { *pp += 2; continue; }
+                        if (ch == pq) pq = 0;
+                    } else {
+                        if (ch == '\'' || ch == '"') pq = ch;
+                        else if (ch == '(') depth++;
+                        else if (ch == ')') { depth--; if (depth == 0) break; }
+                    }
+                    (*pp)++;
+                }
+                char *inner = strndup(ps, (size_t)(*pp - ps));
+                if (**pp == ')') (*pp)++;
+                char *pdata = NULL;
+                size_t plen = 0;
+                blitz_shell_eval_capture(sh, inner, &pdata, &plen);
+                free(inner);
+                char ppath[128];
+                snprintf(ppath, sizeof(ppath), "/tmp/blitz-psub-%d-%u", (int)getpid(), ++psub_seq);
+                int pfd = open(ppath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                if (pfd >= 0) {
+                    if (plen > 0 && pdata) write_all(pfd, pdata, plen);
+                    close(pfd);
+                }
+                free(pdata);
+                psub_files[npsubs++] = strdup(ppath);
+                shcmd_add_arg(c, strdup(ppath));
                 continue;
             }
             if (p[0] == '<') {
@@ -1645,6 +1802,12 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
         if (sh->should_exit) break;
     }
     if (can_memo) {
+        if (sh->compact_ext && pipe_buf.len > 0) {
+            ShBuf comp = {0};
+            sh_compress_output(pipe_buf.data, pipe_buf.len, &comp);
+            shbuf_free(&pipe_buf);
+            pipe_buf = comp;
+        }
         if (sh->safe_mode && pipe_buf.len > 0) {
             ShBuf red = {0};
             if (sh_redact_secrets(pipe_buf.data, pipe_buf.len, &red)) {
@@ -1660,6 +1823,7 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
     shbuf_free(&pipe_buf);
 
     for (int i = 0; i < nstages; i++) shcmd_free(&stages[i]);
+    for (int i = 0; i < npsubs; i++) { unlink(psub_files[i]); free(psub_files[i]); }
     if (negate) rc = (rc == 0) ? 1 : 0;
     sh->last_rc = rc;
     return rc;

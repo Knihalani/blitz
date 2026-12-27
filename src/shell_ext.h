@@ -155,16 +155,18 @@ static void sh_cat_with_delta(BlitzShell *sh, const char *path,
  * ========================================================================= */
 static int accel_sed(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
     bool quiet = false;
+    bool inplace = false;
     const char *expr = NULL;
     const char *file = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-n") == 0) quiet = true;
+        else if (strcmp(a, "-i") == 0) inplace = true;
         else if (strcmp(a, "-e") == 0 && i + 1 < argc) {
             if (expr) return -1;
             expr = argv[++i];
         } else if (a[0] == '-') {
-            return -1; /* -i, -E, -r, etc. -> fallback to real sed */
+            return -1; /* -E, -r, -i.bak, etc. -> fallback to real sed */
         } else if (!expr) {
             expr = a;
         } else if (!file) {
@@ -174,6 +176,42 @@ static int accel_sed(int argc, char **argv, bool has_in, const char *in, size_t 
         }
     }
     if (!expr) return -1;
+
+    /* Streaming SIMD fast path for `sed -i 's/old/new/g' <file>` -> blitz `e -a` (3 GB/s, 8 MB RAM!) */
+    if (inplace) {
+        if (quiet || !file || expr[0] != 's' || expr[1] == '\0') return -1;
+        char delim = expr[1];
+        const char *p = expr + 2;
+        const char *old_s = p;
+        while (*p && *p != delim) {
+            if (*p == '\\' || *p == '.' || *p == '*' || *p == '[' || *p == '^' || *p == '$' || *p == '+') return -1;
+            p++;
+        }
+        if (*p != delim || p == old_s) return -1;
+        size_t old_len = (size_t)(p - old_s);
+        p++;
+        const char *new_s = p;
+        while (*p && *p != delim) {
+            if (*p == '&' || *p == '\\') return -1;
+            p++;
+        }
+        if (*p != delim) return -1;
+        size_t new_len = (size_t)(p - new_s);
+        p++;
+        if (strcmp(p, "g") != 0) return -1; /* only global literal replace -> `e -a` */
+        char *old_c = strndup(old_s, old_len);
+        char *new_c = strndup(new_s, new_len);
+        char *eargv[6] = { (char *)"e", (char *)"-a", old_c, new_c, (char *)file, NULL };
+        BlitzMemCapture cap = {0};
+        BlitzMemCapture *prev = g_blitz_capture;
+        g_blitz_capture = &cap;
+        int erc = blitz_dispatch('e', 5, eargv);
+        g_blitz_capture = prev;
+        free(cap.data);
+        free(old_c);
+        free(new_c);
+        return (erc == 0 || erc == 1) ? 0 : -1;
+    }
 
     ShBuf fbuf = {0};
     const char *buf = in;

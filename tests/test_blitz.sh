@@ -1075,6 +1075,19 @@ if [ "$SH_AWK" = "alice eng" ] && [ "$(echo "$SH_PFOR" | tr -d ' ')" = "4" ] && 
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: awk/pfor/set-e ($SH_AWK | $SH_PFOR | $SH_SETE)"
 fi
+# 81. Shell: <(cmd) process substitution, GNU BRE \| grep alternation, streaming sed -i & aggressive -C
+SH_PSUB=$(./bin/blitz-sh -c 'diff -u <(echo -e "a\nb") <(echo -e "a\nc") | grep -c "^+c"')
+SH_BRE=$(./bin/blitz-sh -c 'echo -e "alpha\nbeta\ngamma" | grep "alpha\|gamma" | wc -l')
+printf 'foo bar foo\n' > "$COLD_DIR/sedi.txt"
+./bin/blitz-sh -c "sed -i 's/foo/baz/g' $COLD_DIR/sedi.txt"
+SH_SEDI=$(cat "$COLD_DIR/sedi.txt")
+SH_C10=$(./bin/blitz -C 'python3 -c "print(\"checking for x... yes\\n\"*100 + \"{\" + \"\\\"k\\\":1,\"*2000 + \"}\")"' | wc -c)
+if [ "$(echo "$SH_PSUB" | tr -d ' ')" = "1" ] && [ "$(echo "$SH_BRE" | tr -d ' ')" = "2" ] && \
+   [ "$SH_SEDI" = "baz bar baz" ] && [ "$(echo "$SH_C10" | tr -d ' ')" -lt 400 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: <(cmd) psub, BRE \\| grep, streaming sed -i & 10x -C ($SH_C10 B)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: psub/BRE/sed-i/-C ($SH_PSUB | $SH_BRE | $SH_SEDI | $SH_C10)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""
