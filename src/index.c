@@ -1,6 +1,8 @@
 #include "index.h"
 #include "simd.h"
 #include "symbols.h"
+#include "roaring.h"
+#include "iouring_mini.h"
 #include "daemon.h"
 
 #include <stdio.h>
@@ -333,37 +335,63 @@ static void *build_worker(void *arg) {
     size_t tri_out_cap = 65536;
     RawSym *sym_tmp = (RawSym *)malloc(4096 * sizeof(RawSym));
     uint32_t gen = 1;
+    BlitzIoRing ioring;
+    blitz_ioring_init(&ioring, 32);
 
     while (1) {
-        size_t idx = __atomic_fetch_add(&ctx->next_idx, 1, __ATOMIC_RELAXED);
-        if (idx >= ctx->count) break;
-        BuildFile *bf = &ctx->files[idx];
+        size_t base_idx = __atomic_fetch_add(&ctx->next_idx, 16, __ATOMIC_RELAXED);
+        if (base_idx >= ctx->count) break;
+        size_t batch_n = ctx->count - base_idx;
+        if (batch_n > 16) batch_n = 16;
 
-        char full[PATH_MAX];
-        snprintf(full, sizeof(full), "%s/%s", ctx->root, bf->rel_path);
-        int fd = open(full, O_RDONLY);
-        if (fd < 0) continue;
-
-        struct stat st;
-        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > MAX_FILE_SIZE) {
+        /* Upgrade 2: Batched Linux io_uring async reads (16 files / 1 kernel submit, pread fallback) */
+        int bfds[16];
+        void *bbufs[16];
+        size_t bszs[16];
+        ssize_t bres[16];
+        int n_io = 0;
+        int io_map[16];
+        for (size_t bi = 0; bi < batch_n; bi++) {
+            bfds[bi] = -1; bbufs[bi] = NULL; bszs[bi] = 0;
+            BuildFile *bf = &ctx->files[base_idx + bi];
+            char full[PATH_MAX];
+            snprintf(full, sizeof(full), "%s/%s", ctx->root, bf->rel_path);
+            int fd = open(full, O_RDONLY);
+            if (fd < 0) continue;
+            struct stat st;
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > MAX_FILE_SIZE) {
+                close(fd); continue;
+            }
+            size_t sz = (size_t)st.st_size;
+            bf->mtime_sec = (uint32_t)st.st_mtim.tv_sec;
+            bf->mtime_nsec = (uint32_t)st.st_mtim.tv_nsec;
+            uint8_t *buf = (uint8_t *)malloc(sz + 64);
+            if (!buf) { close(fd); continue; }
+            bfds[n_io] = fd;
+            bbufs[n_io] = buf;
+            bszs[n_io] = sz;
+            bres[n_io] = 0;
+            io_map[n_io] = (int)bi;
+            n_io++;
+        }
+        if (n_io > 0) {
+            blitz_ioring_read_batch(&ioring, bfds, bbufs, bszs, bres, n_io);
+        }
+        for (int ii = 0; ii < n_io; ii++) {
+            int bi = io_map[ii];
+            BuildFile *bf = &ctx->files[base_idx + (size_t)bi];
+            int fd = bfds[ii];
+            uint8_t *buf = (uint8_t *)bbufs[ii];
+            size_t sz = bszs[ii];
+            size_t got = bres[ii] > 0 ? (size_t)bres[ii] : 0;
+            while (got < sz) {
+                ssize_t r = pread(fd, buf + got, sz - got, (off_t)got);
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
             close(fd);
-            continue;
-        }
-        size_t sz = (size_t)st.st_size;
-        bf->mtime_sec = (uint32_t)st.st_mtim.tv_sec;
-        bf->mtime_nsec = (uint32_t)st.st_mtim.tv_nsec;
-
-        uint8_t *buf = (uint8_t *)malloc(sz + 64);
-        if (!buf) { close(fd); continue; }
-        size_t got = 0;
-        while (got < sz) {
-            ssize_t r = read(fd, buf + got, sz - got);
-            if (r <= 0) break;
-            got += (size_t)r;
-        }
-        close(fd);
-        memset(buf + got, 0, 64); /* zero pad for safe AVX2 32B loads */
-        sz = got;
+            memset(buf + got, 0, 64); /* zero pad for safe AVX2 32B loads */
+            sz = got;
 
         /* Skip binary files (check first 8KB via AVX2) */
         size_t probe_len = sz < 8192 ? sz : 8192;
@@ -521,8 +549,10 @@ static void *build_worker(void *arg) {
             }
             bf->num_chunks = nc;
         }
+        }
     }
 
+    blitz_ioring_close(&ioring);
     free(tri_tbl);
     free(tri_gen);
     free(tri_out);
