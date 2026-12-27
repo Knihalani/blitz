@@ -168,6 +168,8 @@ static inline size_t blitz_zlib_inflate(const uint8_t *src, size_t src_len, uint
     return out;
 }
 
+typedef void (*BlitzGitBlobCb)(const char *oid, const uint8_t *data, size_t len, void *ctx);
+
 /* Apply Git packfile v2 delta stream (OFS_DELTA / REF_DELTA) to base buffer. */
 static inline size_t blitz_git_apply_delta(const uint8_t *base, size_t base_len,
                                            const uint8_t *delta, size_t delta_len,
@@ -323,8 +325,6 @@ static inline int blitz_git_scan_packfiles(const char *root, BlitzGitBlobCb cb, 
     closedir(d);
     return scanned;
 }
-
-typedef void (*BlitzGitBlobCb)(const char *oid, const uint8_t *data, size_t len, void *ctx);
 
 /* Scan all loose `.git/objects/XX/YYYY` blobs natively in C (0 git subprocesses!) */
 static inline int blitz_git_scan_loose_blobs(const char *root, BlitzGitBlobCb cb, void *ctx) {
