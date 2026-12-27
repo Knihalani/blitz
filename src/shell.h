@@ -40,6 +40,8 @@ typedef struct {
     bool     accel_unix;   /* transparently accelerate Unix commands in-memory */
     bool     memo_enabled; /* generation-keyed read-only pipeline memoization */
     bool     delta_mode;   /* automatic @delta deduplication on repeated cat reads */
+    bool     safe_mode;    /* guardrails: block catastrophic ops, auto-snap, redact secrets */
+    bool     errexit;      /* POSIX set -e */
     uint64_t mut_gen;      /* incremented on any mutating command */
 
     ShMemoSlot  memo[SH_MEMO_SLOTS];

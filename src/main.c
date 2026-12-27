@@ -268,7 +268,7 @@ static int run_mcp(void) {
 }
 
 /* Persistent stateful Unix-socket shell server (`blitz --sh-serve <sock>`) */
-static int run_sh_serve(const char *sock_path, bool compact, bool delta) {
+static int run_sh_serve(const char *sock_path, bool compact, bool delta, bool safe) {
     int srv = socket(AF_UNIX, SOCK_STREAM, 0);
     if (srv < 0) return 1;
     unlink(sock_path);
@@ -284,6 +284,7 @@ static int run_sh_serve(const char *sock_path, bool compact, bool delta) {
     blitz_shell_init(&sh);
     if (compact) sh.compact_ext = true;
     if (delta)   sh.delta_mode = true;
+    if (safe)    sh.safe_mode = true;
     for (;;) {
         int cfd = accept(srv, NULL, NULL);
         if (cfd < 0) continue;
@@ -663,11 +664,13 @@ int main(int argc, char **argv) {
         return blitz_shell_run_stream(&sh, framed);
     }
 
-    if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0 || strcmp(argv[1], "-D") == 0)) {
+    if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0 ||
+                      strcmp(argv[1], "-D") == 0 || strcmp(argv[1], "-S") == 0)) {
         BlitzShell sh;
         blitz_shell_init(&sh);
         if (strcmp(argv[1], "-C") == 0) sh.compact_ext = true;
         if (strcmp(argv[1], "-D") == 0) sh.delta_mode = true;
+        if (strcmp(argv[1], "-S") == 0) sh.safe_mode = true;
         int rc = blitz_shell_eval(&sh, argv[2]);
         blitz_shell_destroy(&sh);
         return rc;
@@ -680,18 +683,20 @@ int main(int argc, char **argv) {
             if (strcmp(argv[i], "--framed") == 0) framed = true;
             else if (strcmp(argv[i], "--compact") == 0) sh.compact_ext = true;
             else if (strcmp(argv[i], "--delta") == 0) sh.delta_mode = true;
+            else if (strcmp(argv[i], "--safe") == 0) sh.safe_mode = true;
         }
         int rc = blitz_shell_run_stream(&sh, framed);
         blitz_shell_destroy(&sh);
         return rc;
     }
     if (argc >= 3 && strcmp(argv[1], "--sh-serve") == 0) {
-        bool compact = false, delta = false;
+        bool compact = false, delta = false, safe = false;
         for (int i = 3; i < argc; i++) {
             if (strcmp(argv[i], "--compact") == 0) compact = true;
             else if (strcmp(argv[i], "--delta") == 0) delta = true;
+            else if (strcmp(argv[i], "--safe") == 0) safe = true;
         }
-        return run_sh_serve(argv[2], compact, delta);
+        return run_sh_serve(argv[2], compact, delta, safe);
     }
     if (argc >= 4 && strcmp(argv[1], "--sh-call") == 0) {
         return run_sh_call(argv[2], argv[3]);

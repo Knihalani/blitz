@@ -1053,6 +1053,28 @@ if [ "$SH_SRV_OUT" = "777:src" ]; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: --sh-serve ($SH_SRV_OUT)"
 fi
+# 79. Shell: --safe guardrails (block rm -rf / & git push --force, auto-snap on rm, redact secrets)
+SH_BLK=$(./bin/blitz -S 'rm -rf /' 2>&1; echo "RC=$?")
+SH_BLK2=$(./bin/blitz -S 'git push --force origin main' 2>&1; echo "RC=$?")
+SH_RED=$(./bin/blitz -S 'echo "key=AKIA1234567890ABCDEF tok=ghp_1234567890abcdefghij1234"')
+printf 'keepme=1\n' > "$COLD_DIR/safe.txt"
+SH_AUTOSNAP=$(./bin/blitz -S "rm $COLD_DIR/safe.txt && undo && cat $COLD_DIR/safe.txt")
+if echo "$SH_BLK" | grep -q "RC=126" && echo "$SH_BLK2" | grep -q "RC=126" && \
+   echo "$SH_RED" | grep -q '\[REDACTED:AWS_KEY\]' && echo "$SH_RED" | grep -q '\[REDACTED:GITHUB_TOKEN\]' && \
+   echo "$SH_AUTOSNAP" | grep -q "keepme=1"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: --safe guardrails (block, auto-snap/undo & secret redaction)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: --safe ($SH_BLK | $SH_BLK2 | $SH_RED | $SH_AUTOSNAP)"
+fi
+# 80. Shell: in-memory awk + piped `for ... done | wc -l` + `set -e`
+SH_AWK=$(./bin/blitz-sh -c 'echo -e "alice:10:eng\nbob:20:ops" | awk -F: "/eng/ {print \$1, \$NF}"')
+SH_PFOR=$(./bin/blitz-sh -c 'for x in a b c d; do echo "$x"; done | wc -l')
+SH_SETE=$(./bin/blitz-sh -c 'set -e; false; echo SHOULD_NOT_PRINT' ; echo "RC=$?")
+if [ "$SH_AWK" = "alice eng" ] && [ "$(echo "$SH_PFOR" | tr -d ' ')" = "4" ] && ! echo "$SH_SETE" | grep -q "SHOULD_NOT_PRINT"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: in-memory awk, piped for-loop & set -e"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: awk/pfor/set-e ($SH_AWK | $SH_PFOR | $SH_SETE)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

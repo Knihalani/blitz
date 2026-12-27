@@ -1009,8 +1009,16 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
         if (strcmp(name, "tr") == 0)   return accel_tr(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "diff") == 0 && !has_in) return accel_diff(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "xargs") == 0) return accel_xargs(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "awk") == 0)   return accel_awk(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "ls") == 0 && !has_in) return accel_ls(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
+    }
+    if (strcmp(name, "set") == 0) {
+        for (int i = 1; i < cmd->argc; i++) {
+            if (cmd->argv[i][0] == '-' && strchr(cmd->argv[i], 'e')) sh->errexit = true;
+            if (cmd->argv[i][0] == '+' && strchr(cmd->argv[i], 'e')) sh->errexit = false;
+        }
+        return 0;
     }
 
     return -1; /* external command */
@@ -1024,7 +1032,7 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
                             bool capture_out, ShBuf *out_buf) {
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
-    bool need_cap = capture_out || sh->compact_ext || (g_blitz_capture != NULL);
+    bool need_cap = capture_out || sh->compact_ext || sh->safe_mode || (g_blitz_capture != NULL);
 
     if (has_in && pipe(in_pipe) != 0) return 127;
     if (need_cap && pipe(out_pipe) != 0) {
@@ -1121,6 +1129,14 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
     if (need_cap && raw.len > 0) {
         if (capture_out) {
             shbuf_push(out_buf, raw.data, raw.len);
+        } else if (sh->safe_mode) {
+            ShBuf red = {0};
+            if (sh_redact_secrets(raw.data, raw.len, &red)) {
+                sh_emit(1, red.data, red.len);
+            } else {
+                sh_emit(1, raw.data, raw.len);
+            }
+            shbuf_free(&red);
         } else if (sh->compact_ext) {
             ShBuf comp = {0};
             sh_compress_output(raw.data, raw.len, &comp);
@@ -1146,6 +1162,12 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
             setenv(cmd->assigns[i].key, cmd->assigns[i].val, 1);
         }
         return 0;
+    }
+
+    /* --safe guardrails (block catastrophic ops & auto-snap files before rm) */
+    if (sh->safe_mode) {
+        int s_rc = sh_safe_check_cmd(sh, cmd->argc, cmd->argv);
+        if (s_rc != 0) return s_rc;
     }
 
     /* Check if stdin comes from `< file` or `<<EOF` heredoc redirection */
@@ -1210,8 +1232,19 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
             }
         }
         if (!redirected_stdout && local_out.len > 0) {
-            if (is_pipe_out) shbuf_push(pipe_out, local_out.data, local_out.len);
-            else sh_emit(1, local_out.data, local_out.len);
+            if (is_pipe_out) {
+                shbuf_push(pipe_out, local_out.data, local_out.len);
+            } else if (sh->safe_mode) {
+                ShBuf red = {0};
+                if (sh_redact_secrets(local_out.data, local_out.len, &red)) {
+                    sh_emit(1, red.data, red.len);
+                } else {
+                    sh_emit(1, local_out.data, local_out.len);
+                }
+                shbuf_free(&red);
+            } else {
+                sh_emit(1, local_out.data, local_out.len);
+            }
         }
         shbuf_free(&local_out);
         shbuf_free(&redir_in);
@@ -1412,7 +1445,7 @@ static void skip_hspaces(const char **pp) {
 }
 
 /* Parse & execute one pipeline (`[!] cmd1 | cmd2 | ...`) */
-static int eval_pipeline(BlitzShell *sh, const char **pp) {
+static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, const char *init_in, size_t init_len) {
     skip_hspaces(pp);
     bool negate = false;
     if (**pp == '!' && (isspace((unsigned char)(*pp)[1]) || (*pp)[1] == '\0')) {
@@ -1560,7 +1593,7 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
     }
 
     /* Generation-keyed memoization for pure read-only pipelines (~1 us repeat queries) */
-    bool can_memo = sh->memo_enabled && nstages > 0 && !negate;
+    bool can_memo = sh->memo_enabled && nstages > 0 && !negate && !init_has_in;
     uint64_t memo_key = 0;
     uint64_t memo_gen = 0;
     if (can_memo) {
@@ -1598,7 +1631,8 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
 
     int rc = 0;
     ShBuf pipe_buf = {0};
-    bool has_pipe_in = false;
+    bool has_pipe_in = init_has_in;
+    if (init_has_in && init_len > 0 && init_in) shbuf_push(&pipe_buf, init_in, init_len);
     for (int i = 0; i < nstages; i++) {
         bool is_last = (i == nstages - 1);
         ShBuf next_buf = {0};
@@ -1611,6 +1645,15 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
         if (sh->should_exit) break;
     }
     if (can_memo) {
+        if (sh->safe_mode && pipe_buf.len > 0) {
+            ShBuf red = {0};
+            if (sh_redact_secrets(pipe_buf.data, pipe_buf.len, &red)) {
+                shbuf_free(&pipe_buf);
+                pipe_buf = red;
+            } else {
+                shbuf_free(&red);
+            }
+        }
         sh_memo_store(sh, memo_key, memo_gen, rc, pipe_buf.data ? pipe_buf.data : "", pipe_buf.len);
         if (pipe_buf.len > 0) sh_emit(1, pipe_buf.data, pipe_buf.len);
     }
@@ -1622,6 +1665,10 @@ static int eval_pipeline(BlitzShell *sh, const char **pp) {
     return rc;
 }
 
+static int eval_pipeline(BlitzShell *sh, const char **pp) {
+    return eval_pipeline_in(sh, pp, false, NULL, 0);
+}
+
 /* =========================================================================
  * Public Shell API
  * ========================================================================= */
@@ -1631,6 +1678,7 @@ void blitz_shell_init(BlitzShell *sh) {
     sh->compact_ext = (getenv("BLITZ_COMPACT") != NULL && strcmp(getenv("BLITZ_COMPACT"), "1") == 0);
     sh->memo_enabled = (getenv("BLITZ_NO_MEMO") == NULL);
     sh->delta_mode = (getenv("BLITZ_DELTA") != NULL && strcmp(getenv("BLITZ_DELTA"), "1") == 0);
+    sh->safe_mode = (getenv("BLITZ_SAFE") != NULL && strcmp(getenv("BLITZ_SAFE"), "1") == 0);
 }
 
 void blitz_shell_destroy(BlitzShell *sh) {
@@ -1685,6 +1733,21 @@ static const char *sh_find_kw(const char *p, const char *target, const char *ope
     return NULL;
 }
 
+/* Pipe compound block output (`for ... done | ...` or `if ... fi | ...` or `while ... done | ...`) */
+static int sh_maybe_pipe_after(BlitzShell *sh, const char **pp, const char *cap_data, size_t cap_len, int block_rc) {
+    const char *q = *pp;
+    skip_hspaces(&q);
+    if (q[0] == '|' && q[1] != '|') {
+        q++;
+        skip_hspaces(&q);
+        int rc = eval_pipeline_in(sh, &q, true, cap_data ? cap_data : "", cap_len);
+        *pp = q;
+        return rc;
+    }
+    if (cap_len > 0 && cap_data) sh_emit(1, cap_data, cap_len);
+    return block_rc;
+}
+
 int blitz_shell_eval(BlitzShell *sh, const char *script) {
     if (!script) return 0;
     const char *p = script;
@@ -1698,16 +1761,22 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
             continue;
         }
 
-        /* POSIX `if COND; then BODY; [else ELSE;] fi` */
+        /* POSIX `if COND; then BODY; [else ELSE;] fi [| ...]` */
         if (sh_kw(p, "if")) {
-            p += 2;
-            const char *then_p = sh_find_kw(p, "then", "if", "fi");
+            const char *ip = p + 2;
+            const char *then_p = sh_find_kw(ip, "then", "if", "fi");
             if (then_p) {
                 const char *fi_p = sh_find_kw(then_p + 4, "fi", "if", "fi");
                 if (fi_p) {
                     const char *else_p = sh_find_kw(then_p + 4, "else", "if", "fi");
                     if (else_p && else_p > fi_p) else_p = NULL;
-                    char *cond = strndup(p, (size_t)(then_p - p));
+                    const char *after = fi_p + 2;
+                    const char *chk = after; skip_hspaces(&chk);
+                    bool piped = (chk[0] == '|' && chk[1] != '|');
+                    BlitzMemCapture cap = {0};
+                    BlitzMemCapture *prev_cap = g_blitz_capture;
+                    if (piped) g_blitz_capture = &cap;
+                    char *cond = strndup(ip, (size_t)(then_p - ip));
                     int crc = blitz_shell_eval(sh, cond);
                     free(cond);
                     if (crc == 0) {
@@ -1722,14 +1791,55 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                     } else {
                         rc = 0;
                     }
+                    if (piped) {
+                        g_blitz_capture = prev_cap;
+                        p = after;
+                        rc = sh_maybe_pipe_after(sh, &p, cap.data, cap.len, rc);
+                        free(cap.data);
+                    } else {
+                        p = after;
+                    }
                     sh->last_rc = rc;
-                    p = fi_p + 2;
                     continue;
                 }
             }
         }
 
-        /* POSIX `for VAR in WORD...; do BODY; done` */
+        /* POSIX `while COND; do BODY; done [| ...]` */
+        if (sh_kw(p, "while")) {
+            const char *wp = p + 5;
+            const char *do_p = sh_find_kw(wp, "do", "while", "done");
+            const char *done_p = do_p ? sh_find_kw(do_p + 2, "done", "while", "done") : NULL;
+            if (do_p && done_p) {
+                char *cond = strndup(wp, (size_t)(do_p - wp));
+                char *body = strndup(do_p + 2, (size_t)(done_p - (do_p + 2)));
+                const char *after = done_p + 4;
+                const char *chk = after; skip_hspaces(&chk);
+                bool piped = (chk[0] == '|' && chk[1] != '|');
+                BlitzMemCapture cap = {0};
+                BlitzMemCapture *prev_cap = g_blitz_capture;
+                if (piped) g_blitz_capture = &cap;
+                rc = 0;
+                int iters = 0;
+                while (!sh->should_exit && iters++ < 100000 && blitz_shell_eval(sh, cond) == 0) {
+                    rc = blitz_shell_eval(sh, body);
+                }
+                free(cond);
+                free(body);
+                if (piped) {
+                    g_blitz_capture = prev_cap;
+                    p = after;
+                    rc = sh_maybe_pipe_after(sh, &p, cap.data, cap.len, rc);
+                    free(cap.data);
+                } else {
+                    p = after;
+                }
+                sh->last_rc = rc;
+                continue;
+            }
+        }
+
+        /* POSIX `for VAR in WORD...; do BODY; done [| ...]` */
         if (sh_kw(p, "for")) {
             const char *fp = p + 3;
             skip_hspaces(&fp);
@@ -1743,9 +1853,8 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                     const char *do_p = sh_find_kw(fp, "do", "for", "done");
                     const char *done_p = do_p ? sh_find_kw(do_p + 2, "done", "for", "done") : NULL;
                     if (do_p && done_p) {
-                        /* Expand item list (including globs!) */
                         char **items = NULL;
-                        int nitems = 0, cap = 0;
+                        int nitems = 0, cap_i = 0;
                         const char *lp = fp;
                         while (lp < do_p) {
                             while (lp < do_p && (isspace((unsigned char)*lp) || *lp == ';')) lp++;
@@ -1756,17 +1865,23 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                                 glob_t g; memset(&g, 0, sizeof(g));
                                 if (glob(w, GLOB_NOCHECK, NULL, &g) == 0 && g.gl_pathc > 0) {
                                     for (size_t gi = 0; gi < g.gl_pathc; gi++) {
-                                        if (nitems == cap) { cap = cap ? cap * 2 : 16; items = (char **)realloc(items, (size_t)cap * sizeof(char *)); }
+                                        if (nitems == cap_i) { cap_i = cap_i ? cap_i * 2 : 16; items = (char **)realloc(items, (size_t)cap_i * sizeof(char *)); }
                                         items[nitems++] = strdup(g.gl_pathv[gi]);
                                     }
                                     globfree(&g); free(w); continue;
                                 }
                                 globfree(&g);
                             }
-                            if (nitems == cap) { cap = cap ? cap * 2 : 16; items = (char **)realloc(items, (size_t)cap * sizeof(char *)); }
+                            if (nitems == cap_i) { cap_i = cap_i ? cap_i * 2 : 16; items = (char **)realloc(items, (size_t)cap_i * sizeof(char *)); }
                             items[nitems++] = w;
                         }
                         char *body = strndup(do_p + 2, (size_t)(done_p - (do_p + 2)));
+                        const char *after = done_p + 4;
+                        const char *chk = after; skip_hspaces(&chk);
+                        bool piped = (chk[0] == '|' && chk[1] != '|');
+                        BlitzMemCapture cap = {0};
+                        BlitzMemCapture *prev_cap = g_blitz_capture;
+                        if (piped) g_blitz_capture = &cap;
                         for (int ii = 0; ii < nitems && !sh->should_exit; ii++) {
                             setenv(vname, items[ii], 1);
                             rc = blitz_shell_eval(sh, body);
@@ -1775,8 +1890,15 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                         for (int ii = 0; ii < nitems; ii++) free(items[ii]);
                         free(items);
                         free(vname);
+                        if (piped) {
+                            g_blitz_capture = prev_cap;
+                            p = after;
+                            rc = sh_maybe_pipe_after(sh, &p, cap.data, cap.len, rc);
+                            free(cap.data);
+                        } else {
+                            p = after;
+                        }
                         sh->last_rc = rc;
-                        p = done_p + 4;
                         continue;
                     }
                 }
@@ -1826,6 +1948,11 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
             } else {
                 break;
             }
+        }
+        if (sh->errexit && rc != 0) {
+            sh->should_exit = true;
+            sh->exit_code = rc;
+            break;
         }
     }
     return sh->should_exit ? sh->exit_code : rc;

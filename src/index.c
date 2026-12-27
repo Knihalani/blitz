@@ -841,10 +841,10 @@ bool blitz_build_index(const char *root, bool quiet) {
     uint32_t chunk_bs_words = (num_chunks + 63) / 64;
     if (chunk_bs_words == 0) chunk_bs_words = 1;
     size_t bs_bytes = (size_t)chunk_bs_words * sizeof(uint64_t);
-    uint32_t bitset_thresh = num_chunks / 3;
-    if (bitset_thresh < 256) bitset_thresh = 256;
+    uint32_t bitset_thresh = num_chunks / 2;
+    if (bitset_thresh < 512) bitset_thresh = 512;
 
-    size_t post_cap = total_tri_pairs / 2 + 4096;
+    size_t post_cap = total_tri_pairs / 5 + 4096;
     uint8_t *post_buf = (uint8_t *)malloc(post_cap);
     size_t post_len = 0;
 
@@ -1201,11 +1201,17 @@ bool blitz_build_index(const char *root, bool quiet) {
     free(fv.items);
 
     if (num_chunks) memcpy(out + hdr.off_chunks, chunk_entries, (size_t)num_chunks * sizeof(ChunkEntry));
+    /* Copy sections into mmap and free each heap buffer immediately to keep peak RSS low */
     memcpy(out + hdr.off_tri_table, tri_table, (size_t)tri_cap * sizeof(TriSlot));
+    free(tri_table); tri_table = NULL;
     if (post_len) memcpy(out + hdr.off_postings, post_buf, post_len);
+    free(post_buf); post_buf = NULL;
     if (bs_len) memcpy(out + hdr.off_bitsets, bs_buf, bs_len);
+    free(bs_buf); bs_buf = NULL;
     memcpy(out + hdr.off_ident_table, ident_table, (size_t)ident_cap * sizeof(IdentSlot));
+    free(ident_table); ident_table = NULL;
     if (ipost_len) memcpy(out + hdr.off_ident_posts, ipost_buf, ipost_len);
+    free(ipost_buf); ipost_buf = NULL;
     if (total_syms) {
         memcpy(out + hdr.off_syms_by_hash, sym_hash_idx, (size_t)total_syms * sizeof(uint32_t));
         memcpy(out + hdr.off_syms_file, syms_file, (size_t)total_syms * sizeof(SymEntry));

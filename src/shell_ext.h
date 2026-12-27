@@ -780,4 +780,287 @@ static int sh_builtin_try(BlitzShell *sh, int argc, char **argv, ShBuf *out) {
     return winner >= 0 ? 0 : 1;
 }
 
+/* =========================================================================
+ * 5. Agent Guardrails & Secret-Redacting Shell (`--safe` / `BLITZ_SAFE=1`)
+ * ========================================================================= */
+static bool sh_is_tok_char(unsigned char c) {
+    return isalnum(c) || c == '_' || c == '-';
+}
+
+static bool sh_redact_secrets(const char *data, size_t len, ShBuf *out) {
+    if (!data || len == 0) return false;
+    bool changed = false;
+    size_t i = 0;
+    while (i < len) {
+        const char *tag = NULL;
+        size_t match_len = 0;
+        size_t rem = len - i;
+        if (rem >= 20 && memcmp(data + i, "AKIA", 4) == 0) {
+            size_t j = 4;
+            while (j < 20 && (isupper((unsigned char)data[i + j]) || isdigit((unsigned char)data[i + j]))) j++;
+            if (j == 20) { tag = "[REDACTED:AWS_KEY]"; match_len = 20; }
+        } else if (rem >= 24 && memcmp(data + i, "ghp_", 4) == 0) {
+            size_t j = 4;
+            while (i + j < len && isalnum((unsigned char)data[i + j])) j++;
+            if (j >= 24) { tag = "[REDACTED:GITHUB_TOKEN]"; match_len = j; }
+        } else if (rem >= 30 && memcmp(data + i, "github_pat_", 11) == 0) {
+            size_t j = 11;
+            while (i + j < len && (isalnum((unsigned char)data[i + j]) || data[i + j] == '_')) j++;
+            if (j >= 30) { tag = "[REDACTED:GITHUB_TOKEN]"; match_len = j; }
+        } else if (rem >= 23 && memcmp(data + i, "sk-", 3) == 0) {
+            size_t j = 3;
+            while (i + j < len && sh_is_tok_char((unsigned char)data[i + j])) j++;
+            if (j >= 23) { tag = "[REDACTED:API_KEY]"; match_len = j; }
+        } else if (rem >= 23 && memcmp(data + i, "hf_", 3) == 0) {
+            size_t j = 3;
+            while (i + j < len && isalnum((unsigned char)data[i + j])) j++;
+            if (j >= 23) { tag = "[REDACTED:HF_TOKEN]"; match_len = j; }
+        } else if (rem >= 16 && memcmp(data + i, "xox", 3) == 0 &&
+                   (data[i + 3] == 'b' || data[i + 3] == 'p' || data[i + 3] == 'a') && data[i + 4] == '-') {
+            size_t j = 5;
+            while (i + j < len && sh_is_tok_char((unsigned char)data[i + j])) j++;
+            if (j >= 16) { tag = "[REDACTED:SLACK_TOKEN]"; match_len = j; }
+        } else if (rem >= 27 && memcmp(data + i, "-----BEGIN ", 11) == 0) {
+            const char *pk = (const char *)memmem(data + i, rem < 64 ? rem : 64, "PRIVATE KEY-----", 16);
+            if (pk) {
+                const char *epk = (const char *)memmem(pk + 16, len - (size_t)(pk + 16 - data), "-----END ", 9);
+                if (epk) {
+                    const char *nl = (const char *)memchr(epk, '\n', len - (size_t)(epk - data));
+                    match_len = nl ? (size_t)(nl - (data + i)) : (len - i);
+                } else {
+                    match_len = (size_t)((pk + 16) - (data + i));
+                }
+                tag = "[REDACTED:PRIVATE_KEY]";
+            }
+        }
+        if (tag) {
+            shbuf_push(out, tag, strlen(tag));
+            i += match_len;
+            changed = true;
+        } else {
+            shbuf_putc(out, data[i++]);
+        }
+    }
+    return changed;
+}
+
+/* Returns 0 if allowed, 126 if blocked by --safe guardrails */
+static int sh_safe_check_cmd(BlitzShell *sh, int argc, char **argv) {
+    if (!sh->safe_mode || argc <= 0) return 0;
+    const char *name = argv[0];
+
+    /* Block catastrophic rm -rf targets */
+    if (strcmp(name, "rm") == 0) {
+        bool has_r = false, has_f = false;
+        const char *home = getenv("HOME");
+        for (int i = 1; i < argc; i++) {
+            if (argv[i][0] == '-') {
+                if (strchr(argv[i], 'r') || strchr(argv[i], 'R')) has_r = true;
+                if (strchr(argv[i], 'f')) has_f = true;
+                continue;
+            }
+            const char *t = argv[i];
+            if ((has_r && has_f) &&
+                (strcmp(t, "/") == 0 || strcmp(t, "/*") == 0 || strcmp(t, ".") == 0 ||
+                 strcmp(t, "..") == 0 || strcmp(t, "~") == 0 ||
+                 strcmp(t, "/home") == 0 || strcmp(t, "/etc") == 0 ||
+                 strcmp(t, "/usr") == 0 || strcmp(t, "/var") == 0 ||
+                 (home && strcmp(t, home) == 0))) {
+                fprintf(stderr, "[blitz --safe] blocked catastrophic rm on '%s'\n", t);
+                return 126;
+            }
+        }
+        /* Auto-snapshot regular files before rm so `undo` can recover them! */
+        char *snap_av[32];
+        int snap_ac = 1;
+        snap_av[0] = (char *)"snap";
+        for (int i = 1; i < argc && snap_ac < 31; i++) {
+            if (argv[i][0] == '-') continue;
+            struct stat st;
+            if (stat(argv[i], &st) == 0 && S_ISREG(st.st_mode) && st.st_size <= (4 * 1024 * 1024)) {
+                snap_av[snap_ac++] = argv[i];
+            }
+        }
+        if (snap_ac > 1) {
+            ShBuf tmp = {0};
+            sh_builtin_snap(sh, snap_ac, snap_av, &tmp);
+            shbuf_free(&tmp);
+        }
+    }
+
+    /* Block git push --force / -f and git reset --hard */
+    if (strcmp(name, "git") == 0 && argc >= 2) {
+        if (strcmp(argv[1], "push") == 0) {
+            for (int i = 2; i < argc; i++) {
+                if (strcmp(argv[i], "--force") == 0 || strcmp(argv[i], "-f") == 0) {
+                    fprintf(stderr, "[blitz --safe] blocked destructive 'git push --force'\n");
+                    return 126;
+                }
+            }
+        } else if (strcmp(argv[1], "reset") == 0) {
+            for (int i = 2; i < argc; i++) {
+                if (strcmp(argv[i], "--hard") == 0) {
+                    fprintf(stderr, "[blitz --safe] blocked destructive 'git reset --hard'\n");
+                    return 126;
+                }
+            }
+        }
+    }
+
+    if (strncmp(name, "mkfs", 4) == 0) {
+        fprintf(stderr, "[blitz --safe] blocked '%s'\n", name);
+        return 126;
+    }
+    return 0;
+}
+
+/* =========================================================================
+ * 6. In-Memory `awk` Accelerator (common agent idioms: -F, /pat/, {print $N})
+ * ========================================================================= */
+static int accel_awk(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    char sep = 0; /* 0 = whitespace */
+    const char *prog = NULL;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-F") == 0 && i + 1 < argc) {
+            sep = argv[++i][0];
+            if (argv[i][1] != '\0') return -1;
+        } else if (strncmp(argv[i], "-F", 2) == 0) {
+            if (argv[i][2] == '\0' || argv[i][3] != '\0') return -1;
+            sep = argv[i][2];
+        } else if (argv[i][0] == '-') {
+            return -1;
+        } else if (!prog) {
+            prog = argv[i];
+        } else if (!file) {
+            file = argv[i];
+        } else {
+            return -1;
+        }
+    }
+    if (!prog) return -1;
+
+    /* Parse optional /pattern/ followed by { print ... } */
+    const char *p = prog;
+    while (*p && isspace((unsigned char)*p)) p++;
+    char pat[256] = {0};
+    bool has_pat = false;
+    if (*p == '/') {
+        p++;
+        const char *pe = strchr(p, '/');
+        if (!pe || (size_t)(pe - p) >= sizeof(pat)) return -1;
+        memcpy(pat, p, (size_t)(pe - p));
+        pat[pe - p] = '\0';
+        has_pat = true;
+        p = pe + 1;
+        while (*p && isspace((unsigned char)*p)) p++;
+    }
+    if (*p != '{') return -1;
+    p++;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (strncmp(p, "print", 5) != 0) return -1;
+    p += 5;
+    if (*p && !isspace((unsigned char)*p) && *p != '}' && *p != '$') return -1;
+
+    /* Parse print arguments: $0, $1..$32, $NF, "literal" */
+    typedef struct { int field; char lit[64]; bool is_lit; bool is_nf; } AwkArg;
+    AwkArg args[16];
+    int nargs = 0;
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == '}') { p++; break; }
+        if (*p == ';') { p++; continue; }
+        if (nargs >= 16) return -1;
+        if (*p == '$') {
+            p++;
+            if (strncmp(p, "NF", 2) == 0 && !isalnum((unsigned char)p[2])) {
+                args[nargs++] = (AwkArg){ .field = -1, .is_lit = false, .is_nf = true };
+                p += 2;
+            } else if (isdigit((unsigned char)*p)) {
+                int fn = 0;
+                while (isdigit((unsigned char)*p)) fn = fn * 10 + (*p++ - '0');
+                args[nargs++] = (AwkArg){ .field = fn, .is_lit = false, .is_nf = false };
+            } else {
+                return -1;
+            }
+        } else if (*p == '"') {
+            p++;
+            size_t li = 0;
+            while (*p && *p != '"' && li + 1 < 64) args[nargs].lit[li++] = *p++;
+            if (*p != '"') return -1;
+            p++;
+            args[nargs].lit[li] = '\0';
+            args[nargs].is_lit = true;
+            args[nargs].is_nf = false;
+            nargs++;
+        } else {
+            return -1;
+        }
+    }
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != '\0') return -1;
+
+    ShBuf fbuf = {0};
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) return 1;
+        in = fbuf.data ? fbuf.data : "";
+        in_len = fbuf.len;
+    } else if (!has_in) {
+        return -1;
+    }
+
+    const char *cur = in, *end = in + in_len;
+    while (cur < end) {
+        const char *nl = (const char *)memchr(cur, '\n', (size_t)(end - cur));
+        size_t llen = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
+        if (!has_pat || memmem(cur, llen, pat, strlen(pat)) != NULL) {
+            if (nargs == 0) {
+                shbuf_push(out, cur, llen);
+                shbuf_putc(out, '\n');
+            } else {
+                const char *fs[64];
+                size_t fl[64];
+                int nf = 0;
+                if (sep == 0) {
+                    const char *q = cur, *le = cur + llen;
+                    while (q < le && nf < 64) {
+                        while (q < le && (*q == ' ' || *q == '\t')) q++;
+                        if (q >= le) break;
+                        fs[nf] = q;
+                        while (q < le && *q != ' ' && *q != '\t') q++;
+                        fl[nf] = (size_t)(q - fs[nf]);
+                        nf++;
+                    }
+                } else {
+                    const char *q = cur, *le = cur + llen;
+                    while (nf < 64) {
+                        fs[nf] = q;
+                        const char *sp = (const char *)memchr(q, sep, (size_t)(le - q));
+                        fl[nf] = sp ? (size_t)(sp - q) : (size_t)(le - q);
+                        nf++;
+                        if (!sp) break;
+                        q = sp + 1;
+                    }
+                }
+                for (int a = 0; a < nargs; a++) {
+                    if (a > 0 && !args[a].is_lit && !args[a - 1].is_lit) shbuf_putc(out, ' ');
+                    if (args[a].is_lit) {
+                        shbuf_push(out, args[a].lit, strlen(args[a].lit));
+                    } else if (args[a].is_nf) {
+                        if (nf > 0) shbuf_push(out, fs[nf - 1], fl[nf - 1]);
+                    } else if (args[a].field == 0) {
+                        shbuf_push(out, cur, llen);
+                    } else if (args[a].field >= 1 && args[a].field <= nf) {
+                        shbuf_push(out, fs[args[a].field - 1], fl[args[a].field - 1]);
+                    }
+                }
+                shbuf_putc(out, '\n');
+            }
+        }
+        cur = nl ? nl + 1 : end;
+    }
+    shbuf_free(&fbuf);
+    return 0;
+}
+
 #endif /* BLITZ_SHELL_EXT_H */
