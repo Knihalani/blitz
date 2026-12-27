@@ -18,11 +18,8 @@ jobs:
           - os: ubuntu-24.04-arm
             target: linux-arm64
             build_cmd: make all && cp bin/blitz bin/blitz-dist
-          - os: macos-14
+          - os: macos-latest
             target: darwin-arm64
-            build_cmd: make all && cp bin/blitz bin/blitz-dist
-          - os: macos-13
-            target: darwin-x86_64
             build_cmd: make all && cp bin/blitz bin/blitz-dist
     runs-on: ${{ matrix.os }}
     steps:
@@ -33,7 +30,9 @@ jobs:
 
       - name: Run test suite
         if: runner.os == 'Linux'
-        run: make all && bash tests/test_blitz.sh
+        run: |
+          command -v rg >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq ripgrep)
+          make all && bash tests/test_blitz.sh
 
       - name: Smoke test (macOS)
         if: runner.os == 'macOS'

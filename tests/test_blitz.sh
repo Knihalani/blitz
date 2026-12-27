@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BLITZ_DIR="/home/ubuntu/repos/blitz"
+BLITZ_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 BLITZ_SO="$BLITZ_DIR/bin/libblitz.so"
 BLITZ_BIN="$BLITZ_DIR/bin"
+EDEN_DIR="/home/ubuntu/repos/Eden"
 
 enable -f "$BLITZ_SO" q f v o k n u b z
 
@@ -71,8 +72,9 @@ RG_OUT=$(rg -l "avx2_tolower" src | sort)
 Q_OUT=$(q -l "avx2_tolower" src | sort)
 assert_eq "files-only parity (-l)" "$RG_OUT" "$Q_OUT"
 
+if [ -d "$EDEN_DIR" ]; then
 echo "=== 2. Real-World Parity on Knihalani/Eden (2,897 files, 37.4MB) ==="
-cd /home/ubuntu/repos/Eden
+cd "$EDEN_DIR"
 z >/dev/null
 RG_OUT=$(rg -n --no-heading --color never "pushGate" packages/ | sort)
 Q_OUT=$(q --raw "pushGate" packages | sort)
@@ -81,6 +83,7 @@ assert_eq "Eden repo literal parity (pushGate in packages/)" "$RG_OUT" "$Q_OUT"
 RG_OUT=$(rg -l "BM25" packages/ | sort)
 Q_OUT=$(q -l "BM25" packages | sort)
 assert_eq "Eden repo files-only parity (BM25 in packages/)" "$RG_OUT" "$Q_OUT"
+fi
 
 echo "=== 3. Zero-Staleness Real-Time Inotify Barrier Test (0ms delay!) ==="
 TMPREPO=$(mktemp -d /tmp/blitz_test_XXXXXX)
@@ -582,8 +585,10 @@ else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 8: native hash-join & date filter"
 fi
 # 25. Frontier 9: Multi-repo federated search (--federate)
-FEDOUT=$(./bin/blitz --federate /home/ubuntu/repos/blitz,/home/ubuntu/repos/Eden q -c FIONREAD)
-if echo "$FEDOUT" | grep -q "== /home/ubuntu/repos/blitz =="; then
+FED_TARGETS="$BLITZ_DIR,$BLITZ_DIR/src"
+[ -d "$EDEN_DIR" ] && FED_TARGETS="$BLITZ_DIR,$EDEN_DIR"
+FEDOUT=$(./bin/blitz --federate "$FED_TARGETS" q -c FIONREAD)
+if echo "$FEDOUT" | grep -q "== $BLITZ_DIR =="; then
     PASS=$((PASS + 1)); echo "  [PASS] Frontier 9: multi-repo federated execution (--federate)"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Frontier 9: multi-repo federated execution (--federate)"
@@ -705,7 +710,7 @@ mkdir -p "$COLD_DIR/packrepo"
  printf 'line1\nAWS=AKIA1111222233334444\nline3\n' > app.txt && git add app.txt && git commit -qm c1 && \
  printf 'line1\nAWS=AKIA1111222233334444\nline3\nHF=hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456\n' > app.txt && git add app.txt && git commit -qm c2 && \
  printf 'clean\n' > app.txt && git add app.txt && git commit -qm c3 && git gc -q --aggressive)
-PACKOUT=$(cd "$COLD_DIR/packrepo" && /home/ubuntu/repos/blitz/bin/blitz q -K --git --native)
+PACKOUT=$(cd "$COLD_DIR/packrepo" && "$BLITZ_BIN/blitz" q -K --git --native)
 if echo "$PACKOUT" | grep -q "AKIA1111222233334444" && echo "$PACKOUT" | grep -q "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456" && echo "$PACKOUT" | grep -q "loose=0"; then
     PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 10: zero-dep .git/objects/pack/*.pack blob + OFS_DELTA scanner"
 else
@@ -728,7 +733,7 @@ fi
 # 44. Wave 2.4: String/comment-safe e --rename (never renames inside strings/comments!)
 mkdir -p "$COLD_DIR/astren"
 (cd "$COLD_DIR/astren" && git init -q && printf 'int foo = 1; // foo comment\nconst char *s = "foo string";\nint y = foo + 2;\n' > a.c && \
- /home/ubuntu/repos/blitz/bin/blitz e --rename foo bar >/dev/null)
+ "$BLITZ_BIN/blitz" e --rename foo bar >/dev/null)
 if grep -q 'int bar = 1; // foo comment' "$COLD_DIR/astren/a.c" && grep -q '"foo string"' "$COLD_DIR/astren/a.c" && grep -q 'int y = bar + 2;' "$COLD_DIR/astren/a.c"; then
     PASS=$((PASS + 1)); echo "  [PASS] Wave 2.4: string/comment-safe e --rename"
 else
@@ -763,7 +768,7 @@ mkdir -p "$COLD_DIR/gitre"
 (cd "$COLD_DIR/gitre" && git init -q && git config user.email t@t && git config user.name t && \
  printf 'flag=secret[alpha99]\n' > f.txt && git add f.txt && git commit -qm c1 && \
  printf 'clean\n' > f.txt && git add f.txt && git commit -qm c2)
-GR_OUT=$(cd "$COLD_DIR/gitre" && /home/ubuntu/repos/blitz/bin/blitz q --git --native 'secret\[[a-z0-9]+\]')
+GR_OUT=$(cd "$COLD_DIR/gitre" && "$BLITZ_BIN/blitz" q --git --native 'secret\[[a-z0-9]+\]')
 if echo "$GR_OUT" | grep -q "secret\[alpha99\]"; then
     PASS=$((PASS + 1)); echo "  [PASS] Upgrade 1b: custom-regex q --git --native"
 else
@@ -796,26 +801,52 @@ if echo "$BFORG" | grep -q "src/" && echo "$BFORG" | grep -q "f$"; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 4: forgiving b ($BFORG)"
 fi
-# 52. Upgrade 5: Zero-disk IdentSlot direct q -l -w parity with rg -lw on Eden
-if diff -u <(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q -l -w pushGate | sort) \
-           <(cd /home/ubuntu/repos/Eden && rg -lw pushGate | sort) >/dev/null; then
-    PASS=$((PASS + 1)); echo "  [PASS] Upgrade 5: zero-disk IdentSlot q -l -w exact parity with rg -lw (Eden)"
+# 52. Upgrade 5: Zero-disk IdentSlot direct q -l -w parity with rg -lw
+if [ -d "$EDEN_DIR" ] && command -v rg >/dev/null 2>&1; then
+    if diff -u <(cd "$EDEN_DIR" && "$BLITZ_BIN/blitz" q -l -w pushGate | sort) \
+               <(cd "$EDEN_DIR" && rg -lw pushGate | sort) >/dev/null; then
+        PASS=$((PASS + 1)); echo "  [PASS] Upgrade 5: zero-disk IdentSlot q -l -w exact parity with rg -lw (Eden)"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: zero-disk IdentSlot q -l -w parity"
+    fi
 else
-    FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: zero-disk IdentSlot q -l -w parity"
+    if "$BLITZ_BIN/blitz" q -l -w blitz_build_index | grep -q "src/index.c"; then
+        PASS=$((PASS + 1)); echo "  [PASS] Upgrade 5: zero-disk IdentSlot q -l -w (self)"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 5: zero-disk IdentSlot q -l -w"
+    fi
 fi
-# 53. BLZ9: Regex \b word boundary exact parity with rg on Eden
-WB_OUT=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q -c '\bpushGate\b')
-if echo "$WB_OUT" | grep -q "^58 35f$"; then
-    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: regex \\b word boundary exact parity ($WB_OUT)"
+# 53. BLZ9: Regex \b word boundary exact parity
+if [ -d "$EDEN_DIR" ]; then
+    WB_OUT=$(cd "$EDEN_DIR" && "$BLITZ_BIN/blitz" q -c '\bpushGate\b')
+    if echo "$WB_OUT" | grep -q "^58 35f$"; then
+        PASS=$((PASS + 1)); echo "  [PASS] BLZ9: regex \\b word boundary exact parity ($WB_OUT)"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: regex \\b ($WB_OUT)"
+    fi
 else
-    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: regex \\b ($WB_OUT)"
+    WB_OUT=$("$BLITZ_BIN/blitz" q -c '\bblitz_build_index\b')
+    if [ -n "$WB_OUT" ] && ! echo "$WB_OUT" | grep -q "^0 "; then
+        PASS=$((PASS + 1)); echo "  [PASS] BLZ9: regex \\b word boundary ($WB_OUT)"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: regex \\b ($WB_OUT)"
+    fi
 fi
-# 54. BLZ9: Inline regex flag (?i) exact parity with rg on Eden
-CI_OUT=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz q -c '(?i)pushgate')
-if echo "$CI_OUT" | grep -q "^67 35f$"; then
-    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: inline (?i) regex flag exact parity ($CI_OUT)"
+# 54. BLZ9: Inline regex flag (?i) exact parity
+if [ -d "$EDEN_DIR" ]; then
+    CI_OUT=$(cd "$EDEN_DIR" && "$BLITZ_BIN/blitz" q -c '(?i)pushgate')
+    if echo "$CI_OUT" | grep -q "^67 35f$"; then
+        PASS=$((PASS + 1)); echo "  [PASS] BLZ9: inline (?i) regex flag exact parity ($CI_OUT)"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: inline (?i) ($CI_OUT)"
+    fi
 else
-    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: inline (?i) ($CI_OUT)"
+    CI_OUT=$("$BLITZ_BIN/blitz" q -c '(?i)BLITZ_BUILD_INDEX')
+    if [ -n "$CI_OUT" ] && ! echo "$CI_OUT" | grep -q "^0 "; then
+        PASS=$((PASS + 1)); echo "  [PASS] BLZ9: inline (?i) regex flag ($CI_OUT)"
+    else
+        FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: inline (?i) ($CI_OUT)"
+    fi
 fi
 # 55. BLZ9: Reversed char range [z-a] rejected with rc=2
 RC_INV=0
@@ -843,9 +874,9 @@ mkdir -p "$COLD_DIR/grepo"
 (cd "$COLD_DIR/grepo" && git init -q && git config user.email a@b.c && git config user.name a &&
  echo v1 > a.txt && git add a.txt && git commit -qm init &&
  echo v2 > a.txt && git add a.txt && echo u > untracked.txt)
-UG_OUT=$(cd "$COLD_DIR/grepo" && /home/ubuntu/repos/blitz/bin/blitz u)
+UG_OUT=$(cd "$COLD_DIR/grepo" && "$BLITZ_BIN/blitz" u)
 (cd "$COLD_DIR/grepo" && git worktree add -q -b wt9 "$COLD_DIR/gwt")
-UW_OUT=$(cd "$COLD_DIR/gwt" && /home/ubuntu/repos/blitz/bin/blitz u)
+UW_OUT=$(cd "$COLD_DIR/gwt" && "$BLITZ_BIN/blitz" u)
 (cd "$COLD_DIR/grepo" && git worktree remove -f "$COLD_DIR/gwt" 2>/dev/null || true)
 if echo "$UG_OUT" | grep -q "M  a.txt" && echo "$UG_OUT" | grep -q "?? untracked.txt" && echo "$UW_OUT" | grep -q "wt9"; then
     PASS=$((PASS + 1)); echo "  [PASS] BLZ9: native git u staged + untracked + worktree"
@@ -880,18 +911,21 @@ fi
 # 61. BLZ9: Multi-threaded FFI concurrency safety (8 threads x 25 calls)
 if python3 -c "
 import os, ctypes, threading
-lib = ctypes.CDLL('/home/ubuntu/repos/blitz/bin/libblitz.so')
+lib = ctypes.CDLL('$BLITZ_SO')
 lib.blitz_ffi_exec.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int)]
 lib.blitz_ffi_exec.restype = ctypes.c_int
-os.chdir('/home/ubuntu/repos/Eden')
+has_eden = os.path.isdir('$EDEN_DIR')
+os.chdir('$EDEN_DIR' if has_eden else '$BLITZ_DIR')
+qcmd = b'q -c pushGate' if has_eden else b'q -c FIONREAD'
 wb = ctypes.create_string_buffer(4096); wrc = ctypes.c_int()
-lib.blitz_ffi_exec(b'q -c pushGate', wb, 4096, ctypes.byref(wrc))
+lib.blitz_ffi_exec(qcmd, wb, 4096, ctypes.byref(wrc))
+expected = wb.value
 errs = []
 def w():
     b = ctypes.create_string_buffer(4096); r = ctypes.c_int()
     for _ in range(25):
-        lib.blitz_ffi_exec(b'q -c pushGate', b, 4096, ctypes.byref(r))
-        if r.value != 0 or not b.value.startswith(b'58 '): errs.append(b.value)
+        lib.blitz_ffi_exec(qcmd, b, 4096, ctypes.byref(r))
+        if r.value != 0 or b.value != expected: errs.append(b.value)
 ts = [threading.Thread(target=w) for _ in range(8)]
 [t.start() for t in ts]; [t.join() for t in ts]
 assert not errs
@@ -907,14 +941,18 @@ for i in range(300):
     with open(f'$COLD_DIR/c300/f{i}.txt','w') as f:
         f.write(('COLD_MT_HIT\n' if i%30==0 else 'plain\n')*5)
 "
-CMT=$(cd "$COLD_DIR/c300" && /home/ubuntu/repos/blitz/bin/blitz q -c COLD_MT_HIT)
+CMT=$(cd "$COLD_DIR/c300" && "$BLITZ_BIN/blitz" q -c COLD_MT_HIT)
 if echo "$CMT" | grep -q "^50 10f$"; then
     PASS=$((PASS + 1)); echo "  [PASS] BLZ9: multi-threaded cold unindexed q scanner ($CMT)"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: cold mt q ($CMT)"
 fi
 # 63. BLZ9: z --plan one-shot semantic patch planner
-ZPL=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz z --plan pushGate)
+if [ -d "$EDEN_DIR" ]; then
+    ZPL=$(cd "$EDEN_DIR" && "$BLITZ_BIN/blitz" z --plan pushGate)
+else
+    ZPL=$("$BLITZ_BIN/blitz" z --plan blitz_build_index)
+fi
 if echo "$ZPL" | grep -q "## ranked-files" && echo "$ZPL" | grep -q "## symbol-defs" && echo "$ZPL" | grep -q "## test-targets"; then
     PASS=$((PASS + 1)); echo "  [PASS] BLZ9: z --plan semantic patch planner"
 else
@@ -936,7 +974,7 @@ fi
 mkdir -p "$COLD_DIR/latebin"
 python3 -c "open('$COLD_DIR/latebin/f.dat','wb').write(b'late_nul_needle\n'+b'A'*16384+b'\x00\x00BIN\n')"
 RC_LN=0
-(cd "$COLD_DIR/latebin" && /home/ubuntu/repos/blitz/bin/blitz q late_nul_needle >/dev/null 2>&1) || RC_LN=$?
+(cd "$COLD_DIR/latebin" && "$BLITZ_BIN/blitz" q late_nul_needle >/dev/null 2>&1) || RC_LN=$?
 if [ "$RC_LN" -eq 1 ]; then
     PASS=$((PASS + 1)); echo "  [PASS] BLZ9: multi-point late-NUL (>8KB) binary detection"
 else
@@ -946,15 +984,19 @@ fi
 mkdir -p "$COLD_DIR/ast_o"
 printf 'class Worker:\n    async def process(\n        self,\n        x: int,\n    ) -> int:\n        y = x + 1\n        return y\n' > "$COLD_DIR/ast_o/m.py"
 printf 'class Vec {\npublic:\n    inline int* push_back(int v) {\n        return nullptr;\n    }\n    virtual void clear() {\n    }\n};\n' > "$COLD_DIR/ast_o/v.hpp"
-OPY=$(cd "$COLD_DIR/ast_o" && /home/ubuntu/repos/blitz/bin/blitz o m.py)
-OCPP=$(cd "$COLD_DIR/ast_o" && /home/ubuntu/repos/blitz/bin/blitz o v.hpp)
+OPY=$(cd "$COLD_DIR/ast_o" && "$BLITZ_BIN/blitz" o m.py)
+OCPP=$(cd "$COLD_DIR/ast_o" && "$BLITZ_BIN/blitz" o v.hpp)
 if echo "$OPY" | grep -q "process.*2-7" && echo "$OCPP" | grep -q "push_back" && echo "$OCPP" | grep -q "clear"; then
     PASS=$((PASS + 1)); echo "  [PASS] BLZ9: structural Python multiline & C++ class method outlines"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: structural outlines ($OPY | $OCPP)"
 fi
-# 67. BLZ9: Persisted CSR call-graph edges in .idx (g pushGate on Eden)
-G_CSR=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz g pushGate)
+# 67. BLZ9: Persisted CSR call-graph edges in .idx
+if [ -d "$EDEN_DIR" ]; then
+    G_CSR=$(cd "$EDEN_DIR" && "$BLITZ_BIN/blitz" g pushGate)
+else
+    G_CSR=$("$BLITZ_BIN/blitz" g blitz_build_index)
+fi
 if echo "$G_CSR" | grep -q "^<= "; then
     PASS=$((PASS + 1)); echo "  [PASS] BLZ9: persisted CSR call-graph edges in .idx (Eden g pushGate)"
 else
