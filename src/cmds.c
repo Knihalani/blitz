@@ -1066,10 +1066,13 @@ static int cmd_q(int argc, char **argv) {
             if (!blitz_pattern_compile(&pg, pref_all, false, false, false)) return 2;
             OutBuf ob; out_init(&ob, 1);
             if (git_native_only) {
-                out_str(&ob, "# git-native-loose-secrets\n");
+                out_str(&ob, "# git-native-secrets\n");
                 GitNativeScanCtx gctx = { &ob, &pg, 0, max_conf };
-                int nblobs = blitz_git_scan_loose_blobs(root, git_native_blob_cb, &gctx);
-                out_str(&ob, "# blobs_inflated="); out_u64(&ob, (uint64_t)nblobs);
+                int nloose = blitz_git_scan_loose_blobs(root, git_native_blob_cb, &gctx);
+                int npack  = blitz_git_scan_packfiles(root, git_native_blob_cb, &gctx);
+                out_str(&ob, "# blobs_inflated="); out_u64(&ob, (uint64_t)(nloose + npack));
+                out_str(&ob, " loose="); out_u64(&ob, (uint64_t)nloose);
+                out_str(&ob, " pack="); out_u64(&ob, (uint64_t)npack);
                 out_str(&ob, " hits="); out_u64(&ob, (uint64_t)gctx.hits); out_char(&ob, '\n');
                 blitz_pattern_free(&pg);
                 out_flush(&ob);

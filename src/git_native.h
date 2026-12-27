@@ -160,8 +160,168 @@ static inline size_t blitz_zlib_inflate(const uint8_t *src, size_t src_len, uint
             return 0;
         }
     }
-    if (consumed_out) *consumed_out = hdr + b.pos + 4;
+    if (consumed_out) {
+        size_t back = (size_t)(b.bitcnt / 8);
+        size_t used = (b.pos >= back) ? (b.pos - back) : b.pos;
+        *consumed_out = hdr + used + 4;
+    }
     return out;
+}
+
+/* Apply Git packfile v2 delta stream (OFS_DELTA / REF_DELTA) to base buffer. */
+static inline size_t blitz_git_apply_delta(const uint8_t *base, size_t base_len,
+                                           const uint8_t *delta, size_t delta_len,
+                                           uint8_t *out, size_t out_cap) {
+    size_t p = 0;
+    /* Skip src_size varint */
+    uint64_t src_sz = 0; int sh = 0;
+    while (p < delta_len) { uint8_t c = delta[p++]; src_sz |= (uint64_t)(c & 0x7F) << sh; sh += 7; if (!(c & 0x80)) break; }
+    (void)src_sz;
+    /* Read dst_size varint */
+    uint64_t dst_sz = 0; sh = 0;
+    while (p < delta_len) { uint8_t c = delta[p++]; dst_sz |= (uint64_t)(c & 0x7F) << sh; sh += 7; if (!(c & 0x80)) break; }
+    if (dst_sz > out_cap) return 0;
+
+    size_t o = 0;
+    while (p < delta_len) {
+        uint8_t cmd = delta[p++];
+        if (cmd & 0x80) {
+            uint32_t cp_off = 0, cp_sz = 0;
+            if (cmd & 0x01) { if (p >= delta_len) return 0; cp_off |= (uint32_t)delta[p++]; }
+            if (cmd & 0x02) { if (p >= delta_len) return 0; cp_off |= (uint32_t)delta[p++] << 8; }
+            if (cmd & 0x04) { if (p >= delta_len) return 0; cp_off |= (uint32_t)delta[p++] << 16; }
+            if (cmd & 0x08) { if (p >= delta_len) return 0; cp_off |= (uint32_t)delta[p++] << 24; }
+            if (cmd & 0x10) { if (p >= delta_len) return 0; cp_sz  |= (uint32_t)delta[p++]; }
+            if (cmd & 0x20) { if (p >= delta_len) return 0; cp_sz  |= (uint32_t)delta[p++] << 8; }
+            if (cmd & 0x40) { if (p >= delta_len) return 0; cp_sz  |= (uint32_t)delta[p++] << 16; }
+            if (cp_sz == 0) cp_sz = 0x10000;
+            if ((size_t)cp_off + cp_sz > base_len || o + cp_sz > out_cap) return 0;
+            memcpy(out + o, base + cp_off, cp_sz);
+            o += cp_sz;
+        } else if (cmd > 0) {
+            if (p + cmd > delta_len || o + cmd > out_cap) return 0;
+            memcpy(out + o, delta + p, cmd);
+            p += cmd; o += cmd;
+        } else {
+            return 0;
+        }
+    }
+    return o;
+}
+
+typedef struct {
+    size_t   off;
+    uint8_t  type;
+    uint8_t *data;
+    size_t   len;
+} PackObjRec;
+
+/* Scan all `.git/objects/pack` v2 packfiles natively in C (OBJ_BLOB + OBJ_OFS_DELTA + OBJ_REF_DELTA)! */
+static inline int blitz_git_scan_packfiles(const char *root, BlitzGitBlobCb cb, void *ctx) {
+    char pdir[PATH_MAX];
+    snprintf(pdir, sizeof(pdir), "%s/.git/objects/pack", root);
+    DIR *d = opendir(pdir);
+    if (!d) return 0;
+    int scanned = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 6 || memcmp(de->d_name + nl - 5, ".pack", 5) != 0) continue;
+        char fp[PATH_MAX];
+        snprintf(fp, sizeof(fp), "%s/%s", pdir, de->d_name);
+        int fd = open(fp, O_RDONLY);
+        if (fd < 0) continue;
+        struct stat st;
+        if (fstat(fd, &st) != 0 || st.st_size < 32 || st.st_size > 64 * 1024 * 1024) { close(fd); continue; }
+        size_t sz = (size_t)st.st_size;
+        uint8_t *buf = (uint8_t *)malloc(sz);
+        if (!buf) { close(fd); continue; }
+        size_t got = 0;
+        while (got < sz) { ssize_t r = read(fd, buf + got, sz - got); if (r <= 0) break; got += (size_t)r; }
+        close(fd);
+        if (got < 32 || memcmp(buf, "PACK", 4) != 0) { free(buf); continue; }
+        uint32_t ver = ((uint32_t)buf[4] << 24) | ((uint32_t)buf[5] << 16) | ((uint32_t)buf[6] << 8) | buf[7];
+        uint32_t nobj = ((uint32_t)buf[8] << 24) | ((uint32_t)buf[9] << 16) | ((uint32_t)buf[10] << 8) | buf[11];
+        if (ver != 2 || nobj == 0 || nobj > 200000) { free(buf); continue; }
+
+        PackObjRec *recs = (PackObjRec *)calloc(nobj, sizeof(PackObjRec));
+        uint32_t nrec = 0;
+        uint8_t *obuf = (uint8_t *)malloc(1024 * 1024);
+        uint8_t *dbuf = (uint8_t *)malloc(1024 * 1024);
+        if (!recs || !obuf || !dbuf) { free(recs); free(obuf); free(dbuf); free(buf); continue; }
+
+        size_t pos = 12;
+        for (uint32_t i = 0; i < nobj && pos + 2 < got - 20; i++) {
+            size_t entry_off = pos;
+            uint8_t b = buf[pos++];
+            uint8_t type = (b >> 4) & 7;
+            uint64_t obj_sz = b & 0x0F;
+            int sh = 4;
+            while ((b & 0x80) && pos < got - 20) {
+                b = buf[pos++];
+                obj_sz |= (uint64_t)(b & 0x7F) << sh;
+                sh += 7;
+            }
+            size_t base_off = 0;
+            if (type == 6) { /* OBJ_OFS_DELTA */
+                b = buf[pos++];
+                uint64_t neg = b & 0x7F;
+                while ((b & 0x80) && pos < got - 20) {
+                    b = buf[pos++];
+                    neg = ((neg + 1) << 7) | (b & 0x7F);
+                }
+                base_off = (neg <= entry_off) ? (entry_off - (size_t)neg) : 0;
+            } else if (type == 7) { /* OBJ_REF_DELTA */
+                if (pos + 20 > got - 20) break;
+                pos += 20;
+            }
+            if (obj_sz > 1024 * 1024 - 1) break;
+            size_t consumed = 0;
+            size_t ilen = blitz_zlib_inflate(buf + pos, (got - 20) - pos, obuf, 1024 * 1024 - 1, &consumed);
+            if (consumed == 0 || pos + consumed > got - 20) break;
+            pos += consumed;
+
+            if (type == 3 && ilen > 0) { /* OBJ_BLOB */
+                char oid[48];
+                snprintf(oid, sizeof(oid), "pack@%zx", entry_off);
+                cb(oid, obuf, ilen, ctx);
+                scanned++;
+                if (ilen <= 256 * 1024 && nrec < nobj) {
+                    uint8_t *cp = (uint8_t *)malloc(ilen);
+                    if (cp) { memcpy(cp, obuf, ilen); recs[nrec++] = (PackObjRec){ entry_off, 3, cp, ilen }; }
+                }
+            } else if (type == 6 && base_off > 0 && ilen > 0) { /* OBJ_OFS_DELTA */
+                /* Binary search base_off in sorted recs[0..nrec) */
+                uint32_t l = 0, r = nrec;
+                while (l < r) {
+                    uint32_t m = l + ((r - l) >> 1);
+                    if (recs[m].off < base_off) l = m + 1; else r = m;
+                }
+                if (l < nrec && recs[l].off == base_off && recs[l].type == 3) {
+                    size_t rlen = blitz_git_apply_delta(recs[l].data, recs[l].len, obuf, ilen, dbuf, 1024 * 1024 - 1);
+                    if (rlen > 0) {
+                        char oid[48];
+                        snprintf(oid, sizeof(oid), "delta@%zx", entry_off);
+                        cb(oid, dbuf, rlen, ctx);
+                        scanned++;
+                        if (rlen <= 256 * 1024 && nrec < nobj) {
+                            uint8_t *cp = (uint8_t *)malloc(rlen);
+                            if (cp) { memcpy(cp, dbuf, rlen); recs[nrec++] = (PackObjRec){ entry_off, 3, cp, rlen }; }
+                        }
+                    }
+                }
+            } else if (type == 7 && ilen > 0) { /* OBJ_REF_DELTA: scan literal inserts directly */
+                char oid[48];
+                snprintf(oid, sizeof(oid), "refdelta@%zx", entry_off);
+                cb(oid, obuf, ilen, ctx);
+                scanned++;
+            }
+        }
+        for (uint32_t i = 0; i < nrec; i++) free(recs[i].data);
+        free(recs); free(obuf); free(dbuf); free(buf);
+    }
+    closedir(d);
+    return scanned;
 }
 
 typedef void (*BlitzGitBlobCb)(const char *oid, const uint8_t *data, size_t len, void *ctx);

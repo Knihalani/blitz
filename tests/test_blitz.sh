@@ -699,12 +699,17 @@ if echo "$BPEOUT" | grep -q "^@0=" && echo "$BPEOUT" | grep -q "^+"; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 9: BPE-token-native output encoding"
 fi
-# 41. Breakthrough 10: Zero-dep inline RFC-1951 inflate native .git/objects scanner
-NATOUT=$(./bin/blitz q -K --git --native)
-if echo "$NATOUT" | grep -q "# blobs_inflated="; then
-    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 10: zero-dep RFC-1951 inflate native .git/objects scanner"
+# 41. Breakthrough 10: Zero-dep inline RFC-1951 inflate native .git/objects + .pack delta scanner
+mkdir -p "$COLD_DIR/packrepo"
+(cd "$COLD_DIR/packrepo" && git init -q && git config user.email t@t && git config user.name t && \
+ printf 'line1\nAWS=AKIA1111222233334444\nline3\n' > app.txt && git add app.txt && git commit -qm c1 && \
+ printf 'line1\nAWS=AKIA1111222233334444\nline3\nHF=hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456\n' > app.txt && git add app.txt && git commit -qm c2 && \
+ printf 'clean\n' > app.txt && git add app.txt && git commit -qm c3 && git gc -q --aggressive)
+PACKOUT=$(cd "$COLD_DIR/packrepo" && /home/ubuntu/repos/blitz/bin/blitz q -K --git --native)
+if echo "$PACKOUT" | grep -q "AKIA1111222233334444" && echo "$PACKOUT" | grep -q "hf_AbCdEfGhIjKlMnOpQrStUvWxYz123456" && echo "$PACKOUT" | grep -q "loose=0"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Breakthrough 10: zero-dep .git/objects/pack/*.pack blob + OFS_DELTA scanner"
 else
-    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 10: zero-dep RFC-1951 inflate native .git/objects scanner"
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Breakthrough 10: zero-dep .pack scanner ($PACKOUT)"
 fi
 rm -rf "$COLD_DIR"
 
