@@ -959,6 +959,11 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
         }
     }
 
+    size_t rcpy = len < sizeof(p->raw_lit) - 1 ? len : sizeof(p->raw_lit) - 1;
+    memcpy(p->raw_lit, pat, rcpy);
+    p->raw_lit[rcpy] = '\0';
+    p->raw_lit_len = rcpy;
+
     if (!has_meta && len < sizeof(p->raw_lit)) {
         p->is_literal = true;
         p->is_ident = is_pure_ident(pat, len);

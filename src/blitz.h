@@ -8,8 +8,8 @@
 #include <unistd.h>
 #include <stdlib.h>
 
-#define BLITZ_MAGIC   0x355A4C42U /* "BLZ5" */
-#define BLITZ_VERSION 5U
+#define BLITZ_MAGIC   0x365A4C42U /* "BLZ6" */
+#define BLITZ_VERSION 6U
 #define DELTA_MAGIC   0x31544C44U /* "DLT1" */
 
 /* Alignment helper */
@@ -142,14 +142,61 @@ typedef struct {
     uint32_t dir_len;        /* length of directory prefix including '/' (0 if root) */
 } FileEntry; /* 40 bytes */
 
+/* Per-chunk structural char-class bitmask (fits in ChunkEntry's 4-byte padding = 0 extra RAM!) */
+#define BLITZ_CM_DIGIT2   (1U << 0) /* >=2 consecutive ASCII digits */
+#define BLITZ_CM_DIGIT4   (1U << 1) /* >=4 consecutive ASCII digits */
+#define BLITZ_CM_DATE_ISO (1U << 2) /* dddd-dd (ISO year-month prefix) */
+#define BLITZ_CM_UPPER4   (1U << 3) /* >=4 consecutive [A-Z_] with >=1 [A-Z] */
+#define BLITZ_CM_HEX8     (1U << 4) /* >=8 consecutive ASCII hex digits */
+
 typedef struct {
     uint32_t file_id;
     uint32_t byte_off;   /* line-aligned start offset within file */
     uint32_t byte_len;   /* byte length of chunk */
     uint32_t first_line; /* 0-based first line number in chunk */
     uint32_t num_lines;  /* number of lines in this chunk */
+    uint32_t class_mask; /* BLITZ_CM_* structural class presence bitmask */
     uint64_t upper_bloom;/* 64-bit Bloom filter of 3-byte windows with >=1 ASCII uppercase byte */
-} ChunkEntry; /* 32 bytes */
+} ChunkEntry; /* 32 bytes (same size, zero RAM overhead!) */
+
+static inline uint32_t blitz_chunk_class_mask(const uint8_t *s, size_t len) {
+    uint32_t cm = 0;
+    uint32_t d_run = 0, u_run = 0, u_alpha = 0, h_run = 0;
+    for (size_t i = 0; i < len; i++) {
+        uint8_t c = s[i];
+        bool is_d = (c >= '0' && c <= '9');
+        bool is_u = (c >= 'A' && c <= 'Z');
+        bool is_h = is_d || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+        if (is_d) {
+            d_run++;
+            if (d_run == 2) cm |= BLITZ_CM_DIGIT2;
+            else if (d_run == 4) {
+                cm |= BLITZ_CM_DIGIT4;
+                if (i + 3 < len && s[i + 1] == '-' &&
+                    s[i + 2] >= '0' && s[i + 2] <= '9' &&
+                    s[i + 3] >= '0' && s[i + 3] <= '9') {
+                    cm |= BLITZ_CM_DATE_ISO;
+                }
+            }
+        } else {
+            d_run = 0;
+        }
+        if (is_u || c == '_') {
+            u_run++;
+            if (is_u) u_alpha = 1;
+            if (u_run >= 4 && u_alpha) cm |= BLITZ_CM_UPPER4;
+        } else {
+            u_run = 0; u_alpha = 0;
+        }
+        if (is_h) {
+            h_run++;
+            if (h_run == 8) cm |= BLITZ_CM_HEX8;
+        } else {
+            h_run = 0;
+        }
+    }
+    return cm;
+}
 
 static inline uint64_t blitz_upper_bloom_bits(const uint8_t *s, size_t len) {
     uint64_t m = 0;

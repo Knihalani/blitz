@@ -219,6 +219,7 @@ typedef struct {
     uint32_t  num_trigrams;
     uint64_t *idents;
     uint32_t  num_idents;
+    uint32_t  class_mask;
     uint64_t  upper_bloom;
 } BuildChunk;
 
@@ -427,10 +428,12 @@ static void *build_worker(void *arg) {
                 bc->num_lines = ln - start_ln;
                 bc->trigrams = NULL;
                 bc->num_trigrams = 0;
+                bc->class_mask = 0;
                 bc->upper_bloom = 0;
 
                 if (clen >= 3) {
                     const uint8_t *cbuf = buf + start_off;
+                    bc->class_mask = blitz_chunk_class_mask(cbuf, clen);
                     bc->upper_bloom = blitz_upper_bloom_bits(cbuf, clen);
                     uint8_t c0 = ascii_lower(cbuf[0]);
                     uint8_t c1 = ascii_lower(cbuf[1]);
@@ -694,6 +697,7 @@ bool blitz_build_index(const char *root, bool quiet) {
             chunk_entries[cid].byte_len = bc->byte_len;
             chunk_entries[cid].first_line = bc->first_line;
             chunk_entries[cid].num_lines = bc->num_lines;
+            chunk_entries[cid].class_mask = bc->class_mask;
             chunk_entries[cid].upper_bloom = bc->upper_bloom;
             for (uint32_t k = 0; k < bc->num_trigrams; k++) {
                 pairs[pi].tri = bc->trigrams[k];
@@ -1341,12 +1345,44 @@ int32_t blitz_query_ident_chunks(const BlitzIndex *idx, const char *name, size_t
     return (int32_t)out_n;
 }
 
+static uint32_t blitz_required_class_mask(const BlitzPattern *pat) {
+    if (!pat || pat->is_literal || pat->ignore_case || !pat->raw_lit[0]) return 0;
+    const char *p = pat->raw_lit;
+    /* Only apply when there is no alternation (sound necessary condition) */
+    if (strchr(p, '|')) return 0;
+    uint32_t req = 0;
+    if (strstr(p, "[0-9]{4}-[0-9]{2}") || strstr(p, "\\d{4}-\\d{2}"))
+        req |= BLITZ_CM_DATE_ISO | BLITZ_CM_DIGIT4 | BLITZ_CM_DIGIT2;
+    else if (strstr(p, "[0-9]{4") || strstr(p, "\\d{4"))
+        req |= BLITZ_CM_DIGIT4 | BLITZ_CM_DIGIT2;
+    else if (strstr(p, "[0-9]{2") || strstr(p, "[0-9]{3") || strstr(p, "\\d{2") || strstr(p, "\\d{3"))
+        req |= BLITZ_CM_DIGIT2;
+    if (strstr(p, "[A-Z_]{4") || strstr(p, "[A-Z_]{5") || strstr(p, "[A-Z_]{6") ||
+        strstr(p, "[A-Z_]{7") || strstr(p, "[A-Z_]{8") || strstr(p, "[A-Z]{4") || strstr(p, "[A-Z]{5"))
+        req |= BLITZ_CM_UPPER4;
+    if (strstr(p, "[0-9a-f]{8") || strstr(p, "[0-9A-Fa-f]{8") || strstr(p, "[0-9a-fA-F]{8"))
+        req |= BLITZ_CM_HEX8;
+    return req;
+}
+
 int32_t blitz_query_chunks(const BlitzIndex *idx, const BlitzPattern *pat,
                            uint32_t file_lo, uint32_t file_hi,
                            uint32_t *out_cids) {
-    if (pat->num_branches <= 0) return -1;
     uint32_t nc = idx->hdr->num_chunks;
     if (nc == 0 || file_lo >= file_hi) return 0;
+    if (pat->num_branches <= 0) {
+        uint32_t req_cm = blitz_required_class_mask(pat);
+        if (req_cm == 0) return -1;
+        uint32_t out_n = 0;
+        for (uint32_t c = 0; c < nc; c++) {
+            const ChunkEntry *ce = &idx->chunks[c];
+            if ((ce->class_mask & req_cm) != req_cm) continue;
+            if (ce->file_id >= file_lo && ce->file_id < file_hi && !blitz_is_tombstoned(idx, ce->file_id)) {
+                out_cids[out_n++] = c;
+            }
+        }
+        return (int32_t)out_n;
+    }
 
     /* ULTRA-FAST O(1) EXACT-IDENTIFIER PATH: 1 hash probe (~15ns), ZERO trigram intersection! */
     if (pat->is_literal && pat->is_ident && pat->whole_word && !pat->ignore_case) {
