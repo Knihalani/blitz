@@ -6,6 +6,10 @@ BLITZ_SO="$BLITZ_DIR/bin/libblitz.so"
 BLITZ_BIN="$BLITZ_DIR/bin"
 EDEN_DIR="/home/ubuntu/repos/Eden"
 
+for _c in q f v o k n u b z e j g c s blitz-sh; do
+    [ -e "$BLITZ_BIN/$_c" ] || ln -sf blitz "$BLITZ_BIN/$_c"
+done
+export PATH="$BLITZ_BIN:$PATH"
 enable -f "$BLITZ_SO" q f v o k n u b z
 
 PASS=0
