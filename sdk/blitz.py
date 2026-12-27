@@ -17,12 +17,21 @@ class Blitz:
             ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int)
         ]
         self._lib.blitz_ffi_exec.restype = ctypes.c_int
+        self._lib.blitz_ffi_sh.argtypes = [
+            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int)
+        ]
+        self._lib.blitz_ffi_sh.restype = ctypes.c_int
         self._buf = ctypes.create_string_buffer(buf_bytes)
         self._cap = buf_bytes
 
     def run(self, cmd: str) -> tuple[int, str]:
         rc = ctypes.c_int(0)
         n = self._lib.blitz_ffi_exec(cmd.encode("utf-8"), self._buf, self._cap, ctypes.byref(rc))
+        return rc.value, self._buf.raw[:max(0, n)].decode("utf-8", errors="replace")
+
+    def sh(self, script: str) -> tuple[int, str]:
+        rc = ctypes.c_int(0)
+        n = self._lib.blitz_ffi_sh(script.encode("utf-8"), self._buf, self._cap, ctypes.byref(rc))
         return rc.value, self._buf.raw[:max(0, n)].decode("utf-8", errors="replace")
 
 if __name__ == "__main__":

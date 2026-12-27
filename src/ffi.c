@@ -1,6 +1,7 @@
 #include "blitz_abi.h"
 #include "blitz.h"
 #include "cmds.h"
+#include "shell.h"
 #include "shm_bus.h"
 
 #include <stdlib.h>
@@ -64,6 +65,32 @@ int blitz_ffi_exec(const char *cmd_line, char *out_buf, size_t out_cap, int *exi
         out_buf[copied] = '\0';
     }
     free(cap.data);
+    return (int)copied;
+}
+
+__attribute__((visibility("default")))
+int blitz_ffi_sh(const char *script, char *out_buf, size_t out_cap, int *exit_code_out) {
+    if (!script || !script[0]) {
+        if (exit_code_out) *exit_code_out = 0;
+        if (out_buf && out_cap > 0) out_buf[0] = '\0';
+        return 0;
+    }
+    static _Thread_local BlitzShell tls_sh;
+    static _Thread_local bool tls_sh_init = false;
+    if (!tls_sh_init) { blitz_shell_init(&tls_sh); tls_sh_init = true; }
+    tls_sh.should_exit = false;
+
+    char *data = NULL;
+    size_t len = 0;
+    int rc = blitz_shell_eval_capture(&tls_sh, script, &data, &len);
+    if (exit_code_out) *exit_code_out = rc;
+    size_t copied = 0;
+    if (out_buf && out_cap > 0) {
+        copied = len < (out_cap - 1) ? len : (out_cap - 1);
+        if (copied > 0 && data) memcpy(out_buf, data, copied);
+        out_buf[copied] = '\0';
+    }
+    free(data);
     return (int)copied;
 }
 

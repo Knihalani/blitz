@@ -29,8 +29,8 @@ CFLAGS := $(ARCH_CFLAGS) -fomit-frame-pointer $(EXTRA_CFLAGS) \
           -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -Wno-unused-result -std=gnu11 -pthread
 LDFLAGS := $(ARCH_CFLAGS) $(GC_LDFLAGS) -pthread
 
-SRCS := src/jit.c src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c src/ffi.c
-HDRS := src/blitz.h src/simd.h src/struct_idx.h src/roaring.h src/lz4_mini.h src/iouring_mini.h src/shm_bus.h src/blitz_abi.h src/vfs_watch.h src/fm_index.h src/nfa_simd.h src/git_native.h src/sqlite_native.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h
+SRCS := src/jit.c src/regex.c src/symbols.c src/index.c src/daemon.c src/cmds.c src/cmds_extra.c src/shell.c src/ffi.c
+HDRS := src/blitz.h src/simd.h src/struct_idx.h src/roaring.h src/lz4_mini.h src/iouring_mini.h src/shm_bus.h src/blitz_abi.h src/vfs_watch.h src/fm_index.h src/nfa_simd.h src/git_native.h src/sqlite_native.h src/jit.h src/regex.h src/symbols.h src/index.h src/daemon.h src/cmds.h src/shell.h
 
 CMDS := q f v o k n u b z w g j t e
 
@@ -72,12 +72,14 @@ bin/libblitz.$(SHLIB_EXT): bin $(SRCS) src/builtin.c $(HDRS)
 
 symlinks: bin/blitz
 	@for c in $(CMDS); do ln -sf blitz bin/$$c; done
+	@ln -sf blitz bin/blitz-sh
 
 install: all
 	mkdir -p $(HOME)/.local/bin $(HOME)/.local/lib/blitz
 	cp -f bin/blitz $(HOME)/.local/bin/blitz
 	cp -f bin/libblitz.$(SHLIB_EXT) $(HOME)/.local/lib/blitz/libblitz.$(SHLIB_EXT)
 	@for c in $(CMDS); do ln -sf blitz $(HOME)/.local/bin/$$c; done
+	@ln -sf blitz $(HOME)/.local/bin/blitz-sh
 	@echo "enable -f $(HOME)/.local/lib/blitz/libblitz.$(SHLIB_EXT) $(CMDS)" > $(HOME)/.local/lib/blitz/env.sh
 	@echo "Installed to $(HOME)/.local/bin and $(HOME)/.local/lib/blitz/libblitz.$(SHLIB_EXT)"
 	@echo "For zero-fork builtins, set BASH_ENV=$(HOME)/.local/lib/blitz/env.sh or run:"

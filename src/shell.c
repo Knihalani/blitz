@@ -1,0 +1,1604 @@
+#include "shell.h"
+#include "blitz.h"
+#include "cmds.h"
+#include "simd.h"
+#include "regex.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <glob.h>
+#include <limits.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* =========================================================================
+ * Dynamic byte buffer
+ * ========================================================================= */
+typedef struct {
+    char  *data;
+    size_t len;
+    size_t cap;
+} ShBuf;
+
+static void shbuf_push(ShBuf *b, const char *s, size_t n) {
+    if (n == 0) return;
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap * 2 : 256;
+        while (nc < b->len + n + 1) nc *= 2;
+        char *nd = (char *)realloc(b->data, nc);
+        if (!nd) return;
+        b->data = nd;
+        b->cap = nc;
+    }
+    memcpy(b->data + b->len, s, n);
+    b->len += n;
+    b->data[b->len] = '\0';
+}
+
+static void shbuf_putc(ShBuf *b, char c) {
+    shbuf_push(b, &c, 1);
+}
+
+static void shbuf_free(ShBuf *b) {
+    free(b->data);
+    b->data = NULL;
+    b->len = b->cap = 0;
+}
+
+static void write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w <= 0) {
+            if (w < 0 && errno == EINTR) continue;
+            break;
+        }
+        off += (size_t)w;
+    }
+}
+
+/* Emit output either to active BlitzMemCapture (if fd==1) or to fd */
+static void sh_emit(int fd, const char *buf, size_t len) {
+    if (len == 0) return;
+    if (fd == 1 && g_blitz_capture != NULL) {
+        blitz_cap_append(g_blitz_capture, buf, len);
+    } else {
+        write_all(fd, buf, len);
+    }
+}
+
+/* =========================================================================
+ * Helper: read whole file into ShBuf
+ * ========================================================================= */
+static bool sh_read_file(const char *path, ShBuf *out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return false;
+    char tmp[16384];
+    ssize_t r;
+    while ((r = read(fd, tmp, sizeof(tmp))) > 0) {
+        shbuf_push(out, tmp, (size_t)r);
+    }
+    close(fd);
+    return true;
+}
+
+/* =========================================================================
+ * Smart external-output compression (progress bars + long noisy logs)
+ * ========================================================================= */
+static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
+    /* First strip CR-overwritten progress bar fragments */
+    ShBuf clean = {0};
+    size_t pos = 0;
+    while (pos < in_len) {
+        const char *nl = (const char *)memchr(in + pos, '\n', in_len - pos);
+        size_t lstart = pos;
+        size_t lend = nl ? (size_t)(nl - in) : in_len;
+        /* If line contains '\r' (not just trailing CRLF), keep text after last '\r' */
+        size_t eff_end = lend;
+        if (eff_end > lstart && in[eff_end - 1] == '\r') eff_end--;
+        const char *last_cr = NULL;
+        for (size_t i = lstart; i < eff_end; i++) {
+            if (in[i] == '\r') last_cr = in + i;
+        }
+        size_t s = last_cr ? (size_t)(last_cr - in + 1) : lstart;
+        shbuf_push(&clean, in + s, eff_end - s);
+        if (nl) shbuf_putc(&clean, '\n');
+        pos = nl ? lend + 1 : in_len;
+    }
+
+    /* Count lines */
+    uint32_t total_lines = simd_count_newlines((const uint8_t *)clean.data, clean.len);
+    if (total_lines <= 200) {
+        shbuf_push(out, clean.data, clean.len);
+        shbuf_free(&clean);
+        return;
+    }
+
+    /* Keep first 80 lines + marker + last 80 lines */
+    uint32_t keep_head = 80, keep_tail = 80;
+    size_t head_end = 0;
+    uint32_t seen = 0;
+    for (size_t i = 0; i < clean.len; i++) {
+        if (clean.data[i] == '\n') {
+            seen++;
+            if (seen == keep_head) { head_end = i + 1; break; }
+        }
+    }
+    size_t tail_start = clean.len;
+    seen = 0;
+    for (size_t i = clean.len; i > head_end; i--) {
+        if (clean.data[i - 1] == '\n') {
+            seen++;
+            if (seen == keep_tail + 1) { tail_start = i; break; }
+        }
+    }
+    shbuf_push(out, clean.data, head_end);
+    char marker[128];
+    int mlen = snprintf(marker, sizeof(marker),
+                        "[... %u lines omitted by blitz shell ...]\n",
+                        total_lines - keep_head - keep_tail);
+    if (mlen > 0) shbuf_push(out, marker, (size_t)mlen);
+    if (tail_start < clean.len) shbuf_push(out, clean.data + tail_start, clean.len - tail_start);
+    shbuf_free(&clean);
+}
+
+/* =========================================================================
+ * AST structures for parsed commands / pipelines / lists
+ * ========================================================================= */
+typedef enum {
+    REDIR_IN = 0,
+    REDIR_OUT_TRUNC,
+    REDIR_OUT_APPEND,
+    REDIR_ERR_TRUNC,
+    REDIR_ERR_APPEND,
+    REDIR_ERR_TO_OUT,
+    REDIR_BOTH_TRUNC,
+} RedirKind;
+
+typedef struct {
+    RedirKind kind;
+    char     *path;
+} ShRedir;
+
+typedef struct {
+    char *key;
+    char *val;
+} ShAssign;
+
+typedef struct {
+    char    **argv;
+    int       argc;
+    int       cap;
+    ShRedir  *redirs;
+    int       nredirs;
+    ShAssign *assigns;
+    int       nassigns;
+} ShCmd;
+
+static void shcmd_free(ShCmd *c) {
+    for (int i = 0; i < c->argc; i++) free(c->argv[i]);
+    free(c->argv);
+    for (int i = 0; i < c->nredirs; i++) free(c->redirs[i].path);
+    free(c->redirs);
+    for (int i = 0; i < c->nassigns; i++) {
+        free(c->assigns[i].key);
+        free(c->assigns[i].val);
+    }
+    free(c->assigns);
+    memset(c, 0, sizeof(*c));
+}
+
+static void shcmd_add_arg(ShCmd *c, char *s) {
+    if (c->argc + 2 > c->cap) {
+        int nc = c->cap ? c->cap * 2 : 16;
+        char **na = (char **)realloc(c->argv, (size_t)nc * sizeof(char *));
+        if (!na) { free(s); return; }
+        c->argv = na;
+        c->cap = nc;
+    }
+    c->argv[c->argc++] = s;
+    c->argv[c->argc] = NULL;
+}
+
+static void shcmd_add_redir(ShCmd *c, RedirKind kind, char *path) {
+    ShRedir *nr = (ShRedir *)realloc(c->redirs, (size_t)(c->nredirs + 1) * sizeof(ShRedir));
+    if (!nr) { free(path); return; }
+    c->redirs = nr;
+    c->redirs[c->nredirs].kind = kind;
+    c->redirs[c->nredirs].path = path;
+    c->nredirs++;
+}
+
+static void shcmd_add_assign(ShCmd *c, char *key, char *val) {
+    ShAssign *na = (ShAssign *)realloc(c->assigns, (size_t)(c->nassigns + 1) * sizeof(ShAssign));
+    if (!na) { free(key); free(val); return; }
+    c->assigns = na;
+    c->assigns[c->nassigns].key = key;
+    c->assigns[c->nassigns].val = val;
+    c->nassigns++;
+}
+
+/* =========================================================================
+ * Transparent In-Process Unix Command Acceleration
+ * ========================================================================= */
+static bool is_blitz_cmd(const char *name) {
+    if (!name || !name[0] || name[1] != '\0') return false;
+    static const char *cmds = "qfvoknubzwgjte";
+    return strchr(cmds, name[0]) != NULL;
+}
+
+/* In-memory grep/rg over piped stdin buffer */
+static int accel_grep_mem(int argc, char **argv, const char *in, size_t in_len, ShBuf *out) {
+    bool icase = false, invert = false, count_only = false, fixed = false, whole_word = false, line_nums = false;
+    int max_hits = 0;
+    const char *pat = NULL;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0' && strcmp(a, "--") != 0) {
+            if (strcmp(a, "-m") == 0 && i + 1 < argc) { max_hits = atoi(argv[++i]); continue; }
+            for (const char *f = a + 1; *f; f++) {
+                if (*f == 'i') icase = true;
+                else if (*f == 'v') invert = true;
+                else if (*f == 'c') count_only = true;
+                else if (*f == 'F') fixed = true;
+                else if (*f == 'E') { /* extended regex supported */ }
+                else if (*f == 'w') whole_word = true;
+                else if (*f == 'n') line_nums = true;
+                else if (*f == 'r' || *f == 'R' || *f == 'H' || *f == 'h') { /* ignore on stdin */ }
+                else return -1; /* unsupported flag -> fallback to external */
+            }
+        } else {
+            if (!pat) pat = a;
+            else return -1; /* extra file arg with stdin -> fallback */
+        }
+    }
+    if (!pat) return -1;
+
+    BlitzPattern bp;
+    if (!blitz_pattern_compile(&bp, pat, fixed, icase, whole_word)) return -1;
+
+    size_t pos = 0;
+    uint32_t lineno = 0;
+    uint32_t hits = 0;
+    while (pos < in_len) {
+        lineno++;
+        const char *nl = (const char *)memchr(in + pos, '\n', in_len - pos);
+        size_t llen = nl ? (size_t)(nl - (in + pos)) : (in_len - pos);
+        const char *line = in + pos;
+
+        bool matched = (blitz_pattern_match_line(&bp, line, llen, NULL) >= 0);
+        if (invert) matched = !matched;
+        if (matched) {
+            hits++;
+            if (!count_only) {
+                if (line_nums) {
+                    char nb[32];
+                    int nlen = snprintf(nb, sizeof(nb), "%u:", lineno);
+                    shbuf_push(out, nb, (size_t)nlen);
+                }
+                shbuf_push(out, line, llen);
+                shbuf_putc(out, '\n');
+            }
+            if (max_hits > 0 && (int)hits >= max_hits) break;
+        }
+        pos = nl ? (size_t)(nl - in) + 1 : in_len;
+    }
+
+    blitz_pattern_free(&bp);
+    if (count_only) {
+        char cb[32];
+        int clen = snprintf(cb, sizeof(cb), "%u\n", hits);
+        shbuf_push(out, cb, (size_t)clen);
+    }
+    return hits > 0 ? 0 : 1;
+}
+
+/* Translate grep/rg on files/dirs to blitz `q` */
+static int accel_grep_files(int argc, char **argv, ShBuf *out) {
+    bool icase = false, whole_word = false, files_only = false, count_only = false, fixed = false;
+    bool recursive = (strcmp(argv[0], "rg") == 0);
+    const char *max_str = NULL;
+    const char *pat = NULL;
+    const char *target = NULL;
+    int target_count = 0;
+
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0' && strcmp(a, "--") != 0) {
+            if (strcmp(a, "-m") == 0 && i + 1 < argc) { max_str = argv[++i]; continue; }
+            if (strcmp(a, "--files-with-matches") == 0) { files_only = true; continue; }
+            if (strcmp(a, "--count") == 0) { count_only = true; continue; }
+            if (strcmp(a, "--ignore-case") == 0) { icase = true; continue; }
+            if (strcmp(a, "--fixed-strings") == 0) { fixed = true; continue; }
+            if (strcmp(a, "--word-regexp") == 0) { whole_word = true; continue; }
+            if (a[1] == '-') return -1;
+            for (const char *f = a + 1; *f; f++) {
+                if (*f == 'i') icase = true;
+                else if (*f == 'w') whole_word = true;
+                else if (*f == 'l') files_only = true;
+                else if (*f == 'c') count_only = true;
+                else if (*f == 'F') fixed = true;
+                else if (*f == 'E') { /* regex default */ }
+                else if (*f == 'n' || *f == 'H') { /* blitz q prints file:line */ }
+                else if (*f == 'r' || *f == 'R') recursive = true;
+                else return -1; /* unsupported flag -> fallback */
+            }
+        } else {
+            if (!pat) pat = a;
+            else { target = a; target_count++; }
+        }
+    }
+    if (!pat || target_count > 1) return -1;
+    /* Only accelerate grep -r or rg (single non-recursive grep on one file has different format without filename) */
+    if (!recursive && target_count == 1) {
+        struct stat st;
+        if (stat(target, &st) == 0 && S_ISREG(st.st_mode)) {
+            /* Run in-memory grep on this single file for exact grep format! */
+            ShBuf fbuf = {0};
+            if (!sh_read_file(target, &fbuf)) return -1;
+            /* Rebuild argv without the filename */
+            char *sub_argv[64];
+            int sub_argc = 0;
+            for (int i = 0; i < argc && sub_argc < 63; i++) {
+                if (argv[i] == target) continue;
+                sub_argv[sub_argc++] = argv[i];
+            }
+            sub_argv[sub_argc] = NULL;
+            int rc = accel_grep_mem(sub_argc, sub_argv, fbuf.data ? fbuf.data : "", fbuf.len, out);
+            shbuf_free(&fbuf);
+            return rc;
+        }
+        return -1;
+    }
+
+    /* Build `q` argv */
+    char *qargv[16];
+    int qargc = 0;
+    qargv[qargc++] = "q";
+    if (icase)      qargv[qargc++] = "-i";
+    if (whole_word) qargv[qargc++] = "-w";
+    if (files_only) qargv[qargc++] = "-l";
+    if (count_only) qargv[qargc++] = "-c";
+    if (fixed)      qargv[qargc++] = "-F";
+    if (max_str)  { qargv[qargc++] = "-m"; qargv[qargc++] = (char *)max_str; }
+    else if (!files_only && !count_only) { qargv[qargc++] = "-m"; qargv[qargc++] = "100000"; }
+    qargv[qargc++] = (char *)pat;
+    if (target)     qargv[qargc++] = (char *)target;
+    qargv[qargc] = NULL;
+
+    BlitzMemCapture cap = {0};
+    BlitzMemCapture *prev = g_blitz_capture;
+    g_blitz_capture = &cap;
+    int rc = blitz_dispatch('q', qargc, qargv);
+    g_blitz_capture = prev;
+    if (cap.len > 0 && cap.data) {
+        if (files_only || count_only) {
+            shbuf_push(out, cap.data, cap.len);
+        } else {
+            /* Convert blitz `q` dir-factored format (`dir/\n+file\nline:text\n:next_line`) -> `dir/file:line:text` */
+            const char *cur_dir = NULL, *cur_file = NULL;
+            size_t cur_dlen = 0, cur_flen = 0;
+            uint64_t cur_line = 0;
+            size_t pos = 0;
+            while (pos < cap.len) {
+                const char *nl = (const char *)memchr(cap.data + pos, '\n', cap.len - pos);
+                size_t llen = nl ? (size_t)(nl - (cap.data + pos)) : (cap.len - pos);
+                const char *line = cap.data + pos;
+                if (llen == 0) {
+                    /* skip */
+                } else if (line[0] == '#' && (llen == 1 || line[1] == ' ')) {
+                    /* skip blitz footer */
+                } else if (line[0] == ':') {
+                    cur_line++;
+                    if (cur_dir) shbuf_push(out, cur_dir, cur_dlen);
+                    if (cur_file) { shbuf_push(out, cur_file, cur_flen); shbuf_putc(out, ':'); }
+                    char lnb[32];
+                    int lnl = snprintf(lnb, sizeof(lnb), "%llu", (unsigned long long)cur_line);
+                    shbuf_push(out, lnb, (size_t)lnl);
+                    shbuf_push(out, line, llen);
+                    shbuf_putc(out, '\n');
+                } else if (line[llen - 1] == '/' && !memchr(line, ':', llen)) {
+                    cur_dir = line; cur_dlen = llen;
+                } else if (line[0] == '+' && !memchr(line, ':', llen)) {
+                    cur_file = line + 1; cur_flen = llen - 1;
+                    cur_line = 0;
+                } else if (isdigit((unsigned char)line[0]) && memchr(line, ':', llen)) {
+                    cur_line = strtoull(line, NULL, 10);
+                    if (cur_dir) shbuf_push(out, cur_dir, cur_dlen);
+                    if (cur_file) {
+                        shbuf_push(out, cur_file, cur_flen);
+                        shbuf_putc(out, ':');
+                    }
+                    shbuf_push(out, line, llen);
+                    shbuf_putc(out, '\n');
+                } else {
+                    cur_dir = NULL; cur_dlen = 0;
+                    cur_file = line; cur_flen = llen;
+                    cur_line = 0;
+                }
+                pos = nl ? (size_t)(nl - cap.data) + 1 : cap.len;
+            }
+        }
+    }
+    free(cap.data);
+    return rc;
+}
+
+/* Accelerate `find [dir] [-maxdepth N] [-name|-iname PAT] [-type f]` via blitz `f` */
+static int accel_find(int argc, char **argv, ShBuf *out) {
+    const char *dir = NULL;
+    const char *depth = NULL;
+    const char *name_pat = NULL;
+    bool case_sens = true;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-maxdepth") == 0 && i + 1 < argc) { depth = argv[++i]; }
+        else if (strcmp(a, "-name") == 0 && i + 1 < argc) { name_pat = argv[++i]; case_sens = true; }
+        else if (strcmp(a, "-iname") == 0 && i + 1 < argc) { name_pat = argv[++i]; case_sens = false; }
+        else if (strcmp(a, "-type") == 0 && i + 1 < argc) {
+            if (strcmp(argv[++i], "f") != 0) return -1;
+        } else if (a[0] == '-') {
+            return -1; /* complex predicate -> fallback to real find */
+        } else {
+            if (!dir) dir = a;
+            else return -1;
+        }
+    }
+    char *fargv[16];
+    int fargc = 0;
+    fargv[fargc++] = "f";
+    fargv[fargc++] = "-1";
+    fargv[fargc++] = "-a";
+    if (case_sens) fargv[fargc++] = "-s";
+    if (depth && !dir) { fargv[fargc++] = "-d"; fargv[fargc++] = (char *)depth; }
+    /* Simple `*.ext` pattern -> use `-e ext` for exact suffix match */
+    if (name_pat && name_pat[0] == '*' && name_pat[1] == '.' && !strpbrk(name_pat + 2, "*?[")) {
+        fargv[fargc++] = "-e";
+        fargv[fargc++] = (char *)(name_pat + 2);
+        name_pat = NULL;
+    } else if (name_pat && strpbrk(name_pat, "*?[")) {
+        return -1; /* complex glob -> fallback to real find for exact fnmatch */
+    }
+    if (name_pat) fargv[fargc++] = (char *)name_pat;
+    if (dir && strcmp(dir, ".") != 0) fargv[fargc++] = (char *)dir;
+    fargv[fargc] = NULL;
+
+    BlitzMemCapture cap = {0};
+    BlitzMemCapture *prev = g_blitz_capture;
+    g_blitz_capture = &cap;
+    int rc = blitz_dispatch('f', fargc, fargv);
+    g_blitz_capture = prev;
+    if (cap.len > 0 && cap.data) shbuf_push(out, cap.data, cap.len);
+    free(cap.data);
+    return rc;
+}
+
+/* Accelerate `cat [files...]` */
+static int accel_cat(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] == '-' && argv[i][1] != '\0') return -1;
+    }
+    if (argc == 1) {
+        if (has_in) { shbuf_push(out, in, in_len); return 0; }
+        return -1;
+    }
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-") == 0) {
+            if (!has_in) return -1;
+            shbuf_push(out, in, in_len);
+        } else if (!sh_read_file(argv[i], out)) {
+            fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Accelerate `head [-n N | -N] [file]` and `tail [-n N | -N] [file]` */
+static int accel_head_tail(bool is_tail, int argc, char **argv,
+                           bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    int n = 10;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-n") == 0 && i + 1 < argc) {
+            const char *ns = argv[++i];
+            if (ns[0] == '+') return -1; /* +N offset -> fallback */
+            n = atoi(ns);
+        } else if (a[0] == '-' && isdigit((unsigned char)a[1])) {
+            n = atoi(a + 1);
+        } else if (a[0] == '-') {
+            return -1;
+        } else {
+            if (!file) file = a;
+            else return -1; /* multi-file headers -> fallback */
+        }
+    }
+    if (n < 0) n = 0;
+
+    ShBuf fbuf = {0};
+    const char *buf = in;
+    size_t len = in_len;
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) {
+            fprintf(stderr, "%s: %s: %s\n", argv[0], file, strerror(errno));
+            return 1;
+        }
+        buf = fbuf.data ? fbuf.data : "";
+        len = fbuf.len;
+    } else if (!has_in) {
+        return -1;
+    }
+
+    if (n > 0 && len > 0) {
+        if (!is_tail) {
+            int seen = 0;
+            size_t end = len;
+            for (size_t i = 0; i < len; i++) {
+                if (buf[i] == '\n') {
+                    seen++;
+                    if (seen == n) { end = i + 1; break; }
+                }
+            }
+            shbuf_push(out, buf, end);
+        } else {
+            int seen = 0;
+            size_t start = 0;
+            size_t scan = len;
+            if (scan > 0 && buf[scan - 1] == '\n') scan--;
+            for (size_t i = scan; i > 0; i--) {
+                if (buf[i - 1] == '\n') {
+                    seen++;
+                    if (seen == n) { start = i; break; }
+                }
+            }
+            shbuf_push(out, buf + start, len - start);
+        }
+    }
+    shbuf_free(&fbuf);
+    return 0;
+}
+
+/* Accelerate `wc [-l|-w|-c] [file]` */
+static int accel_wc(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    bool fl = false, fw = false, fc = false;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (const char *f = a + 1; *f; f++) {
+                if (*f == 'l') fl = true;
+                else if (*f == 'w') fw = true;
+                else if (*f == 'c') fc = true;
+                else return -1;
+            }
+        } else {
+            if (!file) file = a;
+            else return -1;
+        }
+    }
+    ShBuf fbuf = {0};
+    const char *buf = in;
+    size_t len = in_len;
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) {
+            fprintf(stderr, "wc: %s: %s\n", file, strerror(errno));
+            return 1;
+        }
+        buf = fbuf.data ? fbuf.data : "";
+        len = fbuf.len;
+    } else if (!has_in) {
+        return -1;
+    }
+
+    if (!fl && !fw && !fc) fl = fw = fc = true;
+    uint64_t lines = fl ? simd_count_newlines((const uint8_t *)buf, len) : 0;
+    uint64_t words = 0;
+    if (fw) {
+        bool in_w = false;
+        for (size_t i = 0; i < len; i++) {
+            bool sp = (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n' || buf[i] == '\r' || buf[i] == '\v' || buf[i] == '\f');
+            if (!sp && !in_w) { words++; in_w = true; }
+            else if (sp) in_w = false;
+        }
+    }
+    char res[128];
+    int n = 0;
+    if (fl && !fw && !fc) n = snprintf(res, sizeof(res), "%llu%s%s\n", (unsigned long long)lines, file ? " " : "", file ? file : "");
+    else if (!fl && fw && !fc) n = snprintf(res, sizeof(res), "%llu%s%s\n", (unsigned long long)words, file ? " " : "", file ? file : "");
+    else if (!fl && !fw && fc) n = snprintf(res, sizeof(res), "%llu%s%s\n", (unsigned long long)len, file ? " " : "", file ? file : "");
+    else n = snprintf(res, sizeof(res), "%llu %llu %llu%s%s\n",
+                      (unsigned long long)lines, (unsigned long long)words, (unsigned long long)len,
+                      file ? " " : "", file ? file : "");
+    if (n > 0) shbuf_push(out, res, (size_t)n);
+    shbuf_free(&fbuf);
+    return 0;
+}
+
+typedef struct { const char *p; size_t n; } LineSlice;
+static bool g_sort_rev = false;
+static bool g_sort_num = false;
+
+static int cmp_line_slice(const void *a, const void *b) {
+    const LineSlice *la = (const LineSlice *)a;
+    const LineSlice *lb = (const LineSlice *)b;
+    int r = 0;
+    if (g_sort_num) {
+        double da = strtod(la->p, NULL);
+        double db = strtod(lb->p, NULL);
+        r = (da < db) ? -1 : (da > db ? 1 : 0);
+    }
+    if (r == 0) {
+        size_t m = la->n < lb->n ? la->n : lb->n;
+        r = memcmp(la->p, lb->p, m);
+        if (r == 0) r = (la->n < lb->n) ? -1 : (la->n > lb->n ? 1 : 0);
+    }
+    return g_sort_rev ? -r : r;
+}
+
+/* Accelerate `sort [-r] [-u] [-n] [file]` */
+static int accel_sort(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    bool rev = false, uniq = false, num = false;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (const char *f = a + 1; *f; f++) {
+                if (*f == 'r') rev = true;
+                else if (*f == 'u') uniq = true;
+                else if (*f == 'n') num = true;
+                else return -1;
+            }
+        } else {
+            if (!file) file = a;
+            else return -1;
+        }
+    }
+    ShBuf fbuf = {0};
+    const char *buf = in;
+    size_t len = in_len;
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) return 1;
+        buf = fbuf.data ? fbuf.data : "";
+        len = fbuf.len;
+    } else if (!has_in) {
+        return -1;
+    }
+
+    size_t cap = 64, nlines = 0;
+    LineSlice *ls = (LineSlice *)malloc(cap * sizeof(LineSlice));
+    if (!ls) { shbuf_free(&fbuf); return -1; }
+    size_t pos = 0;
+    while (pos < len) {
+        const char *nl = (const char *)memchr(buf + pos, '\n', len - pos);
+        size_t llen = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
+        if (nlines == cap) {
+            cap *= 2;
+            LineSlice *nls = (LineSlice *)realloc(ls, cap * sizeof(LineSlice));
+            if (!nls) { free(ls); shbuf_free(&fbuf); return -1; }
+            ls = nls;
+        }
+        ls[nlines].p = buf + pos;
+        ls[nlines].n = llen;
+        nlines++;
+        pos = nl ? (size_t)(nl - buf) + 1 : len;
+    }
+
+    g_sort_rev = rev;
+    g_sort_num = num;
+    qsort(ls, nlines, sizeof(LineSlice), cmp_line_slice);
+    for (size_t i = 0; i < nlines; i++) {
+        if (uniq && i > 0 && ls[i].n == ls[i - 1].n && memcmp(ls[i].p, ls[i - 1].p, ls[i].n) == 0) continue;
+        shbuf_push(out, ls[i].p, ls[i].n);
+        shbuf_putc(out, '\n');
+    }
+    free(ls);
+    shbuf_free(&fbuf);
+    return 0;
+}
+
+/* Accelerate `uniq [-c] [file]` */
+static int accel_uniq(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    bool count = false;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-c") == 0) count = true;
+        else if (argv[i][0] == '-') return -1;
+        else if (!file) file = argv[i];
+        else return -1;
+    }
+    ShBuf fbuf = {0};
+    const char *buf = in;
+    size_t len = in_len;
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) return 1;
+        buf = fbuf.data ? fbuf.data : "";
+        len = fbuf.len;
+    } else if (!has_in) {
+        return -1;
+    }
+
+    size_t pos = 0;
+    const char *prev = NULL;
+    size_t prev_n = 0;
+    uint64_t cnt = 0;
+    while (pos < len) {
+        const char *nl = (const char *)memchr(buf + pos, '\n', len - pos);
+        size_t llen = nl ? (size_t)(nl - (buf + pos)) : (len - pos);
+        const char *cur = buf + pos;
+        if (prev && llen == prev_n && memcmp(cur, prev, llen) == 0) {
+            cnt++;
+        } else {
+            if (prev) {
+                if (count) {
+                    char cb[32];
+                    int cl = snprintf(cb, sizeof(cb), "%7llu ", (unsigned long long)cnt);
+                    shbuf_push(out, cb, (size_t)cl);
+                }
+                shbuf_push(out, prev, prev_n);
+                shbuf_putc(out, '\n');
+            }
+            prev = cur;
+            prev_n = llen;
+            cnt = 1;
+        }
+        pos = nl ? (size_t)(nl - buf) + 1 : len;
+    }
+    if (prev) {
+        if (count) {
+            char cb[32];
+            int cl = snprintf(cb, sizeof(cb), "%7llu ", (unsigned long long)cnt);
+            shbuf_push(out, cb, (size_t)cl);
+        }
+        shbuf_push(out, prev, prev_n);
+        shbuf_putc(out, '\n');
+    }
+    shbuf_free(&fbuf);
+    return 0;
+}
+
+static int cmp_cstr_ptr(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Accelerate simple `ls [-1] [-a] [dir]` */
+static int accel_ls(int argc, char **argv, ShBuf *out) {
+    bool show_all = false;
+    const char *dir = ".";
+    int ndirs = 0;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] == '-' && a[1] != '\0') {
+            for (const char *f = a + 1; *f; f++) {
+                if (*f == 'a') show_all = true;
+                else if (*f == '1') { /* one per line */ }
+                else return -1;
+            }
+        } else {
+            dir = a;
+            ndirs++;
+        }
+    }
+    if (ndirs > 1) return -1;
+    DIR *dp = opendir(dir);
+    if (!dp) return -1;
+    size_t cap = 64, n = 0;
+    char **names = (char **)malloc(cap * sizeof(char *));
+    if (!names) { closedir(dp); return -1; }
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (!show_all && de->d_name[0] == '.') continue;
+        if (n == cap) {
+            cap *= 2;
+            char **nn = (char **)realloc(names, cap * sizeof(char *));
+            if (!nn) break;
+            names = nn;
+        }
+        names[n++] = strdup(de->d_name);
+    }
+    closedir(dp);
+    qsort(names, n, sizeof(char *), cmp_cstr_ptr);
+    for (size_t i = 0; i < n; i++) {
+        shbuf_push(out, names[i], strlen(names[i]));
+        shbuf_putc(out, '\n');
+        free(names[i]);
+    }
+    free(names);
+    return 0;
+}
+
+/* Accelerate `git status -s` / `git status --short` via native `u` */
+static int accel_git_status(int argc, char **argv, ShBuf *out) {
+    if (argc != 3) return -1;
+    if (strcmp(argv[1], "status") != 0) return -1;
+    if (strcmp(argv[2], "-s") != 0 && strcmp(argv[2], "--short") != 0) return -1;
+
+    char *uargv[2] = { "u", NULL };
+    BlitzMemCapture cap = {0};
+    BlitzMemCapture *prev = g_blitz_capture;
+    g_blitz_capture = &cap;
+    int rc = blitz_dispatch('u', 1, uargv);
+    g_blitz_capture = prev;
+    if (rc != 0) { free(cap.data); return -1; }
+
+    /* Strip leading `## branch\n` header so output matches `git status --short` exactly */
+    const char *p = cap.data ? cap.data : "";
+    size_t len = cap.len;
+    if (len >= 3 && p[0] == '#' && p[1] == '#' && p[2] == ' ') {
+        const char *nl = (const char *)memchr(p, '\n', len);
+        if (nl) {
+            size_t skip = (size_t)(nl - p) + 1;
+            p += skip;
+            len -= skip;
+        } else {
+            len = 0;
+        }
+    }
+    if (len > 0) shbuf_push(out, p, len);
+    free(cap.data);
+    return 0;
+}
+
+/* =========================================================================
+ * Builtin + Blitz + Accelerated Command Dispatch (returns -1 if external)
+ * ========================================================================= */
+static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
+                             bool has_in, const char *in_buf, size_t in_len,
+                             ShBuf *out_buf) {
+    if (cmd->argc == 0) return 0;
+    const char *name = cmd->argv[0];
+
+    /* Shell builtins */
+    if (strcmp(name, ":") == 0 || strcmp(name, "true") == 0) return 0;
+    if (strcmp(name, "false") == 0) return 1;
+    if (strcmp(name, "exit") == 0) {
+        sh->should_exit = true;
+        sh->exit_code = (cmd->argc >= 2) ? atoi(cmd->argv[1]) : sh->last_rc;
+        return sh->exit_code;
+    }
+    if (strcmp(name, "pwd") == 0) {
+        char cwd[PATH_MAX];
+        if (getcwd(cwd, sizeof(cwd))) {
+            shbuf_push(out_buf, cwd, strlen(cwd));
+            shbuf_putc(out_buf, '\n');
+            return 0;
+        }
+        return 1;
+    }
+    if (strcmp(name, "cd") == 0) {
+        const char *dest = (cmd->argc >= 2) ? cmd->argv[1] : getenv("HOME");
+        if (!dest) dest = "/";
+        if (strcmp(dest, "-") == 0) {
+            dest = getenv("OLDPWD");
+            if (!dest) { fprintf(stderr, "cd: OLDPWD not set\n"); return 1; }
+            shbuf_push(out_buf, dest, strlen(dest));
+            shbuf_putc(out_buf, '\n');
+        }
+        char old[PATH_MAX];
+        bool has_old = (getcwd(old, sizeof(old)) != NULL);
+        if (chdir(dest) != 0) {
+            fprintf(stderr, "cd: %s: %s\n", dest, strerror(errno));
+            return 1;
+        }
+        if (has_old) setenv("OLDPWD", old, 1);
+        char nw[PATH_MAX];
+        if (getcwd(nw, sizeof(nw))) setenv("PWD", nw, 1);
+        return 0;
+    }
+    if (strcmp(name, "export") == 0) {
+        for (int i = 1; i < cmd->argc; i++) {
+            char *eq = strchr(cmd->argv[i], '=');
+            if (eq) {
+                *eq = '\0';
+                setenv(cmd->argv[i], eq + 1, 1);
+                *eq = '=';
+            }
+        }
+        return 0;
+    }
+    if (strcmp(name, "unset") == 0) {
+        for (int i = 1; i < cmd->argc; i++) unsetenv(cmd->argv[i]);
+        return 0;
+    }
+    if (strcmp(name, "echo") == 0) {
+        int i = 1;
+        bool no_nl = false, esc = false;
+        while (i < cmd->argc && cmd->argv[i][0] == '-' && cmd->argv[i][1] != '\0') {
+            bool valid = true;
+            for (const char *f = cmd->argv[i] + 1; *f; f++) {
+                if (*f != 'n' && *f != 'e' && *f != 'E') { valid = false; break; }
+            }
+            if (!valid) break;
+            for (const char *f = cmd->argv[i] + 1; *f; f++) {
+                if (*f == 'n') no_nl = true;
+                else if (*f == 'e') esc = true;
+                else if (*f == 'E') esc = false;
+            }
+            i++;
+        }
+        int first = i;
+        for (; i < cmd->argc; i++) {
+            if (i > first) shbuf_putc(out_buf, ' ');
+            const char *s = cmd->argv[i];
+            if (!esc) {
+                shbuf_push(out_buf, s, strlen(s));
+            } else {
+                for (; *s; s++) {
+                    if (*s == '\\' && s[1]) {
+                        s++;
+                        if (*s == 'n') shbuf_putc(out_buf, '\n');
+                        else if (*s == 't') shbuf_putc(out_buf, '\t');
+                        else if (*s == 'r') shbuf_putc(out_buf, '\r');
+                        else if (*s == '\\') shbuf_putc(out_buf, '\\');
+                        else { shbuf_putc(out_buf, '\\'); shbuf_putc(out_buf, *s); }
+                    } else {
+                        shbuf_putc(out_buf, *s);
+                    }
+                }
+            }
+        }
+        if (!no_nl) shbuf_putc(out_buf, '\n');
+        return 0;
+    }
+
+    /* Native 1-token blitz commands */
+    if (is_blitz_cmd(name)) {
+        /* Save/restore inline assignments */
+        BlitzMemCapture cap = {0};
+        BlitzMemCapture *prev = g_blitz_capture;
+        g_blitz_capture = &cap;
+        int rc = blitz_dispatch(name[0], cmd->argc, cmd->argv);
+        g_blitz_capture = prev;
+        if (cap.len > 0 && cap.data) shbuf_push(out_buf, cap.data, cap.len);
+        free(cap.data);
+        return rc;
+    }
+
+    /* Transparent Unix command acceleration (returns -1 to fall back to real binary) */
+    if (sh->accel_unix) {
+        if (strcmp(name, "grep") == 0 || strcmp(name, "rg") == 0) {
+            if (has_in) return accel_grep_mem(cmd->argc, cmd->argv, in_buf, in_len, out_buf);
+            return accel_grep_files(cmd->argc, cmd->argv, out_buf);
+        }
+        if (strcmp(name, "find") == 0 && !has_in) return accel_find(cmd->argc, cmd->argv, out_buf);
+        if (strcmp(name, "cat") == 0)  return accel_cat(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "head") == 0) return accel_head_tail(false, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "tail") == 0) return accel_head_tail(true,  cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "wc") == 0)   return accel_wc(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "sort") == 0) return accel_sort(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "uniq") == 0) return accel_uniq(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "ls") == 0 && !has_in) return accel_ls(cmd->argc, cmd->argv, out_buf);
+        if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
+    }
+
+    return -1; /* external command */
+}
+
+/* =========================================================================
+ * External Command Execution (bridges cleanly with in-memory pipes)
+ * ========================================================================= */
+static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
+                            bool has_in, const char *in_buf, size_t in_len,
+                            bool capture_out, ShBuf *out_buf) {
+    int in_pipe[2] = {-1, -1};
+    int out_pipe[2] = {-1, -1};
+    bool need_cap = capture_out || sh->compact_ext || (g_blitz_capture != NULL);
+
+    if (has_in && pipe(in_pipe) != 0) return 127;
+    if (need_cap && pipe(out_pipe) != 0) {
+        if (has_in) { close(in_pipe[0]); close(in_pipe[1]); }
+        return 127;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        if (has_in) { close(in_pipe[0]); close(in_pipe[1]); }
+        if (need_cap) { close(out_pipe[0]); close(out_pipe[1]); }
+        return 127;
+    }
+    if (pid == 0) {
+        if (has_in) {
+            dup2(in_pipe[0], 0);
+            close(in_pipe[0]);
+            close(in_pipe[1]);
+        }
+        if (need_cap) {
+            dup2(out_pipe[1], 1);
+            close(out_pipe[0]);
+            close(out_pipe[1]);
+        }
+        /* Apply inline env assignments */
+        for (int i = 0; i < cmd->nassigns; i++) {
+            setenv(cmd->assigns[i].key, cmd->assigns[i].val, 1);
+        }
+        /* Apply redirections */
+        for (int i = 0; i < cmd->nredirs; i++) {
+            ShRedir *r = &cmd->redirs[i];
+            int fd = -1;
+            if (r->kind == REDIR_IN) {
+                fd = open(r->path, O_RDONLY);
+                if (fd < 0) _exit(1);
+                dup2(fd, 0); close(fd);
+            } else if (r->kind == REDIR_OUT_TRUNC || r->kind == REDIR_OUT_APPEND) {
+                int fl = O_WRONLY | O_CREAT | (r->kind == REDIR_OUT_APPEND ? O_APPEND : O_TRUNC);
+                fd = open(r->path, fl, 0666);
+                if (fd < 0) _exit(1);
+                dup2(fd, 1); close(fd);
+            } else if (r->kind == REDIR_ERR_TRUNC || r->kind == REDIR_ERR_APPEND) {
+                int fl = O_WRONLY | O_CREAT | (r->kind == REDIR_ERR_APPEND ? O_APPEND : O_TRUNC);
+                fd = open(r->path, fl, 0666);
+                if (fd < 0) _exit(1);
+                dup2(fd, 2); close(fd);
+            } else if (r->kind == REDIR_ERR_TO_OUT) {
+                dup2(1, 2);
+            } else if (r->kind == REDIR_BOTH_TRUNC) {
+                fd = open(r->path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+                if (fd < 0) _exit(1);
+                dup2(fd, 1); dup2(fd, 2); close(fd);
+            }
+        }
+        execvp(cmd->argv[0], cmd->argv);
+        fprintf(stderr, "blitz: %s: %s\n", cmd->argv[0], strerror(errno));
+        _exit(127);
+    }
+
+    if (has_in) {
+        close(in_pipe[0]);
+        /* Feed stdin buffer (fork writer if > 32 KB to avoid pipe deadlock) */
+        if (in_len <= 32768) {
+            write_all(in_pipe[1], in_buf, in_len);
+            close(in_pipe[1]);
+        } else {
+            pid_t wpid = fork();
+            if (wpid == 0) {
+                if (need_cap) { close(out_pipe[0]); close(out_pipe[1]); }
+                write_all(in_pipe[1], in_buf, in_len);
+                close(in_pipe[1]);
+                _exit(0);
+            }
+            close(in_pipe[1]);
+        }
+    }
+
+    ShBuf raw = {0};
+    if (need_cap) {
+        close(out_pipe[1]);
+        char tmp[16384];
+        ssize_t r;
+        while ((r = read(out_pipe[0], tmp, sizeof(tmp))) > 0) {
+            shbuf_push(&raw, tmp, (size_t)r);
+        }
+        close(out_pipe[0]);
+    }
+
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    /* Reap any helper writer child */
+    while (waitpid(-1, NULL, WNOHANG) > 0) {}
+
+    if (need_cap && raw.len > 0) {
+        if (capture_out) {
+            shbuf_push(out_buf, raw.data, raw.len);
+        } else if (sh->compact_ext) {
+            ShBuf comp = {0};
+            sh_compress_output(raw.data, raw.len, &comp);
+            sh_emit(1, comp.data ? comp.data : "", comp.len);
+            shbuf_free(&comp);
+        } else {
+            sh_emit(1, raw.data, raw.len);
+        }
+    }
+    shbuf_free(&raw);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : 128;
+}
+
+/* =========================================================================
+ * Execute a single stage (handling redirections + inline env + fallback)
+ * ========================================================================= */
+static int exec_stage(BlitzShell *sh, ShCmd *cmd,
+                      bool has_in, const char *in_buf, size_t in_len,
+                      bool is_pipe_out, ShBuf *pipe_out) {
+    /* Standalone variable assignments (no command) */
+    if (cmd->argc == 0) {
+        for (int i = 0; i < cmd->nassigns; i++) {
+            setenv(cmd->assigns[i].key, cmd->assigns[i].val, 1);
+        }
+        return 0;
+    }
+
+    /* Check if stdin comes from `< file` redirection */
+    ShBuf redir_in = {0};
+    for (int i = 0; i < cmd->nredirs; i++) {
+        if (cmd->redirs[i].kind == REDIR_IN) {
+            if (!sh_read_file(cmd->redirs[i].path, &redir_in)) {
+                fprintf(stderr, "blitz: %s: %s\n", cmd->redirs[i].path, strerror(errno));
+                return 1;
+            }
+            has_in = true;
+            in_buf = redir_in.data ? redir_in.data : "";
+            in_len = redir_in.len;
+        }
+    }
+
+    /* Save/apply inline env assignments for in-process attempt */
+    char **saved_env = NULL;
+    if (cmd->nassigns > 0) {
+        saved_env = (char **)calloc((size_t)cmd->nassigns, sizeof(char *));
+        for (int i = 0; i < cmd->nassigns; i++) {
+            const char *old = getenv(cmd->assigns[i].key);
+            if (old) saved_env[i] = strdup(old);
+            setenv(cmd->assigns[i].key, cmd->assigns[i].val, 1);
+        }
+    }
+
+    ShBuf local_out = {0};
+    int rc = run_inprocess_cmd(sh, cmd, has_in, in_buf, in_len, &local_out);
+
+    /* Restore inline env assignments */
+    if (cmd->nassigns > 0 && saved_env) {
+        for (int i = 0; i < cmd->nassigns; i++) {
+            if (saved_env[i]) { setenv(cmd->assigns[i].key, saved_env[i], 1); free(saved_env[i]); }
+            else unsetenv(cmd->assigns[i].key);
+        }
+        free(saved_env);
+    }
+
+    if (rc != -1) {
+        /* Handle output redirections for in-process command */
+        bool redirected_stdout = false;
+        for (int i = 0; i < cmd->nredirs; i++) {
+            ShRedir *r = &cmd->redirs[i];
+            if (r->kind == REDIR_OUT_TRUNC || r->kind == REDIR_OUT_APPEND || r->kind == REDIR_BOTH_TRUNC) {
+                int fl = O_WRONLY | O_CREAT | (r->kind == REDIR_OUT_APPEND ? O_APPEND : O_TRUNC);
+                int fd = open(r->path, fl, 0666);
+                if (fd < 0) {
+                    fprintf(stderr, "blitz: %s: %s\n", r->path, strerror(errno));
+                    shbuf_free(&local_out);
+                    shbuf_free(&redir_in);
+                    return 1;
+                }
+                write_all(fd, local_out.data ? local_out.data : "", local_out.len);
+                close(fd);
+                redirected_stdout = true;
+            }
+        }
+        if (!redirected_stdout && local_out.len > 0) {
+            if (is_pipe_out) shbuf_push(pipe_out, local_out.data, local_out.len);
+            else sh_emit(1, local_out.data, local_out.len);
+        }
+        shbuf_free(&local_out);
+        shbuf_free(&redir_in);
+        return rc;
+    }
+
+    shbuf_free(&local_out);
+    shbuf_free(&redir_in);
+
+    /* External fallback */
+    return run_external_cmd(sh, cmd, has_in, in_buf, in_len, is_pipe_out, pipe_out);
+}
+
+/* =========================================================================
+ * Lexer & Recursive Word Expansion ($VAR, ${VAR:-def}, $(cmd), ~, globs)
+ * ========================================================================= */
+static bool is_valid_var_start(char c) {
+    return isalpha((unsigned char)c) || c == '_';
+}
+static bool is_valid_var_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* Expand a single shell word starting at *pp; sets *had_unquoted_glob if globbing applies */
+static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob) {
+    const char *p = *pp;
+    ShBuf b = {0};
+    bool glob_ok = false;
+    bool first_char = true;
+
+    while (*p) {
+        char c = *p;
+        if (isspace((unsigned char)c) || c == '|' || c == '&' || c == ';' ||
+            c == '<' || c == '>' || c == '\n') {
+            break;
+        }
+        if (first_char && c == '~' && (p[1] == '\0' || p[1] == '/' || isspace((unsigned char)p[1]))) {
+            const char *home = getenv("HOME");
+            if (home) shbuf_push(&b, home, strlen(home));
+            else shbuf_putc(&b, '~');
+            p++;
+            first_char = false;
+            continue;
+        }
+        first_char = false;
+
+        if (c == '\'') {
+            p++;
+            while (*p && *p != '\'') shbuf_putc(&b, *p++);
+            if (*p == '\'') p++;
+        } else if (c == '"') {
+            p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && (p[1] == '"' || p[1] == '\\' || p[1] == '$' || p[1] == '`')) {
+                    p++;
+                    shbuf_putc(&b, *p++);
+                } else if (*p == '$') {
+                    p++;
+                    if (*p == '?') {
+                        char nb[16];
+                        int nl = snprintf(nb, sizeof(nb), "%d", sh->last_rc);
+                        shbuf_push(&b, nb, (size_t)nl);
+                        p++;
+                    } else if (*p == '$') {
+                        char nb[16];
+                        int nl = snprintf(nb, sizeof(nb), "%d", (int)getpid());
+                        shbuf_push(&b, nb, (size_t)nl);
+                        p++;
+                    } else if (*p == '(') {
+                        p++;
+                        int depth = 1;
+                        const char *start = p;
+                        while (*p && depth > 0) {
+                            if (*p == '(') depth++;
+                            else if (*p == ')') depth--;
+                            if (depth > 0) p++;
+                        }
+                        char *sub = strndup(start, (size_t)(p - start));
+                        if (*p == ')') p++;
+                        char *sout = NULL;
+                        size_t slen = 0;
+                        blitz_shell_eval_capture(sh, sub, &sout, &slen);
+                        while (slen > 0 && (sout[slen - 1] == '\n' || sout[slen - 1] == '\r')) slen--;
+                        if (sout && slen > 0) shbuf_push(&b, sout, slen);
+                        free(sout);
+                        free(sub);
+                    } else if (*p == '{') {
+                        p++;
+                        const char *vs = p;
+                        while (*p && *p != '}' && *p != ':') p++;
+                        char *vname = strndup(vs, (size_t)(p - vs));
+                        const char *def = NULL;
+                        char *def_alloc = NULL;
+                        if (*p == ':' && p[1] == '-') {
+                            p += 2;
+                            const char *ds = p;
+                            while (*p && *p != '}') p++;
+                            def_alloc = strndup(ds, (size_t)(p - ds));
+                            def = def_alloc;
+                        }
+                        if (*p == '}') p++;
+                        const char *val = getenv(vname);
+                        if (val && val[0]) shbuf_push(&b, val, strlen(val));
+                        else if (def) shbuf_push(&b, def, strlen(def));
+                        free(vname);
+                        free(def_alloc);
+                    } else if (is_valid_var_start(*p)) {
+                        const char *vs = p;
+                        while (is_valid_var_char(*p)) p++;
+                        char *vname = strndup(vs, (size_t)(p - vs));
+                        const char *val = getenv(vname);
+                        if (val) shbuf_push(&b, val, strlen(val));
+                        free(vname);
+                    } else {
+                        shbuf_putc(&b, '$');
+                    }
+                } else {
+                    shbuf_putc(&b, *p++);
+                }
+            }
+            if (*p == '"') p++;
+        } else if (c == '\\' && p[1]) {
+            p++;
+            shbuf_putc(&b, *p++);
+        } else if (c == '$') {
+            p++;
+            if (*p == '?') {
+                char nb[16];
+                int nl = snprintf(nb, sizeof(nb), "%d", sh->last_rc);
+                shbuf_push(&b, nb, (size_t)nl);
+                p++;
+            } else if (*p == '$') {
+                char nb[16];
+                int nl = snprintf(nb, sizeof(nb), "%d", (int)getpid());
+                shbuf_push(&b, nb, (size_t)nl);
+                p++;
+            } else if (*p == '(') {
+                p++;
+                int depth = 1;
+                const char *start = p;
+                while (*p && depth > 0) {
+                    if (*p == '(') depth++;
+                    else if (*p == ')') depth--;
+                    if (depth > 0) p++;
+                }
+                char *sub = strndup(start, (size_t)(p - start));
+                if (*p == ')') p++;
+                char *sout = NULL;
+                size_t slen = 0;
+                blitz_shell_eval_capture(sh, sub, &sout, &slen);
+                while (slen > 0 && (sout[slen - 1] == '\n' || sout[slen - 1] == '\r')) slen--;
+                if (sout && slen > 0) shbuf_push(&b, sout, slen);
+                free(sout);
+                free(sub);
+            } else if (*p == '{') {
+                p++;
+                const char *vs = p;
+                while (*p && *p != '}' && *p != ':') p++;
+                char *vname = strndup(vs, (size_t)(p - vs));
+                char *def_alloc = NULL;
+                if (*p == ':' && p[1] == '-') {
+                    p += 2;
+                    const char *ds = p;
+                    while (*p && *p != '}') p++;
+                    def_alloc = strndup(ds, (size_t)(p - ds));
+                }
+                if (*p == '}') p++;
+                const char *val = getenv(vname);
+                if (val && val[0]) shbuf_push(&b, val, strlen(val));
+                else if (def_alloc) shbuf_push(&b, def_alloc, strlen(def_alloc));
+                free(vname);
+                free(def_alloc);
+            } else if (is_valid_var_start(*p)) {
+                const char *vs = p;
+                while (is_valid_var_char(*p)) p++;
+                char *vname = strndup(vs, (size_t)(p - vs));
+                const char *val = getenv(vname);
+                if (val) shbuf_push(&b, val, strlen(val));
+                free(vname);
+            } else {
+                shbuf_putc(&b, '$');
+            }
+        } else {
+            if (c == '*' || c == '?' || c == '[') glob_ok = true;
+            shbuf_putc(&b, *p++);
+        }
+    }
+
+    *pp = p;
+    if (had_unquoted_glob) *had_unquoted_glob = glob_ok;
+    if (!b.data) return strdup("");
+    return b.data;
+}
+
+static void skip_hspaces(const char **pp) {
+    while (**pp == ' ' || **pp == '\t' || **pp == '\r') (*pp)++;
+}
+
+/* Parse & execute one pipeline (`[!] cmd1 | cmd2 | ...`) */
+static int eval_pipeline(BlitzShell *sh, const char **pp) {
+    skip_hspaces(pp);
+    bool negate = false;
+    if (**pp == '!' && (isspace((unsigned char)(*pp)[1]) || (*pp)[1] == '\0')) {
+        negate = true;
+        (*pp)++;
+        skip_hspaces(pp);
+    }
+
+    ShCmd stages[32];
+    int nstages = 0;
+    memset(stages, 0, sizeof(stages));
+
+    while (**pp && nstages < 32) {
+        ShCmd *c = &stages[nstages];
+        skip_hspaces(pp);
+        while (**pp) {
+            skip_hspaces(pp);
+            const char *p = *pp;
+            if (!*p || *p == '\n' || *p == ';' || *p == '#') break;
+            if (p[0] == '&' && p[1] == '&') break;
+            if (p[0] == '|' && p[1] == '|') break;
+            if (p[0] == '|') break;
+
+            /* Redirections */
+            if (p[0] == '2' && p[1] == '>' && p[2] == '&' && p[3] == '1') {
+                *pp += 4;
+                shcmd_add_redir(c, REDIR_ERR_TO_OUT, NULL);
+                continue;
+            }
+            if (p[0] == '2' && p[1] == '>' && p[2] == '>') {
+                *pp += 3; skip_hspaces(pp);
+                shcmd_add_redir(c, REDIR_ERR_APPEND, parse_word(sh, pp, NULL));
+                continue;
+            }
+            if (p[0] == '2' && p[1] == '>') {
+                *pp += 2; skip_hspaces(pp);
+                shcmd_add_redir(c, REDIR_ERR_TRUNC, parse_word(sh, pp, NULL));
+                continue;
+            }
+            if (p[0] == '&' && p[1] == '>') {
+                *pp += 2; skip_hspaces(pp);
+                shcmd_add_redir(c, REDIR_BOTH_TRUNC, parse_word(sh, pp, NULL));
+                continue;
+            }
+            if (p[0] == '>' && p[1] == '>') {
+                *pp += 2; skip_hspaces(pp);
+                shcmd_add_redir(c, REDIR_OUT_APPEND, parse_word(sh, pp, NULL));
+                continue;
+            }
+            if (p[0] == '>') {
+                *pp += 1; skip_hspaces(pp);
+                shcmd_add_redir(c, REDIR_OUT_TRUNC, parse_word(sh, pp, NULL));
+                continue;
+            }
+            if (p[0] == '<') {
+                *pp += 1; skip_hspaces(pp);
+                shcmd_add_redir(c, REDIR_IN, parse_word(sh, pp, NULL));
+                continue;
+            }
+
+            bool glob_ok = false;
+            char *w = parse_word(sh, pp, &glob_ok);
+
+            /* Check inline env assignment BEFORE any argv word */
+            if (c->argc == 0) {
+                char *eq = strchr(w, '=');
+                if (eq && eq > w && is_valid_var_start(w[0])) {
+                    bool ok = true;
+                    for (char *k = w; k < eq; k++) {
+                        if (!is_valid_var_char(*k)) { ok = false; break; }
+                    }
+                    if (ok) {
+                        shcmd_add_assign(c, strndup(w, (size_t)(eq - w)), strdup(eq + 1));
+                        free(w);
+                        continue;
+                    }
+                }
+            }
+
+            /* Glob expansion if unquoted wildcards present */
+            if (glob_ok) {
+                glob_t g;
+                memset(&g, 0, sizeof(g));
+                if (glob(w, GLOB_NOCHECK, NULL, &g) == 0 && g.gl_pathc > 0) {
+                    for (size_t gi = 0; gi < g.gl_pathc; gi++) {
+                        shcmd_add_arg(c, strdup(g.gl_pathv[gi]));
+                    }
+                    globfree(&g);
+                    free(w);
+                    continue;
+                }
+                globfree(&g);
+            }
+            shcmd_add_arg(c, w);
+        }
+
+        if (c->argc > 0 || c->nassigns > 0 || c->nredirs > 0) nstages++;
+
+        skip_hspaces(pp);
+        if ((*pp)[0] == '|' && (*pp)[1] != '|') {
+            (*pp)++;
+            continue;
+        }
+        break;
+    }
+
+    int rc = 0;
+    ShBuf pipe_buf = {0};
+    bool has_pipe_in = false;
+    for (int i = 0; i < nstages; i++) {
+        bool is_last = (i == nstages - 1);
+        ShBuf next_buf = {0};
+        rc = exec_stage(sh, &stages[i],
+                        has_pipe_in, pipe_buf.data ? pipe_buf.data : "", pipe_buf.len,
+                        !is_last, &next_buf);
+        shbuf_free(&pipe_buf);
+        pipe_buf = next_buf;
+        has_pipe_in = !is_last;
+        if (sh->should_exit) break;
+    }
+    shbuf_free(&pipe_buf);
+
+    for (int i = 0; i < nstages; i++) shcmd_free(&stages[i]);
+    if (negate) rc = (rc == 0) ? 1 : 0;
+    sh->last_rc = rc;
+    return rc;
+}
+
+/* =========================================================================
+ * Public Shell API
+ * ========================================================================= */
+void blitz_shell_init(BlitzShell *sh) {
+    memset(sh, 0, sizeof(*sh));
+    sh->accel_unix = (getenv("BLITZ_NO_ACCEL") == NULL);
+    sh->compact_ext = (getenv("BLITZ_COMPACT") != NULL && strcmp(getenv("BLITZ_COMPACT"), "1") == 0);
+}
+
+int blitz_shell_eval(BlitzShell *sh, const char *script) {
+    if (!script) return 0;
+    const char *p = script;
+    int rc = sh->last_rc;
+
+    while (*p && !sh->should_exit) {
+        while (*p && (isspace((unsigned char)*p) || *p == ';')) p++;
+        if (!*p) break;
+        if (*p == '#') {
+            while (*p && *p != '\n') p++;
+            continue;
+        }
+
+        rc = eval_pipeline(sh, &p);
+        if (sh->should_exit) break;
+
+        /* Handle chained && / || */
+        while (*p && !sh->should_exit) {
+            skip_hspaces(&p);
+            if (p[0] == '&' && p[1] == '&') {
+                p += 2;
+                if (rc == 0) {
+                    rc = eval_pipeline(sh, &p);
+                } else {
+                    /* Skip next pipeline without executing */
+                    int dummy_q = 0;
+                    while (*p) {
+                        if (*p == '\'' || *p == '"') {
+                            if (dummy_q == 0) dummy_q = *p;
+                            else if (dummy_q == *p) dummy_q = 0;
+                        } else if (dummy_q == 0) {
+                            if (*p == '\n' || *p == ';' || (p[0] == '|' && p[1] == '|') || (p[0] == '&' && p[1] == '&')) break;
+                        }
+                        p++;
+                    }
+                }
+            } else if (p[0] == '|' && p[1] == '|') {
+                p += 2;
+                if (rc != 0) {
+                    rc = eval_pipeline(sh, &p);
+                } else {
+                    int dummy_q = 0;
+                    while (*p) {
+                        if (*p == '\'' || *p == '"') {
+                            if (dummy_q == 0) dummy_q = *p;
+                            else if (dummy_q == *p) dummy_q = 0;
+                        } else if (dummy_q == 0) {
+                            if (*p == '\n' || *p == ';' || (p[0] == '&' && p[1] == '&') || (p[0] == '|' && p[1] == '|')) break;
+                        }
+                        p++;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    return sh->should_exit ? sh->exit_code : rc;
+}
+
+int blitz_shell_eval_capture(BlitzShell *sh, const char *script,
+                             char **out_data, size_t *out_len) {
+    BlitzMemCapture cap = {0};
+    BlitzMemCapture *prev = g_blitz_capture;
+    g_blitz_capture = &cap;
+    int rc = blitz_shell_eval(sh, script);
+    g_blitz_capture = prev;
+    if (out_data) *out_data = cap.data;
+    else free(cap.data);
+    if (out_len) *out_len = cap.len;
+    return rc;
+}
+
+int blitz_shell_run_stream(BlitzShell *sh, bool framed) {
+    char line[32768];
+    bool is_tty = isatty(0) && !framed;
+    for (;;) {
+        if (is_tty) {
+            fputs("blitz$ ", stdout);
+            fflush(stdout);
+        }
+        if (!fgets(line, sizeof(line), stdin)) break;
+        int rc = blitz_shell_eval(sh, line);
+        if (framed) {
+            char fbuf[32];
+            int fl = snprintf(fbuf, sizeof(fbuf), "\x1e%d\n", rc);
+            write_all(1, fbuf, (size_t)fl);
+        }
+        if (sh->should_exit) return sh->exit_code;
+    }
+    return sh->last_rc;
+}

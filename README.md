@@ -1,8 +1,21 @@
 # blitz
 
-**A single ~415 KB, zero-dependency command suite built for coding agents.**
+**A single ~460 KB, zero-dependency shell and command suite built for coding agents.**
 
-`blitz` replaces slow, token-heavy shell chains (`grep`, `find`, `cat`, `git status`, `jq`, `sed`) with 14 single-token commands backed by a compact memory-mapped index, SIMD search/analytics, and token-budgeted output. Run it as a standalone CLI, zero-fork Bash builtins (`libblitz.so` / `libblitz.dylib`), a persistent JSON-RPC 2.0 MCP server (`blitz --mcp`), or directly from Python/Node FFI (`sdk/blitz.py`, `sdk/blitz.mjs`).
+`blitz` works both as a **full POSIX-practical agent shell** (`blitz-sh` / `blitz -c` / `blitz --sh`) that transparently accelerates standard Unix pipelines (`grep`, `rg`, `find`, `cat`, `head`, `tail`, `wc`, `sort`, `uniq`, `ls`, `git status -s`) in-memory with zero forks, and as **14 single-token commands** backed by a compact memory-mapped index, SIMD search/analytics, and token-budgeted output. Run it as a drop-in shell, standalone CLI, zero-fork Bash builtins (`libblitz.so` / `libblitz.dylib`), a persistent JSON-RPC 2.0 MCP server (`blitz --mcp`), or directly from Python/Node FFI (`sdk/blitz.py`, `sdk/blitz.mjs`).
+
+## Full Agent Shell (`blitz-sh`)
+
+```bash
+blitz-sh -c 'find packages -name "*.ts" | grep gate | sort | head -n 5 | wc -l'  # zero-fork in-memory pipe
+blitz -C 'pip install ...'       # smart-compresses progress bars & >200-line noisy external output
+blitz --sh --framed --compact    # persistent stateful shell (keeps cwd, env & warm index across turns)
+```
+
+On `Knihalani/Eden` (2,897 files, 565k lines, 37.4 MB) with exact `bash` parity:
+- `grep -rn "pushGate" packages | wc -l`: **1.81 ms** (`blitz-sh -c`) / **22.2 µs** (FFI `b.sh`) vs **48.94 ms** (`bash -c`) — **27x CLI / 2,204x FFI**
+- `find packages -name "*.ts" | grep gate | sort | head -n 5 | wc -l`: **1.36 ms** CLI / **42.0 µs** FFI vs **10.02 ms** (`bash -c`) — **238x FFI**
+- `git status -s | wc -l`: **1.53 ms** CLI / **19.9 µs** FFI vs **8.31 ms** (`bash -c`) — **418x FFI**
 
 ## Install (Linux x86-64 / ARM64 & macOS Apple Silicon / Intel)
 
@@ -27,12 +40,14 @@ blitz init --shell    # Zero-fork Bash builtins (~/.bashrc + BASH_ENV)
 from sdk.blitz import Blitz
 b = Blitz()
 rc, out = b.run("q -l -w QuerySet")
+rc, out = b.sh('grep -rn "QuerySet" django | wc -l')  # persistent stateful shell
 ```
 
 ```js
 import { BlitzClient } from "./sdk/blitz.mjs";
 const b = new BlitzClient();
 const out = await b.run("g QuerySet");
+const shOut = await b.sh("git status -s | wc -l");
 ```
 
 ## The 14 Single-Token Commands

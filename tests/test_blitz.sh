@@ -960,6 +960,45 @@ if echo "$G_CSR" | grep -q "^<= "; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: CSR call-graph"
 fi
+# 68. Shell: pipes, redirects, &&/||/;, vars, $(...), globs
+SH1=$(./bin/blitz-sh -c "export A=hello && echo \"\$A \${UNSET:-world}\" > \"$COLD_DIR/sh.out\" && cat \"$COLD_DIR/sh.out\" | wc -w")
+SH2=$(./bin/blitz -c 'false && echo BAD || echo "OK $(echo nested)"')
+if [ "$(echo "$SH1" | tr -d ' ')" = "2" ] && [ "$SH2" = "OK nested" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: vars, redirects, &&/||, pipes & \$(...) substitution"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: basic syntax ($SH1 | $SH2)"
+fi
+# 69. Shell: transparent in-memory Unix acceleration (grep/find/sort/uniq/head/tail/wc/ls)
+SH_PIPE=$(./bin/blitz-sh -c 'echo -e "b\na\nb\nc\na" | sort | uniq -c | head -n 2 | wc -l')
+SH_FIND=$(./bin/blitz-sh -c 'find src -name "*.h" | grep shell | wc -l')
+if [ "$(echo "$SH_PIPE" | tr -d ' ')" = "2" ] && [ "$(echo "$SH_FIND" | tr -d ' ')" = "1" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork in-memory Unix pipes (find/grep/sort/uniq/head/wc)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: accelerated pipes ($SH_PIPE | $SH_FIND)"
+fi
+# 70. Shell: persistent stateful --sh --framed (cd + export survive across turns)
+SH_PERSIST=$(printf 'export TAG=blitz_ok\ncd src\necho "$TAG:$(basename $(pwd))"\n' | ./bin/blitz --sh --framed)
+if echo "$SH_PERSIST" | grep -q "blitz_ok:src"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: persistent stateful --sh --framed session"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: persistent --sh ($SH_PERSIST)"
+fi
+# 71. Shell: smart external-output compression (-C / --compact)
+SH_COMP=$(./bin/blitz -C 'python3 -c "for i in range(300): print(f\"row {i}\")"')
+SH_CLINES=$(echo "$SH_COMP" | wc -l)
+if echo "$SH_COMP" | grep -q "omitted by blitz shell" && [ "$SH_CLINES" -lt 180 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: smart external-output compression (-C: 300 -> $SH_CLINES lines)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: smart compression ($SH_CLINES lines)"
+fi
+# 72. Shell: MCP `shell` tool + libblitz.so `blitz_ffi_sh`
+SH_MCP=$(printf '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shell","arguments":{"cmd":"export M=9 && echo $M | wc -c"}}}\n' | ./bin/blitz --mcp)
+SH_FFI=$(python3 -c "import sys; sys.path.insert(0,'sdk'); from blitz import Blitz; b=Blitz('bin/libblitz.so'); rc,out=b.sh('echo -e \"x\\ny\\nx\" | sort -u | wc -l'); print(rc, out.strip())")
+if echo "$SH_MCP" | grep -q '"text":"2\\n"' && [ "$SH_FFI" = "0 2" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: MCP shell tool & libblitz.so blitz_ffi_sh"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: MCP/FFI ($SH_MCP | $SH_FFI)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

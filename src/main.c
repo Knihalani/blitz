@@ -1,5 +1,6 @@
 #include "cmds.h"
 #include "blitz.h"
+#include "shell.h"
 #include "shm_bus.h"
 #include <ctype.h>
 #include <stdbool.h>
@@ -131,6 +132,8 @@ static int run_mcp(void) {
     char *spec_data = NULL;
     size_t spec_len = 0;
     int spec_rc = 0;
+    BlitzShell mcp_sh;
+    blitz_shell_init(&mcp_sh);
     while (fgets(line, sizeof(line), stdin)) {
         char id[128], method[128];
         json_extract_id(line, id, sizeof(id));
@@ -146,9 +149,14 @@ static int run_mcp(void) {
                    "\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"blitz\",\"version\":\"5.0.0\"}}}\n", id);
             fflush(stdout);
         } else if (strcmp(method, "tools/list") == 0) {
-            printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"blitz\","
+            printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":["
+                   "{\"name\":\"blitz\","
                    "\"description\":\"Run ultra-fast 1-token blitz command (q/f/v/o/k/n/u/b/z/w/g/j/t/e) in-process at microsecond latency.\","
-                   "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}}]}}\n", id);
+                   "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}},"
+                   "{\"name\":\"shell\","
+                   "\"description\":\"Run a persistent stateful blitz shell command (pipes, redirects, &&/||, cd, export, and zero-fork acceleration for grep/rg/find/cat/head/tail/wc/sort/uniq/ls/git status).\","
+                   "\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cmd\":{\"type\":\"string\"}},\"required\":[\"cmd\"]}}"
+                   "]}}\n", id);
             fflush(stdout);
         } else if (strcmp(method, "resources/read") == 0) {
             char uri[1024];
@@ -193,21 +201,39 @@ static int run_mcp(void) {
                 fputs("}]}}\n", stdout);
                 fflush(stdout);
             } else {
-                BlitzMemCapture cap = {0};
-                g_blitz_capture = &cap;
-                char *argv[128];
-                int argc = split_cmdline(cmd, argv, 128);
-                int rc = 2;
-                if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
-                    rc = blitz_dispatch(argv[0][0], argc, argv);
+                char tool_name[64] = "";
+                json_extract_str(line, "name", tool_name, sizeof(tool_name));
+                bool use_shell = (strcmp(tool_name, "shell") == 0) ||
+                                 (strpbrk(cmd, "|&;<>") != NULL) ||
+                                 !(cmd[0] && (cmd[1] == ' ' || cmd[1] == '\0'));
+                if (use_shell) {
+                    char *sdata = NULL;
+                    size_t slen = 0;
+                    mcp_sh.should_exit = false;
+                    int rc = blitz_shell_eval_capture(&mcp_sh, cmd, &sdata, &slen);
+                    printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
+                           id, rc != 0 ? "true" : "false");
+                    json_write_escaped(sdata ? sdata : "", slen);
+                    fputs("}]}}\n", stdout);
+                    fflush(stdout);
+                    free(sdata);
+                } else {
+                    BlitzMemCapture cap = {0};
+                    g_blitz_capture = &cap;
+                    char *argv[128];
+                    int argc = split_cmdline(cmd, argv, 128);
+                    int rc = 2;
+                    if (argc > 0 && argv[0][0] && argv[0][1] == '\0') {
+                        rc = blitz_dispatch(argv[0][0], argc, argv);
+                    }
+                    g_blitz_capture = NULL;
+                    printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
+                           id, rc != 0 ? "true" : "false");
+                    json_write_escaped(cap.data ? cap.data : "", cap.len);
+                    fputs("}]}}\n", stdout);
+                    fflush(stdout);
+                    free(cap.data);
                 }
-                g_blitz_capture = NULL;
-                printf("{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"isError\":%s,\"content\":[{\"type\":\"text\",\"text\":",
-                       id, rc != 0 ? "true" : "false");
-                json_write_escaped(cap.data ? cap.data : "", cap.len);
-                fputs("}]}}\n", stdout);
-                fflush(stdout);
-                free(cap.data);
             }
 
             if (prev_cmd_hash && is_ro) {
@@ -531,6 +557,54 @@ int main(int argc, char **argv) {
     /* Single-letter symlink dispatch (q, f, v, o, k, n, u, b, z, w, g, j, t, e) */
     if (base[0] != '\0' && base[1] == '\0') {
         return blitz_dispatch(base[0], argc, argv);
+    }
+
+    /* Invoked as `blitz-sh` (drop-in POSIX-practical agent shell) */
+    if (strcmp(base, "blitz-sh") == 0) {
+        BlitzShell sh;
+        blitz_shell_init(&sh);
+        if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0)) {
+            if (strcmp(argv[1], "-C") == 0) sh.compact_ext = true;
+            return blitz_shell_eval(&sh, argv[2]);
+        }
+        if (argc >= 2 && argv[1][0] != '-') {
+            FILE *fp = fopen(argv[1], "rb");
+            if (!fp) { perror(argv[1]); return 127; }
+            fseek(fp, 0, SEEK_END);
+            long sz = ftell(fp);
+            rewind(fp);
+            char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 0) + 1);
+            if (!buf) { fclose(fp); return 1; }
+            size_t r = sz > 0 ? fread(buf, 1, (size_t)sz, fp) : 0;
+            buf[r] = '\0';
+            fclose(fp);
+            int rc = blitz_shell_eval(&sh, buf);
+            free(buf);
+            return rc;
+        }
+        bool framed = false;
+        for (int i = 1; i < argc; i++) {
+            if (strcmp(argv[i], "--framed") == 0) framed = true;
+            else if (strcmp(argv[i], "--compact") == 0) sh.compact_ext = true;
+        }
+        return blitz_shell_run_stream(&sh, framed);
+    }
+
+    if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0)) {
+        BlitzShell sh;
+        blitz_shell_init(&sh);
+        if (strcmp(argv[1], "-C") == 0) sh.compact_ext = true;
+        return blitz_shell_eval(&sh, argv[2]);
+    }
+    if (argc >= 2 && strcmp(argv[1], "--sh") == 0) {
+        BlitzShell sh;
+        blitz_shell_init(&sh);
+        bool framed = false;
+        for (int i = 2; i < argc; i++) {
+            if (strcmp(argv[i], "--framed") == 0) framed = true;
+            else if (strcmp(argv[i], "--compact") == 0) sh.compact_ext = true;
+        }
+        return blitz_shell_run_stream(&sh, framed);
     }
 
     if (argc >= 2 && strcmp(argv[1], "init") == 0)   return run_init(argc, argv);

@@ -22,6 +22,7 @@ extern "C" {
  * Returns < 0: negative exit code (e.g. -1 for no match, -2 for usage error).
  * Note: if exit code == 0 and output is 0 bytes, returns 0. */
 int blitz_ffi_exec(const char *cmd_line, char *out_buf, size_t out_cap, int *exit_code_out);
+int blitz_ffi_sh(const char *script, char *out_buf, size_t out_cap, int *exit_code_out);
 
 /* Cross-process `/dev/shm` lock-free binary ring handle */
 typedef struct BlitzAbiConn BlitzAbiConn;

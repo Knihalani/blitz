@@ -28,5 +28,14 @@ export class BlitzClient {
       );
     });
   }
+  sh(cmd) {
+    const id = ++this.id;
+    return new Promise((resolve) => {
+      this.pending.set(id, resolve);
+      this.proc.stdin.write(
+        JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "shell", arguments: { cmd } } }) + "\n"
+      );
+    });
+  }
   close() { this.proc.kill(); }
 }

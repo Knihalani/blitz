@@ -29,6 +29,7 @@ if [ "$PORTABLE" -eq 1 ]; then
     mkdir -p "$HOME/.local/bin"
     cp -f bin/blitz-portable "$HOME/.local/bin/blitz"
     for c in q f v o k n u b z w g j t e; do ln -sf blitz "$HOME/.local/bin/$c"; done
+    ln -sf blitz "$HOME/.local/bin/blitz-sh"
 else
     make -s all && make -s install
 fi
