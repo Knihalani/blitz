@@ -137,13 +137,25 @@ static uint32_t find_brace_end(const uint8_t *buf, size_t len,
     return start_line_0 + 1;
 }
 
-/* Python indentation-based end_line finder */
+/* Python indentation-based end_line finder (tracks multiline signature parens!) */
 static uint32_t find_py_end(const uint8_t *buf, const uint32_t *line_starts,
                             uint32_t num_lines, uint32_t start_line_0, int base_indent) {
     uint32_t last_nonempty = start_line_0;
-    for (uint32_t ln = start_line_0 + 1; ln < num_lines; ln++) {
+    int paren_depth = 0;
+    bool in_sig = true;
+    for (uint32_t ln = start_line_0; ln < num_lines; ln++) {
         const uint8_t *p = buf + line_starts[ln];
         const uint8_t *e = buf + line_starts[ln + 1];
+        if (in_sig) {
+            for (const uint8_t *c = p; c < e; c++) {
+                if (*c == '#') break;
+                if (*c == '(' || *c == '[' || *c == '{') paren_depth++;
+                else if ((*c == ')' || *c == ']' || *c == '}') && paren_depth > 0) paren_depth--;
+                else if (*c == ':' && paren_depth == 0) { in_sig = false; break; }
+            }
+            last_nonempty = ln;
+            continue;
+        }
         int ind = 0;
         while (p < e && (*p == ' ' || *p == '\t')) {
             ind += (*p == '\t') ? 4 : 1;
@@ -346,32 +358,40 @@ uint32_t blitz_extract_symbols(const uint8_t *buf, size_t len, uint8_t lang,
                 kind = SYM_TYPE;
             }
         } else if (lang == LANG_C || lang == LANG_CPP || lang == LANG_JAVA) {
-            if (indent == 0 && *p != '#' && *p != '{' && *p != '}') {
+            bool allow_line = (indent == 0) || ((lang == LANG_CPP || lang == LANG_JAVA) && indent <= 12);
+            if (allow_line && *p != '#' && *p != '{' && *p != '}' && !kw_match(p, end, "public", 6) &&
+                !kw_match(p, end, "private", 7) && !kw_match(p, end, "protected", 9)) {
                 const uint8_t *q = p;
-                if (kw_match(q, end, "struct", 6)) { q = skip_ws(q + 6, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_STRUCT; }
-                else if (kw_match(q, end, "class", 5)) { q = skip_ws(q + 5, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_CLASS; }
-                else if (kw_match(q, end, "enum", 4)) { q = skip_ws(q + 4, end); if (kw_match(q, end, "class", 5)) q = skip_ws(q + 5, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_ENUM; }
+                if (indent == 0 && kw_match(q, end, "struct", 6)) { q = skip_ws(q + 6, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_STRUCT; }
+                else if (indent == 0 && kw_match(q, end, "class", 5)) { q = skip_ws(q + 5, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_CLASS; }
+                else if (indent == 0 && kw_match(q, end, "enum", 4)) { q = skip_ws(q + 4, end); if (kw_match(q, end, "class", 5)) q = skip_ws(q + 5, end); nlen = read_ident(q, end, name, sizeof(name)); kind = SYM_ENUM; }
                 else {
-                    /* Detect C/C++ function definition: `... name(...) {` or `... name(` at col 0 */
+                    /* Detect C/C++/Java function or class method: `... name(...) {` or `... name(...)` */
                     const uint8_t *lparen = (const uint8_t *)memchr(p, '(', (size_t)(end - p));
-                    if (lparen && lparen > p && !memchr(p, '=', (size_t)(lparen - p)) && !memchr(p, ';', (size_t)(end - p))) {
-                        const uint8_t *nm_end = lparen;
-                        while (nm_end > p && (nm_end[-1] == ' ' || nm_end[-1] == '\t')) nm_end--;
-                        const uint8_t *nm_start = nm_end;
-                        while (nm_start > p && is_ident_char(nm_start[-1])) nm_start--;
-                        size_t nl = (size_t)(nm_end - nm_start);
-                        if (nl > 0 && nl < sizeof(name) && is_ident_start(*nm_start)) {
-                            /* Exclude control keywords */
-                            if (!kw_match(nm_start, nm_end, "if", 2) &&
-                                !kw_match(nm_start, nm_end, "for", 3) &&
-                                !kw_match(nm_start, nm_end, "while", 5) &&
-                                !kw_match(nm_start, nm_end, "switch", 6) &&
-                                !kw_match(nm_start, nm_end, "return", 6) &&
-                                !kw_match(nm_start, nm_end, "sizeof", 6)) {
-                                memcpy(name, nm_start, nl);
-                                name[nl] = '\0';
-                                nlen = (uint16_t)nl;
-                                kind = SYM_FN;
+                    if (lparen && lparen > p && !memchr(p, '=', (size_t)(lparen - p))) {
+                        bool has_brace = (memchr(lparen, '{', (size_t)(end - lparen)) != NULL);
+                        bool has_semi = (memchr(lparen, ';', (size_t)(end - lparen)) != NULL);
+                        if (!has_semi || has_brace) {
+                            const uint8_t *nm_end = lparen;
+                            while (nm_end > p && (nm_end[-1] == ' ' || nm_end[-1] == '\t')) nm_end--;
+                            const uint8_t *nm_start = nm_end;
+                            while (nm_start > p && is_ident_char(nm_start[-1])) nm_start--;
+                            /* For indented C++/Java methods, require a return type/modifier before nm_start */
+                            bool has_prefix = (indent == 0) || (nm_start > p);
+                            size_t nl = (size_t)(nm_end - nm_start);
+                            if (has_prefix && nl > 0 && nl < sizeof(name) && is_ident_start(*nm_start)) {
+                                if (!kw_match(nm_start, nm_end, "if", 2) &&
+                                    !kw_match(nm_start, nm_end, "for", 3) &&
+                                    !kw_match(nm_start, nm_end, "while", 5) &&
+                                    !kw_match(nm_start, nm_end, "switch", 6) &&
+                                    !kw_match(nm_start, nm_end, "catch", 5) &&
+                                    !kw_match(nm_start, nm_end, "return", 6) &&
+                                    !kw_match(nm_start, nm_end, "sizeof", 6)) {
+                                    memcpy(name, nm_start, nl);
+                                    name[nl] = '\0';
+                                    nlen = (uint16_t)nl;
+                                    kind = (indent > 0) ? SYM_METHOD : SYM_FN;
+                                }
                             }
                         }
                     }

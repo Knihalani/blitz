@@ -79,10 +79,29 @@ static void compute_cwd_prefix(const char *root, const char *arg_path, char *out
     while (l > 0 && out_pref[l - 1] == '/') out_pref[--l] = '\0';
 }
 
+/* Emit UTF-8-safe bytes (fast zero-copy path for valid ASCII/UTF-8; replaces invalid bytes with U+FFFD) */
+static void out_bytes_utf8_safe(OutBuf *ob, const char *s, size_t n) {
+    size_t i = 0, run_start = 0;
+    while (i < n) {
+        uint8_t c = (uint8_t)s[i];
+        if (c < 0x80) { i++; continue; }
+        size_t seq = 0;
+        if ((c & 0xE0) == 0xC0 && c >= 0xC2 && i + 1 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80) seq = 2;
+        else if ((c & 0xF0) == 0xE0 && i + 2 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 && ((uint8_t)s[i + 2] & 0xC0) == 0x80) seq = 3;
+        else if ((c & 0xF8) == 0xF0 && c <= 0xF4 && i + 3 < n && ((uint8_t)s[i + 1] & 0xC0) == 0x80 && ((uint8_t)s[i + 2] & 0xC0) == 0x80 && ((uint8_t)s[i + 3] & 0xC0) == 0x80) seq = 4;
+        if (seq > 0) { i += seq; continue; }
+        if (i > run_start) out_bytes(ob, s + run_start, i - run_start);
+        out_bytes(ob, "\xEF\xBF\xBD", 3);
+        i++;
+        run_start = i;
+    }
+    if (n > run_start) out_bytes(ob, s + run_start, n - run_start);
+}
+
 /* Emit a line with optional width clipping around match_col (UTF-8 boundary safe) */
 static void emit_line_clipped(OutBuf *ob, const char *line, size_t len, int match_col, int clip_w) {
     if (clip_w <= 0 || (int)len <= clip_w) {
-        out_bytes(ob, line, len);
+        out_bytes_utf8_safe(ob, line, len);
         return;
     }
     int half = clip_w / 2;
@@ -97,7 +116,7 @@ static void emit_line_clipped(OutBuf *ob, const char *line, size_t len, int matc
     while (start > 0 && start < (int)len && (((uint8_t)line[start] & 0xC0) == 0x80)) start++;
     while (end > start && end < (int)len && (((uint8_t)line[end] & 0xC0) == 0x80)) end--;
     if (start > 0) out_bytes(ob, "…", 3);
-    out_bytes(ob, line + start, (size_t)(end - start));
+    out_bytes_utf8_safe(ob, line + start, (size_t)(end - start));
     if (end < (int)len) out_bytes(ob, "…", 3);
 }
 
@@ -1018,7 +1037,7 @@ static void *cold_scan_thread(void *arg) {
         }
         ssize_t nr = read(fd, buf, sz);
         close(fd);
-        if (nr != (ssize_t)sz || simd_has_nul(buf, sz < 4096 ? sz : 4096)) continue;
+        if (nr != (ssize_t)sz || simd_is_binary(buf, sz)) continue;
         /* SIMD pre-screen BEFORE line indexing: skips 99%+ non-matching files in ~100ns! */
         if (w->pat->is_literal && w->pat->raw_lit_len > 0) {
             const uint8_t *m = w->pat->ignore_case
@@ -1315,7 +1334,7 @@ static int cmd_q(int argc, char **argv) {
                     uint8_t *fb = (uint8_t *)malloc(sz + 32);
                     ssize_t nr = read(fd, fb, sz);
                     close(fd);
-                    if (nr != (ssize_t)sz || simd_has_nul(fb, sz < 4096 ? sz : 4096)) { free(fb); continue; }
+                    if (nr != (ssize_t)sz || simd_is_binary(fb, sz)) { free(fb); continue; }
                     memset(fb + sz, 0, 32);
                     uint32_t nl = simd_count_newlines(fb, sz);
                     uint32_t *fl = (uint32_t *)malloc((nl + 3) * sizeof(uint32_t));
@@ -1687,7 +1706,7 @@ static int cmd_q(int argc, char **argv) {
                         if (sz > fcap) { fcap = sz; fbuf = (uint8_t *)realloc(fbuf, fcap + 32); }
                         ssize_t nr = read(fd, fbuf, sz);
                         close(fd);
-                        if (nr != (ssize_t)sz || simd_has_nul(fbuf, sz < 4096 ? sz : 4096)) continue;
+                        if (nr != (ssize_t)sz || simd_is_binary(fbuf, sz)) continue;
                         if (pat.is_literal && pat.raw_lit_len > 0) {
                             const uint8_t *m = pat.ignore_case
                                 ? simd_memcasemem(fbuf, sz, (const uint8_t *)pat.raw_lit_lower, pat.raw_lit_len)

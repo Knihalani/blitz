@@ -8,8 +8,8 @@
 #include <unistd.h>
 #include <stdlib.h>
 
-#define BLITZ_MAGIC   0x385A4C42U /* "BLZ8" — zero-arena page-cache + dedup symbols + compact postings */
-#define BLITZ_VERSION 8U
+#define BLITZ_MAGIC   0x395A4C42U /* "BLZ9" — zero-arena + CSR call graph + compact postings */
+#define BLITZ_VERSION 9U
 #define DELTA_MAGIC   0x31544C44U /* "DLT1" */
 
 /* Alignment helper */
@@ -98,6 +98,10 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t reserved;
     uint64_t off_ident_table; /* IdentSlot[ident_mask + 1] */
     uint64_t off_ident_posts; /* delta-varint chunk ID postings for identifiers */
+    uint64_t off_call_offsets;/* uint32_t[num_syms + 1] CSR caller offsets */
+    uint64_t off_call_edges;  /* uint32_t[num_call_edges] CSR caller sym_idx into syms_file */
+    uint32_t num_call_edges;
+    uint32_t reserved2;
 } BlitzHeader;
 
 /* Language IDs */

@@ -178,8 +178,7 @@ static void daemon_update_file(DaemonState *ds, const char *rel_path) {
                 }
                 sz = got;
                 memset(buf + sz, 0, 64);
-                size_t probe = sz < 8192 ? sz : 8192;
-                if (simd_has_nul(buf, probe)) {
+                if (simd_is_binary(buf, sz)) {
                     free(buf);
                     buf = NULL;
                     exists = false; /* binary file */

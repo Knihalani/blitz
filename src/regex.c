@@ -996,7 +996,7 @@ bool blitz_pattern_compile(BlitzPattern *p, const char *pat, bool force_fixed,
         p->is_ident = is_pure_ident(pat, len);
         memcpy(p->raw_lit, pat, len + 1);
         p->raw_lit_len = len;
-        for (size_t i = 0; i < len; i++) p->raw_lit_lower[i] = (char)ascii_lower((uint8_t)pat[i]);
+        utf8_fold_lower((const uint8_t *)pat, len, (uint8_t *)p->raw_lit_lower);
         p->raw_lit_lower[len] = '\0';
 
         if (len >= 2) {

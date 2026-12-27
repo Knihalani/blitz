@@ -747,12 +747,39 @@ int cmd_g(int argc, char **argv) {
         ndefs++;
     }
 
-    /* Callers (<=): use O(1) BLZ3 IdentSlot to find all chunks referencing target, then map to enclosing symbol! */
+    /* Callers (<=): BLZ9 O(degree) zero-disk persisted CSR call-graph fast path (~2 us)! */
+    const SymEntry *seen_callers[64];
+    int ncallers = 0;
+    bool used_csr = false;
+    if (first_def && idx->call_offsets && idx->call_edges && (!idx->delta || idx->delta->count == 0)) {
+        uint32_t def_idx = (uint32_t)(first_def - idx->syms_file);
+        if (def_idx < idx->hdr->num_syms) {
+            uint32_t e0 = idx->call_offsets[def_idx];
+            uint32_t e1 = idx->call_offsets[def_idx + 1];
+            if (e1 > e0 && e1 <= idx->hdr->num_call_edges) {
+                used_csr = true;
+                for (uint32_t ei = e0; ei < e1 && ncallers < max_callers && ncallers < 64; ei++) {
+                    uint32_t cs = idx->call_edges[ei];
+                    if (cs >= idx->hdr->num_syms) continue;
+                    const SymEntry *enc = &idx->syms_file[cs];
+                    if (blitz_is_tombstoned(idx, enc->file_id)) continue;
+                    const FileEntry *cfe = &idx->files[enc->file_id];
+                    seen_callers[ncallers++] = enc;
+                    out_str(&ob, "<= ");
+                    out_bytes(&ob, idx->sym_names + enc->name_off, enc->name_len);
+                    out_char(&ob, ' ');
+                    out_bytes(&ob, idx->paths + cfe->path_off, cfe->path_len);
+                    out_char(&ob, ':');
+                    out_u64(&ob, enc->start_line);
+                    out_char(&ob, '\n');
+                }
+            }
+        }
+    }
+    if (!used_csr) {
     uint32_t *cands = (uint32_t *)malloc((idx->hdr->num_chunks + 1) * sizeof(uint32_t));
     int32_t nc = blitz_query_ident_chunks(idx, target, tlen, 0, idx->hdr->num_files, cands);
 
-    const SymEntry *seen_callers[64];
-    int ncallers = 0;
     for (int32_t i = 0; i < nc && ncallers < max_callers && ncallers < 64; i++) {
         const ChunkEntry *ch = &idx->chunks[cands[i]];
         const FileEntry *fe = &idx->files[ch->file_id];
@@ -794,6 +821,7 @@ int cmd_g(int argc, char **argv) {
         }
     }
     free(cands);
+    }
 
     /* Callees (=>): scan first definition's body for identifiers that exist in syms_by_hash! */
     if (first_def && first_def->end_line >= first_def->start_line) {

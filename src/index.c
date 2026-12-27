@@ -394,9 +394,8 @@ static void *build_worker(void *arg) {
             memset(buf + got, 0, 64); /* zero pad for safe AVX2 32B loads */
             sz = got;
 
-        /* Skip binary files (check first 8KB via AVX2) */
-        size_t probe_len = sz < 8192 ? sz : 8192;
-        if (simd_has_nul(buf, probe_len)) {
+        /* Skip binary files (multi-point head + middle + tail AVX2 NUL check) */
+        if (simd_is_binary(buf, sz)) {
             free(buf);
             continue;
         }
@@ -1004,6 +1003,70 @@ bool blitz_build_index(const char *root, bool quiet) {
         }
     }
 
+    /* Build persisted CSR caller graph (sym_idx -> caller sym_idx[]) directly from IdentSlot + syms_file! */
+    uint32_t *call_offsets = (uint32_t *)calloc(total_syms + 1, sizeof(uint32_t));
+    size_t call_edges_cap = (size_t)total_syms * 4 + 64;
+    uint32_t *call_edges = (uint32_t *)malloc(call_edges_cap * sizeof(uint32_t));
+    uint32_t num_call_edges = 0;
+    if (call_offsets && call_edges && total_syms > 0 && ident_cap > 0) {
+        uint32_t *c_dec = (uint32_t *)malloc((num_chunks + 64) * sizeof(uint32_t));
+        for (uint32_t s = 0; s < total_syms; s++) {
+            call_offsets[s] = num_call_edges;
+            const SymEntry *se = &syms_file[s];
+            if (se->name_len < 3) continue;
+            uint64_t ih = se->name_hash;
+            if (ih == 0) continue;
+            uint32_t sl = (uint32_t)(((uint64_t)((uint32_t)(ih ^ (ih >> 32))) * (uint64_t)ident_cap) >> 32);
+            const IdentSlot *found = NULL;
+            for (uint32_t pr = 0; pr < 128; pr++) {
+                const IdentSlot *is = &ident_table[sl];
+                if (is->hash == 0) break;
+                if (is->hash == ih) { found = is; break; }
+                if (++sl == ident_cap) sl = 0;
+            }
+            if (!found || found->df == 0 || found->df > 256) continue;
+            uint32_t nc = 0;
+            if (found->df == 1) {
+                c_dec[nc++] = found->post_off;
+            } else if (c_dec) {
+                bp32_decode_sorted(ipost_buf + found->post_off, found->df, c_dec);
+                nc = found->df;
+            }
+            uint32_t added[32];
+            uint32_t nadd = 0;
+            const char *sname = sym_names + se->name_off;
+            for (uint32_t ci = 0; ci < nc && nadd < 32; ci++) {
+                uint32_t cid = c_dec[ci];
+                if (cid >= num_chunks) continue;
+                const ChunkEntry *ch = &chunk_entries[cid];
+                uint32_t c_s = ch->first_line + 1;
+                uint32_t c_e = ch->first_line + ch->num_lines;
+                uint32_t fs0 = syms_by_file[ch->file_id];
+                uint32_t fs1 = syms_by_file[ch->file_id + 1];
+                for (uint32_t cs = fs0; cs < fs1 && nadd < 32; cs++) {
+                    if (cs == s) continue;
+                    const SymEntry *ce = &syms_file[cs];
+                    if (ce->start_line > c_e) break;
+                    if (ce->end_line < c_s) continue;
+                    if (ce->name_len == se->name_len && memcmp(sym_names + ce->name_off, sname, se->name_len) == 0) continue;
+                    bool dup = false;
+                    for (uint32_t k = 0; k < nadd; k++) if (added[k] == cs) { dup = true; break; }
+                    if (!dup) added[nadd++] = cs;
+                }
+            }
+            if (num_call_edges + nadd > call_edges_cap) {
+                call_edges_cap = (num_call_edges + nadd) * 2 + 64;
+                call_edges = (uint32_t *)realloc(call_edges, call_edges_cap * sizeof(uint32_t));
+            }
+            if (call_edges && nadd > 0) {
+                memcpy(call_edges + num_call_edges, added, nadd * sizeof(uint32_t));
+                num_call_edges += nadd;
+            }
+        }
+        call_offsets[total_syms] = num_call_edges;
+        free(c_dec);
+    }
+
     /* Compute section offsets */
     uint32_t root_len = (uint32_t)strlen(root);
     uint32_t tomb_words = (num_files + 63) / 64;
@@ -1028,6 +1091,7 @@ bool blitz_build_index(const char *root, bool quiet) {
     hdr.bigram_words = bigram_words;
     hdr.ident_mask = ident_mask;
     hdr.ident_count = distinct_idents;
+    hdr.num_call_edges = num_call_edges;
 
     size_t off = align_up(sizeof(BlitzHeader), 64);
     hdr.off_root = off;          off = align_up(off + root_len + 1, 64);
@@ -1047,6 +1111,8 @@ bool blitz_build_index(const char *root, bool quiet) {
     hdr.off_sym_names = off;     off = align_up(off + sym_names_len + 1, 64);
     hdr.off_tombstones = off;    off = align_up(off + (size_t)tomb_words * sizeof(uint64_t), 64);
     hdr.off_bigrams = off;       off = align_up(off + (size_t)1024 * bigram_words * sizeof(uint64_t), 64);
+    hdr.off_call_offsets = off;  off = align_up(off + (size_t)(total_syms + 1) * sizeof(uint32_t), 64);
+    hdr.off_call_edges = off;    off = align_up(off + (size_t)(num_call_edges + 1) * sizeof(uint32_t), 64);
     hdr.file_size = off;
 
     /* Map new file in /dev/shm and populate directly (zero intermediate copy!) */
@@ -1134,10 +1200,13 @@ bool blitz_build_index(const char *root, bool quiet) {
     }
     memcpy(out + hdr.off_syms_by_file, syms_by_file, (size_t)(num_files + 1) * sizeof(uint32_t));
     if (sym_names_len) memcpy(out + hdr.off_sym_names, sym_names, sym_names_len);
+    if (call_offsets) memcpy(out + hdr.off_call_offsets, call_offsets, (size_t)(total_syms + 1) * sizeof(uint32_t));
+    if (call_edges && num_call_edges) memcpy(out + hdr.off_call_edges, call_edges, (size_t)num_call_edges * sizeof(uint32_t));
 
     free(chunk_entries); free(tri_table); free(post_buf); free(bs_buf);
     free(ident_table); free(ipost_buf); free(sym_names);
     free(syms_file); free(syms_by_file); free(sym_hash_idx);
+    free(call_offsets); free(call_edges);
 
     munmap(out, hdr.file_size);
 
@@ -1237,6 +1306,8 @@ static bool map_base_index(BlitzIndex *idx) {
     idx->sym_names    = (const char *)(b + h->off_sym_names);
     idx->tombstones   = (uint64_t *)(b + h->off_tombstones);
     idx->bigrams      = (const uint64_t *)(b + h->off_bigrams);
+    idx->call_offsets = h->off_call_offsets ? (const uint32_t *)(b + h->off_call_offsets) : NULL;
+    idx->call_edges   = h->off_call_edges   ? (const uint32_t *)(b + h->off_call_edges)   : NULL;
     if (idx->root_fd < 0 && idx->root[0]) {
         idx->root_fd = open(idx->root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     }
@@ -1331,7 +1402,10 @@ static void ensure_fresh(BlitzIndex *idx) {
     }
 }
 
+static pthread_mutex_t g_idx_mu = PTHREAD_MUTEX_INITIALIZER;
+
 BlitzIndex *blitz_get_index(const char *root, bool auto_build) {
+    pthread_mutex_lock(&g_idx_mu);
     static bool init_done = false;
     if (!init_done) {
         g_idx.sock_fd = -1;
@@ -1343,6 +1417,7 @@ BlitzIndex *blitz_get_index(const char *root, bool auto_build) {
     uint64_t rh = blitz_hash64(root, strlen(root));
     if (g_idx.loaded && g_idx.root_hash == rh) {
         ensure_fresh(&g_idx);
+        pthread_mutex_unlock(&g_idx_mu);
         return &g_idx;
     }
 
@@ -1352,9 +1427,9 @@ BlitzIndex *blitz_get_index(const char *root, bool auto_build) {
     blitz_shm_paths(rh, g_idx.idx_path, g_idx.delta_path, g_idx.sock_path);
 
     if (!map_base_index(&g_idx)) {
-        if (!auto_build) return NULL;
-        if (!blitz_build_index(root, true)) return NULL;
-        if (!map_base_index(&g_idx)) return NULL;
+        if (!auto_build) { pthread_mutex_unlock(&g_idx_mu); return NULL; }
+        if (!blitz_build_index(root, true)) { pthread_mutex_unlock(&g_idx_mu); return NULL; }
+        if (!map_base_index(&g_idx)) { pthread_mutex_unlock(&g_idx_mu); return NULL; }
         blitz_spawn_daemon(root, rh);
     } else {
         /* Ensure daemon is running if socket doesn't respond */
@@ -1368,6 +1443,7 @@ BlitzIndex *blitz_get_index(const char *root, bool auto_build) {
     map_delta(&g_idx);
     g_idx.loaded = true;
     ensure_fresh(&g_idx);
+    pthread_mutex_unlock(&g_idx_mu);
     return &g_idx;
 }
 

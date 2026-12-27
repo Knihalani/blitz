@@ -920,6 +920,46 @@ if echo "$ZPL" | grep -q "## ranked-files" && echo "$ZPL" | grep -q "## symbol-d
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: z --plan"
 fi
+# 64. BLZ9: UTF-8 non-ASCII case folding (CAFÉ/café) + invalid UTF-8 U+FFFD sanitization
+printf 'le café est chaud\nÜBER alles\nпривет мир\n' > "$COLD_DIR/u8.txt"
+python3 -c "open('$COLD_DIR/badu8.txt','wb').write(b'bad_u8_tag: caf\xe9 \xff end\n')"
+U8_1=$(./bin/blitz q -i "CAFÉ" "$COLD_DIR/u8.txt")
+U8_2=$(./bin/blitz q -i "über" "$COLD_DIR/u8.txt")
+U8_3=$(./bin/blitz q -i "ПРИВЕТ" "$COLD_DIR/u8.txt")
+if echo "$U8_1" | grep -q "café" && echo "$U8_2" | grep -q "ÜBER" && echo "$U8_3" | grep -q "привет" && \
+   ./bin/blitz q "bad_u8_tag" "$COLD_DIR/badu8.txt" | python3 -c "import sys; s=sys.stdin.buffer.read().decode('utf-8'); assert '\ufffd' in s"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: UTF-8 non-ASCII case folding + invalid UTF-8 sanitization"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: UTF-8 case folding / sanitization"
+fi
+# 65. BLZ9: Late-NUL (>8KB) binary file detection
+mkdir -p "$COLD_DIR/latebin"
+python3 -c "open('$COLD_DIR/latebin/f.dat','wb').write(b'late_nul_needle\n'+b'A'*16384+b'\x00\x00BIN\n')"
+RC_LN=0
+(cd "$COLD_DIR/latebin" && /home/ubuntu/repos/blitz/bin/blitz q late_nul_needle >/dev/null 2>&1) || RC_LN=$?
+if [ "$RC_LN" -eq 1 ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: multi-point late-NUL (>8KB) binary detection"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: late-NUL binary detection (rc=$RC_LN)"
+fi
+# 66. BLZ9: Structural C++ class methods & Python multiline outlines (o)
+mkdir -p "$COLD_DIR/ast_o"
+printf 'class Worker:\n    async def process(\n        self,\n        x: int,\n    ) -> int:\n        y = x + 1\n        return y\n' > "$COLD_DIR/ast_o/m.py"
+printf 'class Vec {\npublic:\n    inline int* push_back(int v) {\n        return nullptr;\n    }\n    virtual void clear() {\n    }\n};\n' > "$COLD_DIR/ast_o/v.hpp"
+OPY=$(cd "$COLD_DIR/ast_o" && /home/ubuntu/repos/blitz/bin/blitz o m.py)
+OCPP=$(cd "$COLD_DIR/ast_o" && /home/ubuntu/repos/blitz/bin/blitz o v.hpp)
+if echo "$OPY" | grep -q "process.*2-7" && echo "$OCPP" | grep -q "push_back" && echo "$OCPP" | grep -q "clear"; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: structural Python multiline & C++ class method outlines"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: structural outlines ($OPY | $OCPP)"
+fi
+# 67. BLZ9: Persisted CSR call-graph edges in .idx (g pushGate on Eden)
+G_CSR=$(cd /home/ubuntu/repos/Eden && /home/ubuntu/repos/blitz/bin/blitz g pushGate)
+if echo "$G_CSR" | grep -q "^<= "; then
+    PASS=$((PASS + 1)); echo "  [PASS] BLZ9: persisted CSR call-graph edges in .idx (Eden g pushGate)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] BLZ9: CSR call-graph"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

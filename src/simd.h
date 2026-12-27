@@ -97,6 +97,16 @@ static inline bool simd_has_nul(const uint8_t *buf, size_t len) {
     return memchr(buf + i, 0, len - i) != NULL;
 }
 
+/* Multi-point binary file check: scans head (8KB), middle (4KB), and tail (4KB) for NUL bytes */
+static inline bool simd_is_binary(const uint8_t *buf, size_t len) {
+    if (len == 0) return false;
+    if (len <= 24576) return simd_has_nul(buf, len);
+    if (simd_has_nul(buf, 8192)) return true;
+    if (simd_has_nul(buf + (len / 2) - 2048, 4096)) return true;
+    if (simd_has_nul(buf + len - 4096, 4096)) return true;
+    return false;
+}
+
 /* =========================================================================
  * AVX2 Newline indexer: records start offset of every line at >15 GB/s
  * Returns number of lines (always >= 1 if len > 0, or 0 if len == 0).
@@ -250,10 +260,73 @@ static inline bool memcaseeq(const uint8_t *a, const uint8_t *b_lower, size_t n)
     return true;
 }
 
+/* UTF-8 case folding for ASCII + common 2-byte scripts (Latin-1 Supplement, Greek, Cyrillic) */
+static inline void utf8_fold_lower(const uint8_t *src, size_t len, uint8_t *dst) {
+    size_t i = 0;
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80) {
+            dst[i] = (b0 >= 'A' && b0 <= 'Z') ? (uint8_t)(b0 | 0x20) : b0;
+            i++;
+        } else if (i + 1 < len && (b0 == 0xC3 || b0 == 0xCE || b0 == 0xD0)) {
+            uint8_t b1 = src[i + 1];
+            if (b0 == 0xC3 && b1 >= 0x80 && b1 <= 0x9E && b1 != 0x97) {
+                dst[i] = 0xC3; dst[i + 1] = (uint8_t)(b1 + 0x20);
+            } else if (b0 == 0xCE && b1 >= 0x91 && b1 <= 0xA9 && b1 != 0xA2) {
+                if (b1 <= 0x9F) { dst[i] = 0xCE; dst[i + 1] = (uint8_t)(b1 + 0x20); }
+                else { dst[i] = 0xCF; dst[i + 1] = (uint8_t)(b1 - 0x20); }
+            } else if (b0 == 0xD0 && b1 >= 0x90 && b1 <= 0xAF) {
+                if (b1 <= 0x9F) { dst[i] = 0xD0; dst[i + 1] = (uint8_t)(b1 + 0x20); }
+                else { dst[i] = 0xD1; dst[i + 1] = (uint8_t)(b1 - 0x20); }
+            } else {
+                dst[i] = b0; dst[i + 1] = b1;
+            }
+            i += 2;
+        } else {
+            dst[i] = b0;
+            i++;
+        }
+    }
+}
+
+static inline bool utf8_memcaseeq(const uint8_t *a, const uint8_t *b_lower, size_t n) {
+    size_t i = 0;
+    while (i < n) {
+        uint8_t c0 = a[i];
+        if (c0 < 0x80) {
+            if (c0 >= 'A' && c0 <= 'Z') c0 |= 0x20;
+            if (c0 != b_lower[i]) return false;
+            i++;
+        } else if (i + 1 < n && (c0 == 0xC3 || c0 == 0xCE || c0 == 0xD0)) {
+            uint8_t tmp[2];
+            utf8_fold_lower(a + i, 2, tmp);
+            if (tmp[0] != b_lower[i] || tmp[1] != b_lower[i + 1]) return false;
+            i += 2;
+        } else {
+            if (c0 != b_lower[i]) return false;
+            i++;
+        }
+    }
+    return true;
+}
+
 static inline const uint8_t *simd_memcasemem(const uint8_t *hay, size_t hlen,
                                              const uint8_t *ndl_lower, size_t nlen) {
     if (nlen == 0) return hay;
     if (nlen > hlen) return NULL;
+
+    /* UTF-8 non-ASCII case-folding path (zero overhead on pure-ASCII needles!) */
+    bool has_non_ascii = false;
+    for (size_t k = 0; k < nlen; k++) {
+        if (ndl_lower[k] >= 0x80) { has_non_ascii = true; break; }
+    }
+    if (__builtin_expect(has_non_ascii, 0)) {
+        size_t limit = hlen - nlen + 1;
+        for (size_t i = 0; i < limit; i++) {
+            if (utf8_memcaseeq(hay + i, ndl_lower, nlen)) return hay + i;
+        }
+        return NULL;
+    }
 
     size_t rare_off = simd_pick_rare_off(ndl_lower, nlen);
     uint8_t b0 = ndl_lower[0];

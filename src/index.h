@@ -39,6 +39,8 @@ typedef struct {
     const char       *sym_names;
     uint64_t         *tombstones;
     const uint64_t   *bigrams;
+    const uint32_t   *call_offsets;
+    const uint32_t   *call_edges;
 
     /* Persistent daemon connection & root dirfd for zero-arena OS page-cache pread() */
     int sock_fd;
