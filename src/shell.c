@@ -2371,6 +2371,54 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
         }
     }
 
+    /* Handle POSIX brace command groups: `{ cmd1; cmd2; } [| ...] [> file | >> file]` */
+    if (**pp == '{' && (isspace((unsigned char)(*pp)[1]) || (*pp)[1] == ';')) {
+        const char *sp = *pp + 1;
+        int depth = 1, q = 0;
+        while (*sp && depth > 0) {
+            if (*sp == '\\' && q != '\'' && sp[1]) { sp += 2; continue; }
+            if (*sp == '\'' || *sp == '"') q = (q == *sp) ? 0 : (q ? q : *sp);
+            else if (!q) {
+                if (*sp == '{' && (isspace((unsigned char)sp[1]) || sp[1] == ';')) depth++;
+                else if (*sp == '}' && (sp == *pp + 1 || isspace((unsigned char)sp[-1]) || sp[-1] == ';')) {
+                    depth--;
+                    if (depth == 0) break;
+                }
+            }
+            sp++;
+        }
+        if (depth == 0) {
+            char *inner = strndup(*pp + 1, (size_t)(sp - (*pp + 1)));
+            *pp = sp + 1;
+            char *cap = NULL; size_t clen = 0;
+            int grp_rc = blitz_shell_eval_capture(sh, inner, &cap, &clen);
+            free(inner);
+            skip_hspaces(pp);
+            if ((*pp)[0] == '|' && (*pp)[1] != '|') {
+                (*pp)++;
+                skip_hspaces(pp);
+                grp_rc = eval_pipeline_in(sh, pp, true, cap ? cap : "", clen);
+            } else if ((*pp)[0] == '>') {
+                bool app = ((*pp)[1] == '>');
+                *pp += app ? 2 : 1;
+                skip_hspaces(pp);
+                char *outp = parse_word(sh, pp, NULL);
+                int fd = open(outp, O_WRONLY | O_CREAT | (app ? O_APPEND : O_TRUNC), 0644);
+                if (fd >= 0) {
+                    if (cap && clen > 0) write_all(fd, cap, clen);
+                    close(fd);
+                } else { grp_rc = 1; }
+                free(outp);
+            } else if (cap && clen > 0) {
+                sh_emit(1, cap, clen);
+            }
+            free(cap);
+            if (negate) grp_rc = (grp_rc == 0) ? 1 : 0;
+            sh->last_rc = grp_rc;
+            return grp_rc;
+        }
+    }
+
     ShCmd stages[32];
     int nstages = 0;
     memset(stages, 0, sizeof(stages));
@@ -2386,6 +2434,7 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
             const char *p = *pp;
             if (!*p || *p == '\n' || *p == ';' || *p == '#') break;
             if (p[0] == '&' && p[1] == '&') break;
+            if (p[0] == '&' && p[1] != '>') break;
             if (p[0] == '|' && p[1] == '|') break;
             if (p[0] == '|') break;
 
@@ -2597,6 +2646,51 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
                 }
             }
         }
+    }
+
+    /* Check for trailing background `&` operator */
+    skip_hspaces(pp);
+    bool is_bg = ((*pp)[0] == '&' && (*pp)[1] != '&');
+    if (is_bg) (*pp)++;
+
+    if (is_bg && nstages > 0) {
+        pid_t bg_pid = fork();
+        if (bg_pid == 0) {
+            /* Detach child so -C capture pipes and stdin never block parent */
+            setsid();
+            g_blitz_capture = NULL;
+            sh->compact_ext = false;
+            sh->in_compact_script = false;
+            int dn = open("/dev/null", O_RDWR);
+            if (dn >= 0) {
+                dup2(dn, 0);
+                dup2(dn, 1);
+                dup2(dn, 2);
+                if (dn > 2) close(dn);
+            }
+            ShBuf stage_in = {0};
+            bool stage_has_in = init_has_in;
+            if (init_has_in && init_in && init_len > 0) shbuf_push(&stage_in, init_in, init_len);
+            int brc = 0;
+            for (int i = 0; i < nstages; i++) {
+                bool last = (i == nstages - 1);
+                ShBuf stage_out = {0};
+                brc = exec_stage(sh, &stages[i], stage_has_in,
+                                 stage_in.data ? stage_in.data : "", stage_in.len,
+                                 !last, &stage_out);
+                shbuf_free(&stage_in);
+                stage_in = stage_out;
+                stage_has_in = !last;
+            }
+            shbuf_free(&stage_in);
+            _exit(brc);
+        }
+        /* Reap any previously finished background children without blocking */
+        while (waitpid(-1, NULL, WNOHANG) > 0) {}
+        for (int i = 0; i < nstages; i++) shcmd_free(&stages[i]);
+        for (int i = 0; i < npsubs; i++) { unlink(psub_files[i]); free(psub_files[i]); }
+        sh->last_rc = (bg_pid > 0) ? 0 : 1;
+        return sh->last_rc;
     }
 
     /* Generation-keyed memoization for pure read-only pipelines (~1 us repeat queries).
@@ -3128,10 +3222,27 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
             skip_hspaces(&p);
             if (p[0] == '&' && p[1] == '&') {
                 p += 2;
+                skip_hspaces(&p);
                 if (rc == 0) {
+                    if (sh_kw(p, "for") || sh_kw(p, "if") || sh_kw(p, "while") || sh_kw(p, "case")) {
+                        break; /* let outer loop execute the compound statement */
+                    }
                     rc = eval_pipeline(sh, &p);
                 } else {
-                    /* Skip next pipeline without executing */
+                    /* Skip next statement (compound or pipeline) without executing */
+                    if (sh_kw(p, "for")) {
+                        const char *dp = sh_find_kw(p + 3, "done", "for", "done");
+                        if (dp) { p = dp + 4; continue; }
+                    } else if (sh_kw(p, "while")) {
+                        const char *dp = sh_find_kw(p + 5, "done", "while", "done");
+                        if (dp) { p = dp + 4; continue; }
+                    } else if (sh_kw(p, "if")) {
+                        const char *fp = sh_find_kw(p + 2, "fi", "if", "fi");
+                        if (fp) { p = fp + 2; continue; }
+                    } else if (sh_kw(p, "case")) {
+                        const char *ep = sh_find_kw(p + 4, "esac", "case", "esac");
+                        if (ep) { p = ep + 4; continue; }
+                    }
                     int dummy_q = 0;
                     while (*p) {
                         if (*p == '\'' || *p == '"') {
@@ -3145,9 +3256,26 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                 }
             } else if (p[0] == '|' && p[1] == '|') {
                 p += 2;
+                skip_hspaces(&p);
                 if (rc != 0) {
+                    if (sh_kw(p, "for") || sh_kw(p, "if") || sh_kw(p, "while") || sh_kw(p, "case")) {
+                        break; /* let outer loop execute the compound statement */
+                    }
                     rc = eval_pipeline(sh, &p);
                 } else {
+                    if (sh_kw(p, "for")) {
+                        const char *dp = sh_find_kw(p + 3, "done", "for", "done");
+                        if (dp) { p = dp + 4; continue; }
+                    } else if (sh_kw(p, "while")) {
+                        const char *dp = sh_find_kw(p + 5, "done", "while", "done");
+                        if (dp) { p = dp + 4; continue; }
+                    } else if (sh_kw(p, "if")) {
+                        const char *fp = sh_find_kw(p + 2, "fi", "if", "fi");
+                        if (fp) { p = fp + 2; continue; }
+                    } else if (sh_kw(p, "case")) {
+                        const char *ep = sh_find_kw(p + 4, "esac", "case", "esac");
+                        if (ep) { p = ep + 4; continue; }
+                    }
                     int dummy_q = 0;
                     while (*p) {
                         if (*p == '\'' || *p == '"') {

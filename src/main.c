@@ -634,7 +634,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("blitz 1.7.0\n");
+        printf("blitz 1.8.0\n");
         return 0;
     }
 
@@ -642,41 +642,60 @@ int main(int argc, char **argv) {
     if (strcmp(base, "blitz-sh") == 0) {
         BlitzShell sh;
         blitz_shell_init(&sh);
-        if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0)) {
-            if (strcmp(argv[1], "-C") == 0) sh.compact_ext = true;
-            return blitz_shell_eval(&sh, argv[2]);
+        bool framed = false;
+        bool want_eval = false;
+        int ai = 1;
+        while (ai < argc && argv[ai][0] == '-') {
+            if (strcmp(argv[ai], "-c") == 0) { want_eval = true; ai++; break; }
+            else if (strcmp(argv[ai], "-C") == 0) { sh.compact_ext = true; want_eval = true; ai++; }
+            else if (strcmp(argv[ai], "-D") == 0) { sh.delta_mode = true; want_eval = true; ai++; }
+            else if (strcmp(argv[ai], "-S") == 0) { sh.safe_mode = true; want_eval = true; ai++; }
+            else if (strcmp(argv[ai], "--framed") == 0) { framed = true; ai++; }
+            else if (strcmp(argv[ai], "--delta") == 0) { sh.delta_mode = true; ai++; }
+            else if (strcmp(argv[ai], "--safe") == 0) { sh.safe_mode = true; ai++; }
+            else if (strcmp(argv[ai], "--compact") == 0) { sh.compact_ext = true; ai++; }
+            else if (strcmp(argv[ai], "--") == 0) { ai++; break; }
+            else break;
         }
-        if (argc >= 2 && argv[1][0] != '-') {
-            FILE *fp = fopen(argv[1], "rb");
-            if (!fp) { perror(argv[1]); return 127; }
+        if (want_eval && ai < argc) {
+            int rc = blitz_shell_eval(&sh, argv[ai]);
+            blitz_shell_destroy(&sh);
+            return rc;
+        }
+        if (!want_eval && ai < argc && argv[ai][0] != '-') {
+            FILE *fp = fopen(argv[ai], "rb");
+            if (!fp) { perror(argv[ai]); blitz_shell_destroy(&sh); return 127; }
             fseek(fp, 0, SEEK_END);
             long sz = ftell(fp);
             rewind(fp);
             char *buf = (char *)malloc((size_t)(sz > 0 ? sz : 0) + 1);
-            if (!buf) { fclose(fp); return 1; }
+            if (!buf) { fclose(fp); blitz_shell_destroy(&sh); return 1; }
             size_t r = sz > 0 ? fread(buf, 1, (size_t)sz, fp) : 0;
             buf[r] = '\0';
             fclose(fp);
             int rc = blitz_shell_eval(&sh, buf);
             free(buf);
+            blitz_shell_destroy(&sh);
             return rc;
         }
-        bool framed = false;
-        for (int i = 1; i < argc; i++) {
-            if (strcmp(argv[i], "--framed") == 0) framed = true;
-            else if (strcmp(argv[i], "--compact") == 0) sh.compact_ext = true;
-        }
-        return blitz_shell_run_stream(&sh, framed);
+        int rc = blitz_shell_run_stream(&sh, framed);
+        blitz_shell_destroy(&sh);
+        return rc;
     }
 
     if (argc >= 3 && (strcmp(argv[1], "-c") == 0 || strcmp(argv[1], "-C") == 0 ||
                       strcmp(argv[1], "-D") == 0 || strcmp(argv[1], "-S") == 0)) {
         BlitzShell sh;
         blitz_shell_init(&sh);
-        if (strcmp(argv[1], "-C") == 0) sh.compact_ext = true;
-        if (strcmp(argv[1], "-D") == 0) sh.delta_mode = true;
-        if (strcmp(argv[1], "-S") == 0) sh.safe_mode = true;
-        int rc = blitz_shell_eval(&sh, argv[2]);
+        int ai = 1;
+        while (ai < argc && argv[ai][0] == '-') {
+            if (strcmp(argv[ai], "-c") == 0) { ai++; break; }
+            else if (strcmp(argv[ai], "-C") == 0) { sh.compact_ext = true; ai++; }
+            else if (strcmp(argv[ai], "-D") == 0) { sh.delta_mode = true; ai++; }
+            else if (strcmp(argv[ai], "-S") == 0) { sh.safe_mode = true; ai++; }
+            else break;
+        }
+        int rc = (ai < argc) ? blitz_shell_eval(&sh, argv[ai]) : 0;
         blitz_shell_destroy(&sh);
         return rc;
     }

@@ -3095,7 +3095,74 @@ static int cmd_v(int argc, char **argv) {
                 ranges[0] = (LineRange){ ss, se };
                 nranges = 1;
             } else {
-                fprintf(stderr, "symbol not found: %s in %s\n", sym_slice, fpath);
+                /* AI-native self-healing: suggest top-5 closest symbols in this file so LLM fixes in 1 turn! */
+                char cand_names[5][64];
+                uint32_t cand_lines[5] = {0};
+                int cand_dist[5] = {99, 99, 99, 99, 99};
+                int ncands = 0;
+                size_t slen = strlen(sym_slice);
+                uint8_t slo_q[64];
+                size_t sql = slen < 63 ? slen : 63;
+                for (size_t qi = 0; qi < sql; qi++) slo_q[qi] = ascii_lower((uint8_t)sym_slice[qi]);
+                /* Scan file lines for symbol definitions (works on both indexed and unindexed files) */
+                for (uint32_t ln = 0; ln < nlines; ln++) {
+                    uint32_t ls = flines[ln], le = flines[ln + 1];
+                    while (le > ls && (fbuf[le - 1] == '\n' || fbuf[le - 1] == '\r')) le--;
+                    uint32_t p = ls;
+                    while (p < le && (fbuf[p] == ' ' || fbuf[p] == '\t')) p++;
+                    if (p >= le) continue;
+                    const char *line = (const char *)(fbuf + p);
+                    size_t ll = le - p;
+                    const char *ns = NULL; size_t nl = 0;
+                    if (ll > 4 && strncmp(line, "def ", 4) == 0) ns = line + 4;
+                    else if (ll > 6 && strncmp(line, "class ", 6) == 0) ns = line + 6;
+                    else if (ll > 10 && strncmp(line, "async def ", 10) == 0) ns = line + 10;
+                    else if (ll > 9 && strncmp(line, "function ", 9) == 0) ns = line + 9;
+                    else if (ll > 16 && strncmp(line, "export function ", 16) == 0) ns = line + 16;
+                    else if (ll > 5 && strncmp(line, "func ", 5) == 0) ns = line + 5;
+                    else if (ll > 3 && strncmp(line, "fn ", 3) == 0) ns = line + 3;
+                    else if (ll > 7 && strncmp(line, "pub fn ", 7) == 0) ns = line + 7;
+                    else if (p == ls && memchr(line, '(', ll) && !memchr(line, ';', ll)) {
+                        const char *lp = (const char *)memchr(line, '(', ll);
+                        const char *e = lp;
+                        while (e > line && (e[-1] == ' ' || e[-1] == '\t')) e--;
+                        const char *s = e;
+                        while (s > line && is_word_char((uint8_t)s[-1])) s--;
+                        if (e > s && (size_t)(e - s) >= 2) { ns = s; nl = (size_t)(e - s); }
+                    }
+                    if (ns && nl == 0) {
+                        while (ns < line + ll && (*ns == ' ' || *ns == '\t' || *ns == '*')) ns++;
+                        const char *e = ns;
+                        while (e < line + ll && is_word_char((uint8_t)*e)) e++;
+                        nl = (size_t)(e - ns);
+                    }
+                    if (!ns || nl < 2 || nl >= 63) continue;
+                    int d = fast_edit_dist(sym_slice, slen, ns, nl);
+                    if (simd_memcasemem((const uint8_t *)ns, nl, slo_q, sql)) d = 0;
+                    if (d > 6) continue;
+                    /* Insert into sorted top-5 */
+                    int pos = ncands < 5 ? ncands++ : 4;
+                    if (d < cand_dist[pos]) {
+                        while (pos > 0 && d < cand_dist[pos - 1]) {
+                            memcpy(cand_names[pos], cand_names[pos - 1], 64);
+                            cand_lines[pos] = cand_lines[pos - 1];
+                            cand_dist[pos] = cand_dist[pos - 1];
+                            pos--;
+                        }
+                        memcpy(cand_names[pos], ns, nl); cand_names[pos][nl] = '\0';
+                        cand_lines[pos] = ln + 1;
+                        cand_dist[pos] = d;
+                    }
+                }
+                fprintf(stderr, "symbol not found: %s in %s", sym_slice, fpath);
+                if (ncands > 0) {
+                    fprintf(stderr, " (did you mean:");
+                    for (int ci = 0; ci < ncands; ci++) {
+                        fprintf(stderr, "%s %s:%u", ci ? "," : "", cand_names[ci], cand_lines[ci]);
+                    }
+                    fprintf(stderr, ")");
+                }
+                fprintf(stderr, "\n");
                 free(heap_buf); free(heap_lines);
                 continue;
             }
@@ -3363,17 +3430,21 @@ static int cmd_v(int argc, char **argv) {
  * COMMAND `o`: Ultra-fast pre-indexed symbol outline
  * ========================================================================= */
 static int cmd_o(int argc, char **argv) {
-    bool names_only = false, count_only = false;
+    bool names_only = false, count_only = false, map_mode = false;
+    int map_budget = 40;
     const char *match_term = NULL;
     const char *target = NULL;
     uint8_t filter_kind = 0;
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--map") == 0) { map_mode = true; continue; }
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 't') names_only = true;
                 else if (a[j] == 'c') count_only = true;
+                else if (a[j] == 'M') map_mode = true;
+                else if (a[j] == 'B') { map_budget = atoi(a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "40")); break; }
                 else if (a[j] == 'm') { match_term = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : NULL); break; }
                 else if (a[j] == 'k') {
                     const char *kv = a[j + 1] ? &a[j + 1] : (i + 1 < argc ? argv[++i] : "");
@@ -3406,6 +3477,65 @@ static int cmd_o(int argc, char **argv) {
             snprintf(dp, sizeof(dp), "%s/", prefix);
             blitz_path_prefix_range(idx, dp, strlen(dp), &lo, &hi);
         }
+    }
+
+    /* AI-native Zero-Dependency Repo Map (`o --map [-B N] [dir]`): 1-line-per-file ranked architectural map */
+    if (map_mode) {
+        if (map_budget < 1) map_budget = 1;
+        if (map_budget > 200) map_budget = 200;
+        typedef struct { uint32_t fid; uint32_t score; uint32_t nsyms; } MapSlot;
+        uint32_t nf = hi > lo ? (hi - lo) : 0;
+        MapSlot *slots = (MapSlot *)malloc((size_t)(nf + 1) * sizeof(MapSlot));
+        uint32_t ns = 0;
+        for (uint32_t fid = lo; fid < hi; fid++) {
+            if (blitz_is_tombstoned(idx, fid)) continue;
+            uint32_t slo = idx->syms_by_file[fid], shi = idx->syms_by_file[fid + 1];
+            if (slo == shi) continue;
+            const FileEntry *fe = &idx->files[fid];
+            const char *fp = idx->paths + fe->path_off;
+            uint32_t sc = (shi - slo) * 10;
+            /* Deprioritize tests/vendor/generated unless explicitly targeted */
+            if (!prefix[0] && (strstr(fp, "test") || strstr(fp, "spec") || strstr(fp, "vendor") ||
+                               strstr(fp, "node_modules") || strstr(fp, ".min."))) {
+                sc = sc / 4 + 1;
+            }
+            slots[ns++] = (MapSlot){ fid, sc, shi - slo };
+        }
+        /* Partial selection sort for top map_budget files */
+        uint32_t emit_n = (uint32_t)map_budget < ns ? (uint32_t)map_budget : ns;
+        for (uint32_t i = 0; i < emit_n; i++) {
+            uint32_t best = i;
+            for (uint32_t j = i + 1; j < ns; j++) {
+                if (slots[j].score > slots[best].score) best = j;
+            }
+            if (best != i) { MapSlot tmp = slots[i]; slots[i] = slots[best]; slots[best] = tmp; }
+        }
+        OutBuf ob; out_init(&ob, 1);
+        out_str(&ob, "# repo-map (top "); out_u64(&ob, emit_n);
+        out_str(&ob, "/"); out_u64(&ob, ns); out_str(&ob, " symbol files)\n");
+        for (uint32_t i = 0; i < emit_n; i++) {
+            uint32_t fid = slots[i].fid;
+            const FileEntry *fe = &idx->files[fid];
+            out_bytes(&ob, idx->paths + fe->path_off, fe->path_len);
+            out_str(&ob, " ("); out_u64(&ob, slots[i].nsyms); out_str(&ob, "): ");
+            uint32_t slo = idx->syms_by_file[fid], shi = idx->syms_by_file[fid + 1];
+            uint32_t shown_s = 0;
+            for (uint32_t si = slo; si < shi && shown_s < 8; si++) {
+                const SymEntry *se = &idx->syms_file[si];
+                if (filter_kind && se->kind != filter_kind) continue;
+                if (shown_s > 0) out_str(&ob, ", ");
+                out_bytes(&ob, idx->sym_names + se->name_off, se->name_len);
+                out_char(&ob, ':'); out_u64(&ob, se->start_line);
+                shown_s++;
+            }
+            if (shi - slo > shown_s) {
+                out_str(&ob, " +"); out_u64(&ob, (shi - slo) - shown_s);
+            }
+            out_char(&ob, '\n');
+        }
+        out_flush(&ob);
+        free(slots);
+        return 0;
     }
 
     uint8_t m_lo[128];

@@ -3181,8 +3181,116 @@ int cmd_e(int argc, char **argv) {
         count++;
         if (!replace_all) break;
     }
+    /* AI-native self-healing: when exact match fails on a single-edit (-s), try a UNIQUE
+     * whitespace/indentation-normalized line-block match (eliminates #1 LLM edit failure!) */
+    bool indent_matched = false;
+    int fuzzy_hits = 0;
+    if (count == 0 && !replace_all) {
+        /* Split old_s into trimmed lines (up to 64 lines) */
+        const char *ol_s[64]; size_t ol_l[64]; size_t ol_ind[64]; int nol = 0;
+        const char *op = old_s;
+        while (*op && nol < 64) {
+            const char *nl = strchr(op, '\n');
+            const char *le = nl ? nl : op + strlen(op);
+            if (le > op && le[-1] == '\r') le--;
+            const char *ts = op;
+            while (ts < le && (*ts == ' ' || *ts == '\t')) ts++;
+            const char *te = le;
+            while (te > ts && (te[-1] == ' ' || te[-1] == '\t')) te--;
+            ol_s[nol] = ts;
+            ol_l[nol] = (size_t)(te - ts);
+            ol_ind[nol] = (size_t)(ts - op);
+            nol++;
+            if (!nl) break;
+            op = nl + 1;
+            if (*op == '\0') break;
+        }
+        bool has_nonempty = false;
+        for (int k = 0; k < nol; k++) if (ol_l[k] >= 2) { has_nonempty = true; break; }
+        if (nol > 0 && has_nonempty) {
+            /* Index lines of buf */
+            uint32_t nl_cnt = simd_count_newlines((const uint8_t *)buf, got);
+            uint32_t *ls = (uint32_t *)malloc((nl_cnt + 3) * sizeof(uint32_t));
+            if (ls) {
+                uint32_t flines_n = simd_index_lines((const uint8_t *)buf, got, ls);
+                uint32_t match_ln = 0;
+                for (uint32_t ln = 0; ln + (uint32_t)nol <= flines_n; ln++) {
+                    bool ok = true;
+                    for (int k = 0; k < nol; k++) {
+                        uint32_t s0 = ls[ln + (uint32_t)k], e0 = ls[ln + (uint32_t)k + 1];
+                        while (e0 > s0 && (buf[e0 - 1] == '\n' || buf[e0 - 1] == '\r')) e0--;
+                        while (s0 < e0 && (buf[s0] == ' ' || buf[s0] == '\t')) s0++;
+                        while (e0 > s0 && (buf[e0 - 1] == ' ' || buf[e0 - 1] == '\t')) e0--;
+                        if ((size_t)(e0 - s0) != ol_l[k] || (ol_l[k] > 0 && memcmp(buf + s0, ol_s[k], ol_l[k]) != 0)) {
+                            ok = false; break;
+                        }
+                    }
+                    if (ok) {
+                        fuzzy_hits++;
+                        match_ln = ln;
+                        if (fuzzy_hits > 1) break;
+                    }
+                }
+                if (fuzzy_hits == 1) {
+                    /* Compute target file's base leading indent on match_ln */
+                    uint32_t b_start = ls[match_ln];
+                    uint32_t b_end = ls[match_ln + (uint32_t)nol];
+                    bool had_nl = (b_end > b_start && buf[b_end - 1] == '\n');
+                    size_t file_ind = 0;
+                    while (b_start + file_ind < b_end && (buf[b_start + file_ind] == ' ' || buf[b_start + file_ind] == '\t'))
+                        file_ind++;
+                    const char *base_indent = buf + b_start;
+                    size_t old_base_ind = ol_ind[0];
+
+                    /* Build re-indented replacement from new_s */
+                    size_t rcap = nlen + (size_t)nol * (file_ind + 4) + 256;
+                    char *rep = (char *)malloc(rcap);
+                    size_t rlen = 0;
+                    const char *np = new_s;
+                    while (rep && *np) {
+                        const char *nl = strchr(np, '\n');
+                        const char *le = nl ? nl : np + strlen(np);
+                        const char *ts = np;
+                        while (ts < le && (*ts == ' ' || *ts == '\t')) ts++;
+                        size_t nind = (size_t)(ts - np);
+                        size_t extra = (nind > old_base_ind) ? (nind - old_base_ind) : 0;
+                        size_t body_l = (size_t)(le - ts);
+                        size_t need = file_ind + extra + body_l + 4;
+                        if (rlen + need > rcap) {
+                            rcap = (rlen + need) * 2;
+                            rep = (char *)realloc(rep, rcap);
+                            if (!rep) break;
+                        }
+                        if (body_l > 0) {
+                            memcpy(rep + rlen, base_indent, file_ind); rlen += file_ind;
+                            if (extra > 0) { memcpy(rep + rlen, np + old_base_ind, extra); rlen += extra; }
+                            memcpy(rep + rlen, ts, body_l); rlen += body_l;
+                        }
+                        if (nl || had_nl) rep[rlen++] = '\n';
+                        if (!nl) break;
+                        np = nl + 1;
+                    }
+                    if (rep) {
+                        size_t tail_len = got - b_end;
+                        size_t need_out = b_start + rlen + tail_len + 16;
+                        if (need_out > out_cap) { out_cap = need_out; out = (char *)realloc(out, out_cap); }
+                        memcpy(out, buf, b_start);
+                        memcpy(out + b_start, rep, rlen);
+                        o = b_start + rlen;
+                        p = b_end;
+                        first_line = match_ln + 1;
+                        count = 1;
+                        indent_matched = true;
+                        free(rep);
+                    }
+                }
+                free(ls);
+            }
+        }
+    }
+
     if (count == 0) {
-        /* Nearest-line diagnostic hint on `not found` to eliminate blind retry turns! */
+        /* Nearest-line 3-line context diagnostic hint on `not found` to eliminate blind retry turns! */
         const char *ns = old_s;
         while (*ns == ' ' || *ns == '\t' || *ns == '\r' || *ns == '\n') ns++;
         const char *ne = ns;
@@ -3190,7 +3298,7 @@ int cmd_e(int argc, char **argv) {
         size_t flen = (size_t)(ne - ns);
         if (flen > 32) flen = 32;
         uint32_t best_ln = 0;
-        size_t best_score = 0, best_off = 0, best_len = 0;
+        size_t best_score = 0;
         if (flen >= 4) {
             uint32_t ln = 1;
             size_t lp = 0;
@@ -3203,17 +3311,34 @@ int cmd_e(int argc, char **argv) {
                 } else if (flen >= 8 && ll >= 8 && memmem(buf + lp, ll, ns, flen / 2)) {
                     sc = flen / 2 + 20;
                 }
-                if (sc > best_score) { best_score = sc; best_ln = ln; best_off = lp; best_len = ll; }
+                if (sc > best_score) { best_score = sc; best_ln = ln; }
                 lp = nl ? (size_t)(nl - buf) + 1 : got;
                 ln++;
             }
         }
         OutBuf eb; out_init(&eb, 2);
-        if (best_ln > 0) {
-            size_t cp = best_len < 80 ? best_len : 80;
-            while (cp > 0 && (buf[best_off + cp - 1] == '\r' || buf[best_off + cp - 1] == '\n')) cp--;
+        if (fuzzy_hits > 1) {
+            out_str(&eb, "not found (ambiguous: multiple indent-only matches in ");
+            out_str(&eb, fpath); out_str(&eb, "; provide more context)\n");
+        } else if (best_ln > 0) {
             out_str(&eb, "not found (nearest "); out_str(&eb, fpath); out_char(&eb, ':'); out_u64(&eb, best_ln);
-            out_str(&eb, ": "); out_bytes(&eb, buf + best_off, cp); out_str(&eb, ")\n");
+            out_str(&eb, "):\n");
+            uint32_t lo_l = best_ln > 1 ? best_ln - 1 : 1;
+            uint32_t hi_l = best_ln + 1;
+            uint32_t cur = 1; size_t lp = 0;
+            while (lp < got && cur <= hi_l) {
+                const char *nl = (const char *)memchr(buf + lp, '\n', got - lp);
+                size_t ll = nl ? (size_t)(nl - (buf + lp)) : (got - lp);
+                if (cur >= lo_l) {
+                    size_t cp = ll < 100 ? ll : 100;
+                    while (cp > 0 && (buf[lp + cp - 1] == '\r' || buf[lp + cp - 1] == '\n')) cp--;
+                    out_str(&eb, cur == best_ln ? "> " : "  ");
+                    out_u64(&eb, cur); out_str(&eb, "| ");
+                    out_bytes(&eb, buf + lp, cp); out_char(&eb, '\n');
+                }
+                lp = nl ? (size_t)(nl - buf) + 1 : got;
+                cur++;
+            }
         } else {
             out_str(&eb, "not found\n");
         }
@@ -3250,7 +3375,7 @@ int cmd_e(int argc, char **argv) {
     out_u64(&ob, first_line);
     out_str(&ob, " (");
     out_u64(&ob, (uint64_t)count);
-    out_str(&ob, "x)\n");
+    out_str(&ob, indent_matched ? "x, indent-matched)\n" : "x)\n");
     out_flush(&ob);
 
     /* Compound `-t "<test_cmd>"` (+ optional `-r` transactional auto-rollback on test failure!) */

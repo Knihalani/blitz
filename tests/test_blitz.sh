@@ -783,7 +783,7 @@ printf 'alpha = 1\nbeta_target_line = 42\ngamma = 3\n' > "$COLD_DIR/hint.py"
 HINT_OUT=$(./bin/blitz e -s "beta_target_line = 99" "beta_target_line = 100" "$COLD_DIR/hint.py" 2>&1 || true)
 python3 -c "open('$COLD_DIR/big.txt','w').write('hello_world_needle_12345\n' * 360000)"
 STR_OUT=$(./bin/blitz e -a "hello_world_needle_12345" "replaced_needle_67890" "$COLD_DIR/big.txt")
-if echo "$HINT_OUT" | grep -q "nearest.*:2:" && echo "$STR_OUT" | grep -q "360000x streamed"; then
+if echo "$HINT_OUT" | grep -q "nearest.*:2)" && echo "$STR_OUT" | grep -q "360000x streamed"; then
     PASS=$((PASS + 1)); echo "  [PASS] Upgrade 2: e -a streaming bulk rewriter (360k hits) + nearest-line e -s hint"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Upgrade 2: ($HINT_OUT | $STR_OUT)"
@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.7.0|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.8.0|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1441,6 +1441,36 @@ if [ "$FS_OUT" = "FS_OK" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork chmod +x, ln -sf & rm -f"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell zero-fork fs builtins ($FS_OUT)"
+fi
+# 112. v1.8.0: Shell fixes (-C -c, { ...; } > file, cmd && for ..., background & in -C)
+SH_V18=$(timeout 3 ./bin/blitz-sh -C -c "{ echo G1; echo G2; } > '$COLD_DIR/grp.txt' && cat '$COLD_DIR/grp.txt' && true && for k in a b; do echo \"L:\$k\"; done && false && for k in x y; do echo \"BAD:\$k\"; done; sleep 2 > '$COLD_DIR/bg.log' 2>&1 & echo BG_OK")
+if echo "$SH_V18" | grep -q "G1" && echo "$SH_V18" | grep -q "L:b" && ! echo "$SH_V18" | grep -q "BAD:" && echo "$SH_V18" | grep -q "BG_OK"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell v1.8.0: -C -c, { ...; } > file, cmd && for & background &"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell v1.8.0 ($SH_V18)"
+fi
+# 113. v1.8.0: AI-native self-healing indent-tolerant `e` + 3-line miss context
+printf 'def fn():\n    if ok:\n        return 1\n    return 0\n' > "$COLD_DIR/ind.py"
+E_IND=$(./bin/blitz e -s $'if ok:\n  return 1' $'if ok:\n  return 99' "$COLD_DIR/ind.py")
+E_MISS=$(./bin/blitz e -s 'return 777' 'return 0' "$COLD_DIR/ind.py" 2>&1 || true)
+if echo "$E_IND" | grep -q "indent-matched" && grep -q "return 99" "$COLD_DIR/ind.py" && echo "$E_MISS" | grep -q "> 3|"; then
+    PASS=$((PASS + 1)); echo "  [PASS] AI-native e: unique indent-matched edit + 3-line miss context"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] AI-native e ($E_IND | $E_MISS)"
+fi
+# 114. v1.8.0: AI-native self-healing `v file:sym` did-you-mean suggestion
+V_DYM=$(./bin/blitz v src/shell.c:sh_expand_artih 2>&1 || true)
+if echo "$V_DYM" | grep -q "did you mean:.*sh_expand_arith:"; then
+    PASS=$((PASS + 1)); echo "  [PASS] AI-native v: self-healing symbol did-you-mean hint"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] AI-native v did-you-mean ($V_DYM)"
+fi
+# 115. v1.8.0: Zero-dependency AI Repo Map (`o --map -B 6`)
+RM_OUT=$(./bin/blitz o --map -B 6)
+if echo "$RM_OUT" | grep -q "^# repo-map (top 6/" && echo "$RM_OUT" | grep -q "src/shell.c"; then
+    PASS=$((PASS + 1)); echo "  [PASS] AI-native o --map: ranked zero-dep repo map"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] AI-native o --map ($RM_OUT)"
 fi
 rm -rf "$COLD_DIR"
 
