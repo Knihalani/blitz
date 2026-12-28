@@ -128,9 +128,12 @@ static bool sh_is_signal_line(const char *s, size_t n) {
 
 static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
     if (!in || in_len == 0) return;
-    uint32_t max_lines = 24;
-    size_t max_line_len = 160;
-    size_t max_bytes = 1200;
+    /* Surgical noise-first limits: collapse build/test/minified spam aggressively,
+     * but never clip normal <=100-line / <=6KB code or query inspections (clipping
+     * targeted reads forces extra agent retry turns and increases total tokens). */
+    uint32_t max_lines = 100;
+    size_t max_line_len = 280;
+    size_t max_bytes = 6000;
     const char *env_ml = getenv("BLITZ_MAX_LINES");
     if (env_ml && atoi(env_ml) >= 10) max_lines = (uint32_t)atoi(env_ml);
     const char *env_ll = getenv("BLITZ_MAX_LINE_LEN");
@@ -2527,7 +2530,10 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                     BlitzMemCapture *prev_cap = g_blitz_capture;
                     if (piped) g_blitz_capture = &cap;
                     char *cond = strndup(ip, (size_t)(then_p - ip));
+                    bool saved_ee = sh->errexit;
+                    sh->errexit = false;
                     int crc = blitz_shell_eval(sh, cond);
+                    sh->errexit = saved_ee;
                     free(cond);
                     if (crc == 0) {
                         const char *bend = else_p ? else_p : fi_p;
@@ -2571,7 +2577,12 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                 if (piped) g_blitz_capture = &cap;
                 rc = 0;
                 int iters = 0;
-                while (!sh->should_exit && iters++ < 100000 && blitz_shell_eval(sh, cond) == 0) {
+                while (!sh->should_exit && iters++ < 100000) {
+                    bool saved_ee = sh->errexit;
+                    sh->errexit = false;
+                    int wrc = blitz_shell_eval(sh, cond);
+                    sh->errexit = saved_ee;
+                    if (wrc != 0) break;
                     rc = blitz_shell_eval(sh, body);
                 }
                 free(cond);

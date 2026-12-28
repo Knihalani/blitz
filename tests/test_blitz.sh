@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.2.0|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.2.1|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1259,6 +1259,13 @@ if echo "$SH_C12" | grep -q "FAILED test_a.py::test_3" && ! echo "$SH_C12" | gre
     PASS=$((PASS + 1)); echo "  [PASS] Shell -C: script-level cap, pytest -rA/gcc collapse & auto MAKEFLAGS"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell -C v1.2.0 ($SH_C12)"
+fi
+# 92. v1.2.1: POSIX set -e must NOT abort on false if/while condition
+SH_EE=$(./bin/blitz-sh -c 'set -e; if [ ! -f /etc/hosts ]; then echo BAD; fi; echo AFTER_IF')
+if [ "$SH_EE" = "AFTER_IF" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: set -e preserves execution after false if condition"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: set -e false if ($SH_EE)"
 fi
 rm -rf "$COLD_DIR"
 
