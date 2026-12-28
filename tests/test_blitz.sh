@@ -1231,6 +1231,35 @@ if [ "$CC1" = "AAAA" ] && [ "$CC2" = "BBBB" ]; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Disk cache invalidation ($CC1 -> $CC2)"
 fi
+# 90. v1.2.0: --version, (...) subshells, <<< $'...' here-strings, unquoted vs quoted heredocs
+SH_V12=$(./bin/blitz-sh -c '
+V=$(./bin/blitz-sh --version)
+S=$(true && (false || echo SUB_OK))
+H=$(cat <<< $'\''a\nb\nc'\'' | wc -l)
+X=42
+U=$(cat <<EOF
+val=$X
+EOF
+)
+Q=$(cat <<'\''EOF'\''
+lit=$X
+EOF
+)
+echo "$V|$S|$H|$U|$Q"
+')
+if [ "$SH_V12" = "blitz 1.2.0|SUB_OK|3|val=42|lit=\$X" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
+fi
+# 91. v1.2.0: script-level -C cap + pytest -rA / gcc noise collapse + auto MAKEFLAGS=-j
+printf 'checking for cc... yes\ngcc -O2 -c a.c\nPASSED test_a.py::test_1\nPASSED test_a.py::test_2\nFAILED test_a.py::test_3\n' > "$COLD_DIR/c.log"
+SH_C12=$(./bin/blitz-sh -C "cat '$COLD_DIR/c.log' && echo \$MAKEFLAGS")
+if echo "$SH_C12" | grep -q "FAILED test_a.py::test_3" && ! echo "$SH_C12" | grep -q "PASSED test_a" && ! echo "$SH_C12" | grep -q "gcc -O2" && echo "$SH_C12" | grep -q "^-j"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell -C: script-level cap, pytest -rA/gcc collapse & auto MAKEFLAGS"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell -C v1.2.0 ($SH_C12)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""

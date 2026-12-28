@@ -633,6 +633,11 @@ int main(int argc, char **argv) {
         return blitz_dispatch(base[0], argc, argv);
     }
 
+    if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
+        printf("blitz 1.2.0\n");
+        return 0;
+    }
+
     /* Invoked as `blitz-sh` (drop-in POSIX-practical agent shell) */
     if (strcmp(base, "blitz-sh") == 0) {
         BlitzShell sh;
