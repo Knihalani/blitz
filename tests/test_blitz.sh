@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.6.0|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.7.0|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1427,6 +1427,20 @@ if [ "$JQ_OUT" = "$(printf 'file.tar.gz|/a/b/file.tar|/a/b/file|ok|ok\nhi\n3')" 
     PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork jq (.a.b / length) & \${VAR##*/} \${VAR%.*} \${VAR:=def}"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell jq / param expansion ($JQ_OUT)"
+fi
+# 110. v1.7.0: POSIX $((...)) 64-bit arithmetic expansion
+AR_OUT=$(./bin/blitz-sh -c 'X=7; Y=3; echo "$(( (X + Y) * 4 - 2 ))|$(( 1 << 8 ))|$(( X > Y ? 99 : 0 ))|$((10 / 0))"')
+if [ "$AR_OUT" = "38|256|99|0" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: POSIX \$((...)) arithmetic (+,-,*,/,<<,ternary,vars)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell arithmetic ($AR_OUT)"
+fi
+# 111. v1.7.0: Zero-fork rm -f, chmod +x, ln -sf builtins
+FS_OUT=$(./bin/blitz-sh -c "touch '$COLD_DIR/a.sh' && chmod +x '$COLD_DIR/a.sh' && ln -sf '$COLD_DIR/a.sh' '$COLD_DIR/l.sh' && test -x '$COLD_DIR/a.sh' && test -L '$COLD_DIR/l.sh' && rm -f '$COLD_DIR/a.sh' '$COLD_DIR/l.sh' '$COLD_DIR/nonexistent' && echo FS_OK")
+if [ "$FS_OUT" = "FS_OK" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork chmod +x, ln -sf & rm -f"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell zero-fork fs builtins ($FS_OUT)"
 fi
 rm -rf "$COLD_DIR"
 

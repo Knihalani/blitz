@@ -1872,6 +1872,152 @@ static bool is_valid_var_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
+/* Recursive-descent 64-bit integer POSIX $((...)) arithmetic evaluator */
+typedef struct { const char *p; } ShArith;
+static void sh_ar_ws(ShArith *a) { while (*a->p == ' ' || *a->p == '\t' || *a->p == '\n') a->p++; }
+static int64_t sh_ar_ternary(ShArith *a);
+
+static int64_t sh_ar_unary(ShArith *a) {
+    sh_ar_ws(a);
+    if (*a->p == '+') { a->p++; return sh_ar_unary(a); }
+    if (*a->p == '-') { a->p++; return -sh_ar_unary(a); }
+    if (*a->p == '!') { a->p++; return !sh_ar_unary(a); }
+    if (*a->p == '~') { a->p++; return ~sh_ar_unary(a); }
+    if (*a->p == '(') {
+        a->p++;
+        int64_t v = sh_ar_ternary(a);
+        sh_ar_ws(a);
+        if (*a->p == ')') a->p++;
+        return v;
+    }
+    if (*a->p == '$') a->p++;
+    if (is_valid_var_start(*a->p)) {
+        const char *s = a->p;
+        while (is_valid_var_char(*a->p)) a->p++;
+        char vn[128];
+        size_t vl = (size_t)(a->p - s);
+        if (vl >= sizeof(vn)) vl = sizeof(vn) - 1;
+        memcpy(vn, s, vl); vn[vl] = '\0';
+        const char *ev = getenv(vn);
+        return ev ? strtoll(ev, NULL, 0) : 0;
+    }
+    char *ep = NULL;
+    int64_t v = strtoll(a->p, &ep, 0);
+    if (ep && ep > a->p) a->p = ep;
+    return v;
+}
+static int64_t sh_ar_mul(ShArith *a) {
+    int64_t v = sh_ar_unary(a);
+    for (;;) {
+        sh_ar_ws(a);
+        char op = *a->p;
+        if (op != '*' && op != '/' && op != '%') break;
+        a->p++;
+        int64_t r = sh_ar_unary(a);
+        if (op == '*') v *= r;
+        else if (op == '/') v = (r != 0) ? (v / r) : 0;
+        else v = (r != 0) ? (v % r) : 0;
+    }
+    return v;
+}
+static int64_t sh_ar_add(ShArith *a) {
+    int64_t v = sh_ar_mul(a);
+    for (;;) {
+        sh_ar_ws(a);
+        char op = *a->p;
+        if (op != '+' && op != '-') break;
+        a->p++;
+        int64_t r = sh_ar_mul(a);
+        v = (op == '+') ? (v + r) : (v - r);
+    }
+    return v;
+}
+static int64_t sh_ar_shift(ShArith *a) {
+    int64_t v = sh_ar_add(a);
+    for (;;) {
+        sh_ar_ws(a);
+        if (a->p[0] == '<' && a->p[1] == '<') { a->p += 2; v <<= (sh_ar_add(a) & 63); }
+        else if (a->p[0] == '>' && a->p[1] == '>') { a->p += 2; v >>= (sh_ar_add(a) & 63); }
+        else break;
+    }
+    return v;
+}
+static int64_t sh_ar_rel(ShArith *a) {
+    int64_t v = sh_ar_shift(a);
+    for (;;) {
+        sh_ar_ws(a);
+        if (a->p[0] == '<' && a->p[1] == '=') { a->p += 2; v = (v <= sh_ar_shift(a)); }
+        else if (a->p[0] == '>' && a->p[1] == '=') { a->p += 2; v = (v >= sh_ar_shift(a)); }
+        else if (a->p[0] == '<' && a->p[1] != '<') { a->p++; v = (v < sh_ar_shift(a)); }
+        else if (a->p[0] == '>' && a->p[1] != '>') { a->p++; v = (v > sh_ar_shift(a)); }
+        else break;
+    }
+    return v;
+}
+static int64_t sh_ar_eq(ShArith *a) {
+    int64_t v = sh_ar_rel(a);
+    for (;;) {
+        sh_ar_ws(a);
+        if (a->p[0] == '=' && a->p[1] == '=') { a->p += 2; v = (v == sh_ar_rel(a)); }
+        else if (a->p[0] == '!' && a->p[1] == '=') { a->p += 2; v = (v != sh_ar_rel(a)); }
+        else break;
+    }
+    return v;
+}
+static int64_t sh_ar_bit(ShArith *a) {
+    int64_t v = sh_ar_eq(a);
+    for (;;) {
+        sh_ar_ws(a);
+        if (a->p[0] == '&' && a->p[1] != '&') { a->p++; v &= sh_ar_eq(a); }
+        else if (a->p[0] == '^') { a->p++; v ^= sh_ar_eq(a); }
+        else if (a->p[0] == '|' && a->p[1] != '|') { a->p++; v |= sh_ar_eq(a); }
+        else break;
+    }
+    return v;
+}
+static int64_t sh_ar_logic(ShArith *a) {
+    int64_t v = sh_ar_bit(a);
+    for (;;) {
+        sh_ar_ws(a);
+        if (a->p[0] == '&' && a->p[1] == '&') { a->p += 2; int64_t r = sh_ar_bit(a); v = (v && r); }
+        else if (a->p[0] == '|' && a->p[1] == '|') { a->p += 2; int64_t r = sh_ar_bit(a); v = (v || r); }
+        else break;
+    }
+    return v;
+}
+static int64_t sh_ar_ternary(ShArith *a) {
+    int64_t c = sh_ar_logic(a);
+    sh_ar_ws(a);
+    if (*a->p == '?') {
+        a->p++;
+        int64_t t = sh_ar_ternary(a);
+        sh_ar_ws(a);
+        if (*a->p == ':') a->p++;
+        int64_t f = sh_ar_ternary(a);
+        return c ? t : f;
+    }
+    return c;
+}
+static void sh_expand_arith(const char **pp, ShBuf *b) {
+    const char *p = *pp + 2; /* skip "((" */
+    const char *s = p;
+    int depth = 1;
+    while (*p && depth > 0) {
+        if (p[0] == '(' && p[1] == '(') { depth++; p += 2; continue; }
+        if (p[0] == ')' && p[1] == ')') { depth--; if (depth == 0) break; p += 2; continue; }
+        p++;
+    }
+    char *expr = strndup(s, (size_t)(p - s));
+    if (p[0] == ')' && p[1] == ')') p += 2;
+    *pp = p;
+    ShArith ar = { expr ? expr : "" };
+    int64_t val = sh_ar_ternary(&ar);
+    free(expr);
+    char nb[32];
+    int nl = snprintf(nb, sizeof(nb), "%lld", (long long)val);
+    if (nl > 0) shbuf_push(b, nb, (size_t)nl);
+}
+
 /* Unified POSIX ${...} parameter expansion:
  *   ${VAR}, ${#VAR}, ${VAR:-def}, ${VAR:=def}, ${VAR#pfx}, ${VAR##pfx}, ${VAR%sfx}, ${VAR%%sfx} */
 static void sh_expand_braced_var(const char **pp, ShBuf *b) {
@@ -2037,6 +2183,8 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                         int nl = snprintf(nb, sizeof(nb), "%d", (int)getpid());
                         shbuf_push(&b, nb, (size_t)nl);
                         p++;
+                    } else if (*p == '(' && p[1] == '(') {
+                        sh_expand_arith(&p, &b);
                     } else if (*p == '(') {
                         p++;
                         int depth = 1;
@@ -2102,6 +2250,8 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                 int nl = snprintf(nb, sizeof(nb), "%d", (int)getpid());
                 shbuf_push(&b, nb, (size_t)nl);
                 p++;
+            } else if (*p == '(' && p[1] == '(') {
+                sh_expand_arith(&p, &b);
             } else if (*p == '(') {
                 p++;
                 int depth = 1;

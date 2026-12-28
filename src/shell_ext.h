@@ -352,14 +352,17 @@ static bool sh_try_source_outline(const char *path, const char *buf, size_t len,
     const char *eo = getenv("BLITZ_OUTLINE");
     if (eo && eo[0] == '0') return false;
     size_t pl = strlen(path);
-    bool is_py = (pl >= 3 && strcmp(path + pl - 3, ".py") == 0);
+    bool is_py = (pl >= 3 && (strcmp(path + pl - 3, ".py") == 0 || strcmp(path + pl - 3, ".rb") == 0));
     bool is_lisp = (pl >= 4 && (strcmp(path + pl - 4, ".scm") == 0 || strcmp(path + pl - 4, ".clj") == 0)) ||
                    (pl >= 3 && strcmp(path + pl - 3, ".el") == 0);
     bool is_brace = (pl >= 2 && (strcmp(path + pl - 2, ".c") == 0 || strcmp(path + pl - 2, ".h") == 0)) ||
                     (pl >= 3 && (strcmp(path + pl - 3, ".js") == 0 || strcmp(path + pl - 3, ".ts") == 0 ||
-                                 strcmp(path + pl - 3, ".go") == 0 || strcmp(path + pl - 3, ".rs") == 0)) ||
-                    (pl >= 4 && (strcmp(path + pl - 4, ".cpp") == 0 || strcmp(path + pl - 4, ".tsx") == 0 ||
-                                 strcmp(path + pl - 4, ".jsx") == 0));
+                                 strcmp(path + pl - 3, ".go") == 0 || strcmp(path + pl - 3, ".rs") == 0 ||
+                                 strcmp(path + pl - 3, ".cc") == 0 || strcmp(path + pl - 3, ".sh") == 0)) ||
+                    (pl >= 4 && (strcmp(path + pl - 4, ".cpp") == 0 || strcmp(path + pl - 4, ".hpp") == 0 ||
+                                 strcmp(path + pl - 4, ".tsx") == 0 || strcmp(path + pl - 4, ".jsx") == 0 ||
+                                 strcmp(path + pl - 4, ".php") == 0)) ||
+                    (pl >= 5 && (strcmp(path + pl - 5, ".java") == 0 || strcmp(path + pl - 5, ".bash") == 0));
     if (!is_py && !is_lisp && !is_brace) return false;
 
     uint32_t total_lines = 0;
@@ -2527,6 +2530,56 @@ static int sh_try_posix_builtin(BlitzShell *sh, int argc, char **argv,
         if (r < 0) rc = 1;
         close(sfd);
         close(dfd);
+        if (rc == 0) sh->mut_gen++;
+        return rc;
+    }
+
+    /* 15. rm [-f] FILE... (non-recursive fast path; -r/-rf falls back to real rm + safe check) */
+    if (strcmp(name, "rm") == 0 && argc >= 2) {
+        bool force = false;
+        int fi = 1;
+        while (fi < argc && argv[fi][0] == '-' && argv[fi][1] != '\0') {
+            if (strcmp(argv[fi], "-f") == 0 || strcmp(argv[fi], "--force") == 0) { force = true; fi++; }
+            else return -1; /* -r/-i/-v -> fall back */
+        }
+        if (fi >= argc) return force ? 0 : 1;
+        int rc = 0;
+        for (int i = fi; i < argc; i++) {
+            if (unlink(argv[i]) != 0) {
+                if (!(force && errno == ENOENT)) rc = 1;
+            }
+        }
+        sh->mut_gen++;
+        return rc;
+    }
+
+    /* 16. chmod <octal|+x> FILE... */
+    if (strcmp(name, "chmod") == 0 && argc >= 3 && argv[1][0] != '-') {
+        const char *m = argv[1];
+        bool plus_x = (strcmp(m, "+x") == 0 || strcmp(m, "a+x") == 0 || strcmp(m, "u+x") == 0);
+        bool is_oct = !plus_x && m[0] >= '0' && m[0] <= '7';
+        for (const char *q = m; is_oct && *q; q++) if (*q < '0' || *q > '7') is_oct = false;
+        if (!plus_x && !is_oct) return -1;
+        mode_t oct_mode = is_oct ? (mode_t)strtol(m, NULL, 8) : 0;
+        int rc = 0;
+        for (int i = 2; i < argc; i++) {
+            mode_t target = oct_mode;
+            if (plus_x) {
+                struct stat st;
+                if (stat(argv[i], &st) != 0) { rc = 1; continue; }
+                target = (st.st_mode & 07777) | (m[0] == 'u' ? 0100 : 0111);
+            }
+            if (chmod(argv[i], target) != 0) rc = 1;
+        }
+        sh->mut_gen++;
+        return rc;
+    }
+
+    /* 17. ln -s / -sf TARGET LINK */
+    if (strcmp(name, "ln") == 0 && argc == 4 &&
+        (strcmp(argv[1], "-s") == 0 || strcmp(argv[1], "-sf") == 0 || strcmp(argv[1], "-fs") == 0)) {
+        if (argv[1][2] != '\0') unlink(argv[3]);
+        int rc = (symlink(argv[2], argv[3]) == 0) ? 0 : 1;
         if (rc == 0) sh->mut_gen++;
         return rc;
     }
