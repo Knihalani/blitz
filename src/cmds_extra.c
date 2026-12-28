@@ -589,7 +589,7 @@ int cmd_g(int argc, char **argv) {
             out_str(&ob, "# def "); out_bytes(&ob, fp, fe->path_len);
             out_char(&ob, ':'); out_u64(&ob, s_ln + 1); out_char(&ob, '-'); out_u64(&ob, e_ln + 1); out_char(&ob, '\n');
             const uint8_t *fb = blitz_file_data(idx, se->file_id);
-            const uint32_t *fl = idx->lines + fe->line_off;
+            const uint32_t *fl = blitz_file_lines(idx, se->file_id);
             for (uint32_t ln = s_ln; ln <= e_ln; ln++) {
                 uint32_t ls = fl[ln], le = fl[ln + 1];
                 while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
@@ -631,7 +631,7 @@ int cmd_g(int argc, char **argv) {
                     size_t hdr_scan = fe->size < 4096 ? fe->size : 4096;
                     if (!simd_memmem(fb, hdr_scan, (const uint8_t *)def_stem, sl)) continue;
                 }
-                const uint32_t *fl = idx->lines + fe->line_off;
+                const uint32_t *fl = blitz_file_lines(idx, ch->file_id);
                 for (uint32_t ln = ch->first_line; ln < ch->first_line + ch->num_lines; ln++) {
                     uint32_t ls = fl[ln], le = fl[ln + 1];
                     while (le > ls && (fb[le - 1] == '\n' || fb[le - 1] == '\r')) le--;
@@ -687,7 +687,7 @@ int cmd_g(int argc, char **argv) {
             const char *fpath = idx->paths + fe->path_off;
             if (strstr(fpath, target)) continue;
             const uint8_t *fbuf = blitz_file_data(idx, ch->file_id);
-            const uint32_t *flines = idx->lines + fe->line_off;
+            const uint32_t *flines = blitz_file_lines(idx, ch->file_id);
 
             for (uint32_t rl = 0; rl < ch->num_lines; rl++) {
                 uint32_t ln = ch->first_line + rl;
@@ -786,7 +786,7 @@ int cmd_g(int argc, char **argv) {
         const ChunkEntry *ch = &idx->chunks[cands[i]];
         const FileEntry *fe = &idx->files[ch->file_id];
         const uint8_t *fbuf = blitz_file_data(idx, ch->file_id);
-        const uint32_t *flines = idx->lines + fe->line_off;
+        const uint32_t *flines = blitz_file_lines(idx, ch->file_id);
         const uint8_t *cbuf = fbuf + ch->byte_off;
 
         size_t pos = 0;
@@ -829,7 +829,7 @@ int cmd_g(int argc, char **argv) {
     if (first_def && first_def->end_line >= first_def->start_line) {
         const FileEntry *fe = &idx->files[first_def->file_id];
         const uint8_t *fbuf = blitz_file_data(idx, first_def->file_id);
-        const uint32_t *flines = idx->lines + fe->line_off;
+        const uint32_t *flines = blitz_file_lines(idx, first_def->file_id);
         uint32_t s_ln = first_def->start_line > 0 ? first_def->start_line - 1 : 0;
         uint32_t e_ln = first_def->end_line < fe->num_lines ? first_def->end_line : fe->num_lines;
         uint32_t b_start = flines[s_ln];

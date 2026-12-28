@@ -8,6 +8,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <glob.h>
 #include <limits.h>
 #include <signal.h>
@@ -1156,6 +1157,11 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
         free(cap.data);
         return 0;
     }
+    /* Zero-fork git diff [--stat] [file] (native .git/index + loose blob LCS diff) */
+    if (argc >= 2 && strcmp(argv[1], "diff") == 0) {
+        int drc = sh_try_native_git_diff(argc, argv, out);
+        if (drc >= 0) return drc;
+    }
     /* Zero-fork git grep [flags] <pat> [path] -> route to blitz q */
     if (argc >= 3 && strcmp(argv[1], "grep") == 0) {
         char *qargv[32];
@@ -1342,6 +1348,28 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
         if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
         int pb_rc = sh_try_posix_builtin(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (pb_rc >= 0) return pb_rc;
+    }
+    /* User-defined shell functions (`fname() { ...; }`) */
+    for (int fi = 0; fi < sh->func_count; fi++) {
+        if (strcmp(sh->funcs[fi].name, name) == 0) {
+            if (sh->eval_depth >= 32) return 1;
+            char *saved_args[10];
+            int saved_argc = sh->pos_argc;
+            memcpy(saved_args, sh->pos_args, sizeof(saved_args));
+            sh->pos_argc = (cmd->argc - 1 > 9) ? 9 : (cmd->argc - 1);
+            for (int k = 0; k < 10; k++) sh->pos_args[k] = NULL;
+            for (int k = 1; k <= sh->pos_argc; k++) sh->pos_args[k] = strdup(cmd->argv[k]);
+            char *fbody = strdup(sh->funcs[fi].body);
+            char *fout = NULL; size_t flen = 0;
+            int frc = blitz_shell_eval_capture(sh, fbody, &fout, &flen);
+            if (fout && flen > 0) shbuf_push(out_buf, fout, flen);
+            free(fout);
+            free(fbody);
+            for (int k = 1; k <= sh->pos_argc; k++) free(sh->pos_args[k]);
+            memcpy(sh->pos_args, saved_args, sizeof(saved_args));
+            sh->pos_argc = saved_argc;
+            return frc;
+        }
     }
     if (strcmp(name, "set") == 0) {
         for (int i = 1; i < cmd->argc; i++) {
@@ -1812,6 +1840,19 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                         else if (def) shbuf_push(&b, def, strlen(def));
                         free(vname);
                         free(def_alloc);
+                    } else if (*p >= '1' && *p <= '9') {
+                        int idx = *p - '0'; p++;
+                        if (idx <= sh->pos_argc && sh->pos_args[idx])
+                            shbuf_push(&b, sh->pos_args[idx], strlen(sh->pos_args[idx]));
+                    } else if (*p == '#') {
+                        char nb[16]; int nl = snprintf(nb, sizeof(nb), "%d", sh->pos_argc);
+                        shbuf_push(&b, nb, (size_t)nl); p++;
+                    } else if (*p == '@' || *p == '*') {
+                        for (int ai = 1; ai <= sh->pos_argc; ai++) {
+                            if (ai > 1) shbuf_putc(&b, ' ');
+                            if (sh->pos_args[ai]) shbuf_push(&b, sh->pos_args[ai], strlen(sh->pos_args[ai]));
+                        }
+                        p++;
                     } else if (is_valid_var_start(*p)) {
                         const char *vs = p;
                         while (is_valid_var_char(*p)) p++;
@@ -1884,6 +1925,19 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                 else if (def_alloc) shbuf_push(&b, def_alloc, strlen(def_alloc));
                 free(vname);
                 free(def_alloc);
+            } else if (*p >= '1' && *p <= '9') {
+                int idx = *p - '0'; p++;
+                if (idx <= sh->pos_argc && sh->pos_args[idx])
+                    shbuf_push(&b, sh->pos_args[idx], strlen(sh->pos_args[idx]));
+            } else if (*p == '#') {
+                char nb[16]; int nl = snprintf(nb, sizeof(nb), "%d", sh->pos_argc);
+                shbuf_push(&b, nb, (size_t)nl); p++;
+            } else if (*p == '@' || *p == '*') {
+                for (int ai = 1; ai <= sh->pos_argc; ai++) {
+                    if (ai > 1) shbuf_putc(&b, ' ');
+                    if (sh->pos_args[ai]) shbuf_push(&b, sh->pos_args[ai], strlen(sh->pos_args[ai]));
+                }
+                p++;
             } else if (is_valid_var_start(*p)) {
                 const char *vs = p;
                 while (is_valid_var_char(*p)) p++;
@@ -2210,6 +2264,11 @@ void blitz_shell_destroy(BlitzShell *sh) {
     if (!sh) return;
     sh_py_worker_stop(sh);
     sh_node_worker_stop(sh);
+    for (int i = 0; i < sh->func_count; i++) {
+        free(sh->funcs[i].name);
+        free(sh->funcs[i].body);
+    }
+    sh->func_count = 0;
     for (int i = 0; i < SH_MEMO_SLOTS; i++) {
         free(sh->memo[i].data);
         sh->memo[i].data = NULL;
@@ -2446,6 +2505,119 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
                     }
                 }
                 free(vname);
+            }
+        }
+
+        /* Handle `case WORD in PAT) BODY ;; ... esac` */
+        if (sh_kw(p, "case")) {
+            const char *cp = p + 4;
+            while (*cp && isspace((unsigned char)*cp)) cp++;
+            bool g_ign = false;
+            char *word = parse_word(sh, &cp, &g_ign);
+            while (*cp && isspace((unsigned char)*cp)) cp++;
+            if (sh_kw(cp, "in")) {
+                cp += 2;
+                const char *esac_p = sh_find_kw(cp, "esac", "case", "esac");
+                if (esac_p) {
+                    const char *scan = cp;
+                    bool matched = false;
+                    rc = 0;
+                    while (scan < esac_p && !matched) {
+                        while (scan < esac_p && (isspace((unsigned char)*scan) || *scan == ';')) scan++;
+                        if (scan >= esac_p) break;
+                        if (*scan == '(') scan++;
+                        const char *rp = scan;
+                        int q = 0;
+                        while (rp < esac_p) {
+                            if (*rp == '\'' || *rp == '"') { q = (q == *rp) ? 0 : (q ? q : *rp); }
+                            else if (!q && *rp == ')') break;
+                            rp++;
+                        }
+                        if (rp >= esac_p) break;
+                        char *pats = strndup(scan, (size_t)(rp - scan));
+                        scan = rp + 1;
+                        const char *end_b = scan;
+                        q = 0;
+                        while (end_b < esac_p) {
+                            if (*end_b == '\'' || *end_b == '"') { q = (q == *end_b) ? 0 : (q ? q : *end_b); }
+                            else if (!q && end_b + 1 < esac_p && end_b[0] == ';' && end_b[1] == ';') break;
+                            end_b++;
+                        }
+                        char *pp = pats;
+                        while (pp && !matched) {
+                            char *bar = strchr(pp, '|');
+                            if (bar) *bar = '\0';
+                            while (*pp && isspace((unsigned char)*pp)) pp++;
+                            size_t pl = strlen(pp);
+                            while (pl > 0 && isspace((unsigned char)pp[pl - 1])) pp[--pl] = '\0';
+                            if (pl >= 2 && ((pp[0] == '"' && pp[pl - 1] == '"') || (pp[0] == '\'' && pp[pl - 1] == '\''))) {
+                                pp[pl - 1] = '\0'; pp++;
+                            }
+                            if (fnmatch(pp, word, 0) == 0) matched = true;
+                            pp = bar ? bar + 1 : NULL;
+                        }
+                        free(pats);
+                        if (matched) {
+                            char *cbody = strndup(scan, (size_t)(end_b - scan));
+                            rc = blitz_shell_eval(sh, cbody);
+                            free(cbody);
+                        }
+                        scan = (end_b + 1 < esac_p && end_b[0] == ';' && end_b[1] == ';') ? end_b + 2 : end_b;
+                    }
+                    free(word);
+                    p = esac_p + 4;
+                    sh->last_rc = rc;
+                    continue;
+                }
+            }
+            free(word);
+        }
+
+        /* Handle shell function definition: `name() { BODY; }` */
+        if (is_valid_var_start(*p)) {
+            const char *fp = p;
+            while (is_valid_var_char(*fp)) fp++;
+            const char *fn_end = fp;
+            while (*fp == ' ' || *fp == '\t') fp++;
+            if (fp[0] == '(' && fp[1] == ')') {
+                fp += 2;
+                while (*fp && isspace((unsigned char)*fp)) fp++;
+                if (*fp == '{') {
+                    fp++;
+                    const char *bstart = fp;
+                    int depth = 1, q = 0;
+                    while (*fp && depth > 0) {
+                        if (*fp == '\'' || *fp == '"') { q = (q == *fp) ? 0 : (q ? q : *fp); }
+                        else if (!q) {
+                            if (*fp == '{') depth++;
+                            else if (*fp == '}') { depth--; if (depth == 0) break; }
+                        }
+                        fp++;
+                    }
+                    if (depth == 0) {
+                        char *fname = strndup(p, (size_t)(fn_end - p));
+                        char *fbody = strndup(bstart, (size_t)(fp - bstart));
+                        int slot = -1;
+                        for (int fi = 0; fi < sh->func_count; fi++) {
+                            if (strcmp(sh->funcs[fi].name, fname) == 0) { slot = fi; break; }
+                        }
+                        if (slot >= 0) {
+                            free(sh->funcs[slot].body);
+                            sh->funcs[slot].body = fbody;
+                            free(fname);
+                        } else if (sh->func_count < SH_FUNC_MAX) {
+                            sh->funcs[sh->func_count].name = fname;
+                            sh->funcs[sh->func_count].body = fbody;
+                            sh->func_count++;
+                        } else {
+                            free(fname); free(fbody);
+                        }
+                        p = fp + 1;
+                        rc = 0;
+                        sh->last_rc = 0;
+                        continue;
+                    }
+                }
             }
         }
 

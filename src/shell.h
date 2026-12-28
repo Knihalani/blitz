@@ -8,6 +8,12 @@
 #define SH_MEMO_SLOTS  32
 #define SH_DELTA_SLOTS 64
 #define SH_SNAP_MAX    32
+#define SH_FUNC_MAX    64
+
+typedef struct {
+    char *name;
+    char *body;
+} ShFunc;
 
 typedef struct {
     uint64_t key_hash;
@@ -64,6 +70,11 @@ typedef struct {
     int         node_pid;     /* persistent warm node worker pid (0 if not started) */
     int         node_in_fd;   /* pipe to node worker stdin (-1 if closed) */
     int         node_out_fd;  /* pipe from node worker stdout (-1 if closed) */
+
+    ShFunc      funcs[SH_FUNC_MAX];
+    int         func_count;
+    char       *pos_args[10]; /* $1..$9 for active shell function */
+    int         pos_argc;
 } BlitzShell;
 
 void blitz_shell_init(BlitzShell *sh);

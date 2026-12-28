@@ -1,6 +1,8 @@
 #ifndef BLITZ_SHELL_EXT_H
 #define BLITZ_SHELL_EXT_H
 
+#include "git_native.h"
+
 /* Included by src/shell.c after ShBuf, ShCmd, sh_read_file, write_all, blitz_shell_eval */
 
 /* =========================================================================
@@ -1385,7 +1387,21 @@ static uint64_t sh_tree_fingerprint(const char *dir, int depth) {
         struct stat st;
         if (lstat(path, &st) != 0) continue;
         h ^= blitz_hash64(ent->d_name, strlen(ent->d_name));
-        h ^= ((uint64_t)st.st_mtime << 16) ^ (uint64_t)st.st_size;
+        h ^= ((uint64_t)BLITZ_ST_MTIME_SEC(st) << 32) ^ (uint64_t)BLITZ_ST_MTIME_NSEC(st);
+        h ^= ((uint64_t)st.st_size << 13) ^ (uint64_t)st.st_ino;
+        if (S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= 8192 && count < 32) {
+            int ffd = open(path, O_RDONLY);
+            if (ffd >= 0) {
+                char sb[128];
+                ssize_t nr = read(ffd, sb, sizeof(sb));
+                if (nr > 0) h ^= blitz_hash64(sb, (size_t)nr);
+                if (st.st_size > 128) {
+                    ssize_t tr = pread(ffd, sb, 64, st.st_size - 64);
+                    if (tr > 0) h ^= blitz_hash64(sb, (size_t)tr) * 0x9e3779b97f4a7c15ULL;
+                }
+                close(ffd);
+            }
+        }
         h *= 0x100000001b3ULL;
         count++;
         if (depth > 0 && S_ISDIR(st.st_mode)) {
@@ -1612,54 +1628,68 @@ static int sh_try_posix_builtin(BlitzShell *sh, int argc, char **argv,
                                 ShBuf *out) {
     const char *name = argv[0];
 
-    /* 1. test / [ ... ] — zero-fork conditionals in if/while loops! */
+    /* 1. test / [ ... ] — zero-fork conditionals with !, -a (AND), -o (OR)! */
     if (strcmp(name, "test") == 0 || strcmp(name, "[") == 0) {
         int end = argc;
         if (name[0] == '[') {
             if (argc < 2 || strcmp(argv[argc - 1], "]") != 0) return 2;
             end = argc - 1;
         }
+        if (end <= 1) return 1;
         int i = 1;
-        bool neg = false;
-        while (i < end && strcmp(argv[i], "!") == 0) { neg = !neg; i++; }
-        int rem = end - i;
-        bool res = false;
-        if (rem == 0) {
-            res = false;
-        } else if (rem == 1) {
-            res = (argv[i][0] != '\0');
-        } else if (rem == 2 && argv[i][0] == '-' && argv[i][2] == '\0') {
-            const char *a = argv[i + 1];
-            struct stat st;
-            switch (argv[i][1]) {
-                case 'z': res = (a[0] == '\0'); break;
-                case 'n': res = (a[0] != '\0'); break;
-                case 'e': res = (stat(a, &st) == 0); break;
-                case 'f': res = (stat(a, &st) == 0 && S_ISREG(st.st_mode)); break;
-                case 'd': res = (stat(a, &st) == 0 && S_ISDIR(st.st_mode)); break;
-                case 'L': case 'h': res = (lstat(a, &st) == 0 && S_ISLNK(st.st_mode)); break;
-                case 's': res = (stat(a, &st) == 0 && st.st_size > 0); break;
-                case 'r': res = (access(a, R_OK) == 0); break;
-                case 'w': res = (access(a, W_OK) == 0); break;
-                case 'x': res = (access(a, X_OK) == 0); break;
-                default: return -1;
+        bool or_res = false;
+        while (i < end) {
+            bool and_res = true;
+            while (i < end && strcmp(argv[i], "-o") != 0) {
+                if (strcmp(argv[i], "-a") == 0) { i++; continue; }
+                bool neg = false;
+                while (i < end && strcmp(argv[i], "!") == 0) { neg = !neg; i++; }
+                int j = i;
+                while (j < end && strcmp(argv[j], "-a") != 0 && strcmp(argv[j], "-o") != 0) j++;
+                int rem = j - i;
+                bool res = false;
+                if (rem == 0) {
+                    res = false;
+                } else if (rem == 1) {
+                    res = (argv[i][0] != '\0');
+                } else if (rem == 2 && argv[i][0] == '-' && argv[i][2] == '\0') {
+                    const char *a = argv[i + 1];
+                    struct stat st;
+                    switch (argv[i][1]) {
+                        case 'z': res = (a[0] == '\0'); break;
+                        case 'n': res = (a[0] != '\0'); break;
+                        case 'e': res = (stat(a, &st) == 0); break;
+                        case 'f': res = (stat(a, &st) == 0 && S_ISREG(st.st_mode)); break;
+                        case 'd': res = (stat(a, &st) == 0 && S_ISDIR(st.st_mode)); break;
+                        case 'L': case 'h': res = (lstat(a, &st) == 0 && S_ISLNK(st.st_mode)); break;
+                        case 's': res = (stat(a, &st) == 0 && st.st_size > 0); break;
+                        case 'r': res = (access(a, R_OK) == 0); break;
+                        case 'w': res = (access(a, W_OK) == 0); break;
+                        case 'x': res = (access(a, X_OK) == 0); break;
+                        default: return -1;
+                    }
+                } else if (rem == 3) {
+                    const char *lhs = argv[i], *op = argv[i + 1], *rhs = argv[i + 2];
+                    if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) res = (strcmp(lhs, rhs) == 0);
+                    else if (strcmp(op, "!=") == 0) res = (strcmp(lhs, rhs) != 0);
+                    else if (strcmp(op, "-eq") == 0) res = (strtoll(lhs, NULL, 10) == strtoll(rhs, NULL, 10));
+                    else if (strcmp(op, "-ne") == 0) res = (strtoll(lhs, NULL, 10) != strtoll(rhs, NULL, 10));
+                    else if (strcmp(op, "-lt") == 0) res = (strtoll(lhs, NULL, 10) <  strtoll(rhs, NULL, 10));
+                    else if (strcmp(op, "-le") == 0) res = (strtoll(lhs, NULL, 10) <= strtoll(rhs, NULL, 10));
+                    else if (strcmp(op, "-gt") == 0) res = (strtoll(lhs, NULL, 10) >  strtoll(rhs, NULL, 10));
+                    else if (strcmp(op, "-ge") == 0) res = (strtoll(lhs, NULL, 10) >= strtoll(rhs, NULL, 10));
+                    else return -1;
+                } else {
+                    return -1;
+                }
+                if (neg) res = !res;
+                and_res = and_res && res;
+                i = j;
             }
-        } else if (rem == 3) {
-            const char *lhs = argv[i], *op = argv[i + 1], *rhs = argv[i + 2];
-            if (strcmp(op, "=") == 0 || strcmp(op, "==") == 0) res = (strcmp(lhs, rhs) == 0);
-            else if (strcmp(op, "!=") == 0) res = (strcmp(lhs, rhs) != 0);
-            else if (strcmp(op, "-eq") == 0) res = (strtoll(lhs, NULL, 10) == strtoll(rhs, NULL, 10));
-            else if (strcmp(op, "-ne") == 0) res = (strtoll(lhs, NULL, 10) != strtoll(rhs, NULL, 10));
-            else if (strcmp(op, "-lt") == 0) res = (strtoll(lhs, NULL, 10) <  strtoll(rhs, NULL, 10));
-            else if (strcmp(op, "-le") == 0) res = (strtoll(lhs, NULL, 10) <= strtoll(rhs, NULL, 10));
-            else if (strcmp(op, "-gt") == 0) res = (strtoll(lhs, NULL, 10) >  strtoll(rhs, NULL, 10));
-            else if (strcmp(op, "-ge") == 0) res = (strtoll(lhs, NULL, 10) >= strtoll(rhs, NULL, 10));
-            else return -1;
-        } else {
-            return -1; /* complex -a/-o expression -> fall back to /usr/bin/[ */
+            or_res = or_res || and_res;
+            if (i < end && strcmp(argv[i], "-o") == 0) i++;
         }
-        if (neg) res = !res;
-        return res ? 0 : 1;
+        return or_res ? 0 : 1;
     }
 
     /* 2. dirname */
@@ -1969,6 +1999,225 @@ static int sh_try_posix_builtin(BlitzShell *sh, int argc, char **argv,
     }
 
     return -1;
+}
+
+/* =========================================================================
+ * Zero-Fork Native `git diff [--stat] [file]` from .git/index + loose blobs
+ * Falls back to external git (-1) on packed blobs, binary files, or extra flags.
+ * ========================================================================= */
+static bool sh_git_read_loose_blob(const uint8_t sha[20], char **out_buf, size_t *out_len) {
+    static const char HEX[] = "0123456789abcdef";
+    char path[128];
+    memcpy(path, ".git/objects/", 13);
+    path[13] = HEX[sha[0] >> 4];
+    path[14] = HEX[sha[0] & 0xF];
+    path[15] = '/';
+    for (int i = 1; i < 20; i++) {
+        path[16 + (i - 1) * 2]     = HEX[sha[i] >> 4];
+        path[16 + (i - 1) * 2 + 1] = HEX[sha[i] & 0xF];
+    }
+    path[54] = '\0';
+    ShBuf z = {0};
+    if (!sh_read_file(path, &z) || z.len < 6) { shbuf_free(&z); return false; }
+    size_t cap = z.len * 6 + 4096;
+    if (cap > 512 * 1024) cap = 512 * 1024;
+    uint8_t *raw = (uint8_t *)malloc(cap + 1);
+    if (!raw) { shbuf_free(&z); return false; }
+    size_t got = blitz_zlib_inflate((const uint8_t *)z.data, z.len, raw, cap, NULL);
+    shbuf_free(&z);
+    if (got == 0 || got >= cap || memcmp(raw, "blob ", 5) != 0) { free(raw); return false; }
+    uint8_t *nul = (uint8_t *)memchr(raw, 0, got);
+    if (!nul) { free(raw); return false; }
+    size_t hdr_len = (size_t)(nul - raw + 1);
+    size_t blen = got - hdr_len;
+    if (memchr(raw + hdr_len, 0, blen) != NULL) { free(raw); return false; } /* binary */
+    memmove(raw, raw + hdr_len, blen);
+    raw[blen] = '\0';
+    *out_buf = (char *)raw;
+    *out_len = blen;
+    return true;
+}
+
+typedef struct { const char *p; size_t n; uint64_t h; } ShDiffLine;
+
+static size_t sh_split_diff_lines(const char *s, size_t len, ShDiffLine **out) {
+    size_t cap = 64, n = 0;
+    ShDiffLine *arr = (ShDiffLine *)malloc(cap * sizeof(ShDiffLine));
+    size_t pos = 0;
+    while (pos < len) {
+        const char *nl = (const char *)memchr(s + pos, '\n', len - pos);
+        size_t end = nl ? (size_t)(nl - s) : len;
+        if (n == cap) { cap *= 2; arr = (ShDiffLine *)realloc(arr, cap * sizeof(ShDiffLine)); }
+        size_t ln = end - pos;
+        arr[n++] = (ShDiffLine){ s + pos, ln, blitz_hash64(s + pos, ln) };
+        pos = nl ? end + 1 : len;
+    }
+    *out = arr;
+    return n;
+}
+
+static int sh_try_native_git_diff(int argc, char **argv, ShBuf *out) {
+    bool stat_only = false;
+    const char *filter_path = NULL;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "--stat") == 0) stat_only = true;
+        else if (argv[i][0] == '-') return -1; /* unsupported flag -> real git */
+        else if (!filter_path) filter_path = argv[i];
+        else return -1;
+    }
+    ShBuf idx = {0};
+    if (!sh_read_file(".git/index", &idx) || idx.len < 12) { shbuf_free(&idx); return -1; }
+    const uint8_t *b = (const uint8_t *)idx.data;
+    if (memcmp(b, "DIRC", 4) != 0) { shbuf_free(&idx); return -1; }
+    uint32_t ver = git_be32(b + 4);
+    if (ver != 2 && ver != 3) { shbuf_free(&idx); return -1; }
+    uint32_t nent = git_be32(b + 8);
+    size_t off = 12;
+
+    ShBuf tmp_out = {0};
+    int files_changed = 0;
+    size_t tot_ins = 0, tot_del = 0;
+
+    for (uint32_t e = 0; e < nent && off + 62 <= idx.len; e++) {
+        uint32_t mtime_s = git_be32(b + off + 8);
+        uint32_t fsize   = git_be32(b + off + 36);
+        const uint8_t *sha = b + off + 40;
+        uint16_t flags   = (uint16_t)((b[off + 60] << 8) | b[off + 61]);
+        size_t name_off  = off + 62;
+        if (ver == 3 && (flags & 0x4000)) name_off += 2;
+        if (name_off >= idx.len) break;
+        const char *name = (const char *)(b + name_off);
+        size_t nlen = strnlen(name, idx.len - name_off);
+        size_t entry_len = (name_off - off) + nlen + 1;
+        entry_len = (entry_len + 7) & ~(size_t)7;
+        off += entry_len;
+        if ((flags >> 12) & 3) continue; /* merge conflict stage */
+        if (filter_path && strcmp(name, filter_path) != 0) continue;
+
+        struct stat st;
+        if (lstat(name, &st) != 0) {
+            /* Deleted tracked file -> fall back to git for exact deleted diff */
+            shbuf_free(&tmp_out); shbuf_free(&idx); return -1;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if ((uint32_t)st.st_size == fsize && (uint32_t)BLITZ_ST_MTIME_SEC(st) == mtime_s) continue;
+
+        /* Potential modification: load worktree + loose index blob */
+        if (st.st_size > 262144) { shbuf_free(&tmp_out); shbuf_free(&idx); return -1; }
+        ShBuf cur = {0};
+        if (!sh_read_file(name, &cur)) { shbuf_free(&tmp_out); shbuf_free(&idx); return -1; }
+        if (memchr(cur.data, 0, cur.len) != NULL) { shbuf_free(&cur); shbuf_free(&tmp_out); shbuf_free(&idx); return -1; }
+        char *old_data = NULL; size_t old_len = 0;
+        if (!sh_git_read_loose_blob(sha, &old_data, &old_len)) {
+            shbuf_free(&cur); shbuf_free(&tmp_out); shbuf_free(&idx); return -1;
+        }
+        if (old_len == cur.len && (old_len == 0 || memcmp(old_data, cur.data, old_len) == 0)) {
+            free(old_data); shbuf_free(&cur); continue; /* stat-dirty but identical content */
+        }
+
+        ShDiffLine *la = NULL, *lb = NULL;
+        size_t na = sh_split_diff_lines(old_data, old_len, &la);
+        size_t nb = sh_split_diff_lines(cur.data, cur.len, &lb);
+        size_t pre = 0;
+        while (pre < na && pre < nb && la[pre].h == lb[pre].h &&
+               la[pre].n == lb[pre].n && memcmp(la[pre].p, lb[pre].p, la[pre].n) == 0) pre++;
+        size_t suf = 0;
+        while (suf < na - pre && suf < nb - pre &&
+               la[na - 1 - suf].h == lb[nb - 1 - suf].h &&
+               la[na - 1 - suf].n == lb[nb - 1 - suf].n &&
+               memcmp(la[na - 1 - suf].p, lb[nb - 1 - suf].p, la[na - 1 - suf].n) == 0) suf++;
+        size_t ma = na - pre - suf;
+        size_t mb = nb - pre - suf;
+        if (ma > 400 || mb > 400) {
+            free(la); free(lb); free(old_data); shbuf_free(&cur);
+            shbuf_free(&tmp_out); shbuf_free(&idx); return -1;
+        }
+
+        /* Simple LCS DP over middle window [pre .. na-suf) x [pre .. nb-suf) */
+        uint16_t *dp = (uint16_t *)calloc((ma + 1) * (mb + 1), sizeof(uint16_t));
+        for (size_t i = ma; i-- > 0; ) {
+            for (size_t j = mb; j-- > 0; ) {
+                if (la[pre + i].h == lb[pre + j].h && la[pre + i].n == lb[pre + j].n &&
+                    memcmp(la[pre + i].p, lb[pre + j].p, la[pre + i].n) == 0) {
+                    dp[i * (mb + 1) + j] = (uint16_t)(1 + dp[(i + 1) * (mb + 1) + (j + 1)]);
+                } else {
+                    uint16_t d1 = dp[(i + 1) * (mb + 1) + j];
+                    uint16_t d2 = dp[i * (mb + 1) + (j + 1)];
+                    dp[i * (mb + 1) + j] = d1 >= d2 ? d1 : d2;
+                }
+            }
+        }
+        size_t lcs = dp[0];
+        size_t f_del = ma - lcs, f_ins = mb - lcs;
+        files_changed++;
+        tot_del += f_del;
+        tot_ins += f_ins;
+
+        if (stat_only) {
+            char line[PATH_MAX + 64];
+            size_t tot = f_ins + f_del;
+            int n = snprintf(line, sizeof(line), " %s | %zu ", name, tot);
+            if (n > 0) shbuf_push(&tmp_out, line, (size_t)n);
+            size_t p_bars = f_ins > 40 ? 40 : f_ins;
+            size_t m_bars = f_del > 40 ? 40 : f_del;
+            for (size_t k = 0; k < p_bars; k++) shbuf_putc(&tmp_out, '+');
+            for (size_t k = 0; k < m_bars; k++) shbuf_putc(&tmp_out, '-');
+            shbuf_putc(&tmp_out, '\n');
+        } else {
+            char hdr[PATH_MAX * 2 + 64];
+            int hn = snprintf(hdr, sizeof(hdr), "diff --git a/%s b/%s\n--- a/%s\n+++ b/%s\n", name, name, name, name);
+            if (hn > 0) shbuf_push(&tmp_out, hdr, (size_t)hn);
+            size_t ctx_pre = pre > 3 ? 3 : pre;
+            size_t ctx_suf = suf > 3 ? 3 : suf;
+            size_t h_a0 = pre - ctx_pre + 1;
+            size_t h_ac = ctx_pre + ma + ctx_suf;
+            size_t h_b0 = pre - ctx_pre + 1;
+            size_t h_bc = ctx_pre + mb + ctx_suf;
+            int ln = snprintf(hdr, sizeof(hdr), "@@ -%zu,%zu +%zu,%zu @@\n", h_a0, h_ac, h_b0, h_bc);
+            if (ln > 0) shbuf_push(&tmp_out, hdr, (size_t)ln);
+            for (size_t k = pre - ctx_pre; k < pre; k++) {
+                shbuf_putc(&tmp_out, ' '); shbuf_push(&tmp_out, la[k].p, la[k].n); shbuf_putc(&tmp_out, '\n');
+            }
+            size_t i = 0, j = 0;
+            while (i < ma || j < mb) {
+                if (i < ma && j < mb && la[pre + i].h == lb[pre + j].h &&
+                    la[pre + i].n == lb[pre + j].n &&
+                    memcmp(la[pre + i].p, lb[pre + j].p, la[pre + i].n) == 0) {
+                    shbuf_putc(&tmp_out, ' '); shbuf_push(&tmp_out, la[pre + i].p, la[pre + i].n); shbuf_putc(&tmp_out, '\n');
+                    i++; j++;
+                } else if (i < ma && (j == mb || dp[(i + 1) * (mb + 1) + j] >= dp[i * (mb + 1) + (j + 1)])) {
+                    shbuf_putc(&tmp_out, '-'); shbuf_push(&tmp_out, la[pre + i].p, la[pre + i].n); shbuf_putc(&tmp_out, '\n');
+                    i++;
+                } else {
+                    shbuf_putc(&tmp_out, '+'); shbuf_push(&tmp_out, lb[pre + j].p, lb[pre + j].n); shbuf_putc(&tmp_out, '\n');
+                    j++;
+                }
+            }
+            for (size_t k = na - suf; k < na - suf + ctx_suf; k++) {
+                shbuf_putc(&tmp_out, ' '); shbuf_push(&tmp_out, la[k].p, la[k].n); shbuf_putc(&tmp_out, '\n');
+            }
+        }
+        free(dp); free(la); free(lb); free(old_data); shbuf_free(&cur);
+    }
+
+    if (stat_only && files_changed > 0) {
+        char sum[128];
+        int sn = snprintf(sum, sizeof(sum), " %d file%s changed", files_changed, files_changed == 1 ? "" : "s");
+        if (sn > 0) shbuf_push(&tmp_out, sum, (size_t)sn);
+        if (tot_ins > 0) {
+            sn = snprintf(sum, sizeof(sum), ", %zu insertion%s(+)", tot_ins, tot_ins == 1 ? "" : "s");
+            if (sn > 0) shbuf_push(&tmp_out, sum, (size_t)sn);
+        }
+        if (tot_del > 0) {
+            sn = snprintf(sum, sizeof(sum), ", %zu deletion%s(-)", tot_del, tot_del == 1 ? "" : "s");
+            if (sn > 0) shbuf_push(&tmp_out, sum, (size_t)sn);
+        }
+        shbuf_putc(&tmp_out, '\n');
+    }
+    if (tmp_out.len > 0) shbuf_push(out, tmp_out.data, tmp_out.len);
+    shbuf_free(&tmp_out);
+    shbuf_free(&idx);
+    return 0;
 }
 
 #endif /* BLITZ_SHELL_EXT_H */

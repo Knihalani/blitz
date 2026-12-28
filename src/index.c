@@ -1118,6 +1118,22 @@ bool blitz_build_index(const char *root, bool quiet) {
     hdr.ident_mask = ident_mask;
     hdr.ident_count = distinct_idents;
     hdr.num_call_edges = num_call_edges;
+    hdr.reserved = BLITZ_HDR_LINES_COMP;
+
+    /* Compute compressed 1-byte line-length stream + 64-line checkpoints size */
+    size_t lines_comp_bytes = 0;
+    for (uint32_t fid = 0; fid < num_files; fid++) {
+        BuildFile *bf = &fv.items[fid];
+        uint32_t nl = bf->num_lines;
+        if (nl == 0) { lines_comp_bytes += 4; continue; }
+        uint32_t n_ckpts = (nl + 63u) >> 6;
+        size_t slen = 0;
+        for (uint32_t i = 0; i < nl; i++) {
+            uint32_t d = bf->line_starts[i + 1] - bf->line_starts[i];
+            slen += (d < 255u) ? 1u : 5u;
+        }
+        lines_comp_bytes += (((size_t)n_ckpts * 8u + slen + 3u) & ~(size_t)3u);
+    }
 
     size_t off = align_up(sizeof(BlitzHeader), 64);
     hdr.off_root = off;          off = align_up(off + root_len + 1, 64);
@@ -1125,7 +1141,7 @@ bool blitz_build_index(const char *root, bool quiet) {
     hdr.off_chunks = off;        off = align_up(off + (size_t)num_chunks * sizeof(ChunkEntry), 64);
     hdr.off_paths = off;         off = align_up(off + paths_bytes + 1, 64);
     hdr.off_arena = off;         /* BLZ8 Zero-Arena: off_lines == off_arena! */
-    hdr.off_lines = off;         off = align_up(off + (size_t)(total_lines + 1) * sizeof(uint32_t), 64);
+    hdr.off_lines = off;         off = align_up(off + lines_comp_bytes + 16, 64);
     hdr.off_tri_table = off;     off = align_up(off + (size_t)tri_cap * sizeof(TriSlot), 64);
     hdr.off_postings = off;      off = align_up(off + post_len + 16, 64);
     hdr.off_bitsets = off;       off = align_up(off + bs_len + 64, 64);
@@ -1169,11 +1185,11 @@ bool blitz_build_index(const char *root, bool quiet) {
 
     FileEntry *fe_out = (FileEntry *)(out + hdr.off_files);
     char *paths_out = (char *)(out + hdr.off_paths);
-    uint32_t *lines_out = (uint32_t *)(out + hdr.off_lines);
+    uint8_t *lines_out = (uint8_t *)(out + hdr.off_lines);
     uint64_t *bigrams_out = (uint64_t *)(out + hdr.off_bigrams);
 
     size_t p_off = 0;
-    uint32_t l_off = 0;
+    size_t l_off = 0;
     for (uint32_t fid = 0; fid < num_files; fid++) {
         BuildFile *bf = &fv.items[fid];
         fe_out[fid].path_off = (uint32_t)p_off;
@@ -1182,7 +1198,7 @@ bool blitz_build_index(const char *root, bool quiet) {
         fe_out[fid].flags = 0;
         fe_out[fid].arena_off = 0;
         fe_out[fid].size = bf->size;
-        fe_out[fid].line_off = l_off;
+        fe_out[fid].line_off = (uint32_t)l_off;
         fe_out[fid].num_lines = bf->num_lines;
         fe_out[fid].mtime_sec = bf->mtime_sec;
         fe_out[fid].mtime_nsec = bf->mtime_nsec;
@@ -1192,8 +1208,34 @@ bool blitz_build_index(const char *root, bool quiet) {
         memcpy(paths_out + p_off, bf->rel_path, bf->path_len + 1);
         p_off += bf->path_len + 1;
 
-        memcpy(lines_out + l_off, bf->line_starts, (size_t)(bf->num_lines + 1) * sizeof(uint32_t));
-        l_off += bf->num_lines + 1;
+        uint32_t nl = bf->num_lines;
+        if (nl == 0) {
+            memset(lines_out + l_off, 0, 4);
+            l_off += 4;
+        } else {
+            uint32_t n_ckpts = (nl + 63u) >> 6;
+            uint32_t *ckpt_byte = (uint32_t *)(lines_out + l_off);
+            uint32_t *ckpt_str  = ckpt_byte + n_ckpts;
+            uint8_t  *stream    = (uint8_t *)(ckpt_str + n_ckpts);
+            uint32_t spos = 0;
+            for (uint32_t i = 0; i < nl; i++) {
+                if ((i & 63u) == 0) {
+                    uint32_t k = i >> 6;
+                    ckpt_byte[k] = bf->line_starts[i];
+                    ckpt_str[k]  = spos;
+                }
+                uint32_t d = bf->line_starts[i + 1] - bf->line_starts[i];
+                if (d < 255u) {
+                    stream[spos++] = (uint8_t)d;
+                } else {
+                    stream[spos++] = 255u;
+                    memcpy(stream + spos, &d, 4);
+                    spos += 4;
+                }
+            }
+            size_t fbytes = (((size_t)n_ckpts * 8u + spos + 3u) & ~(size_t)3u);
+            l_off += fbytes;
+        }
 
         /* Scatter file's bigram bits into [bucket * bigram_words + (fid>>6)] */
         uint32_t widx = fid >> 6;

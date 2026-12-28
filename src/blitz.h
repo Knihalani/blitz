@@ -118,7 +118,8 @@ typedef struct __attribute__((aligned(64))) {
     uint32_t bigram_words;    /* uint64_t words per bigram bucket */
     uint32_t ident_mask;      /* power-of-2 - 1 for exact identifier hash table */
     uint32_t ident_count;     /* distinct identifiers */
-    uint32_t reserved;
+    uint32_t reserved;        /* header flags (BLITZ_HDR_LINES_COMP = 1) */
+#define BLITZ_HDR_LINES_COMP 1u
     uint64_t off_ident_table; /* IdentSlot[ident_mask + 1] */
     uint64_t off_ident_posts; /* delta-varint chunk ID postings for identifiers */
     uint64_t off_call_offsets;/* uint32_t[num_syms + 1] CSR caller offsets */

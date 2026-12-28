@@ -245,6 +245,79 @@ static inline const uint8_t *blitz_file_data(const BlitzIndex *idx, uint32_t fid
     return s->buf;
 }
 
+/* 1-byte line-length stream + 64-line checkpoints decoder (BLITZ_HDR_LINES_COMP):
+ * - O(1) random line offset via 64-line checkpoints (`blitz_line_start`)
+ * - Thread-local 16-slot LRU full-file decoder (`blitz_file_lines`)
+ * - 100% backwards-compatible with uncompressed uint32_t line tables */
+static inline uint32_t blitz_line_start(const BlitzIndex *idx, uint32_t fid, uint32_t line0) {
+    const FileEntry *fe = &idx->files[fid];
+    if (!(idx->hdr->reserved & BLITZ_HDR_LINES_COMP)) {
+        return idx->lines[fe->line_off + line0];
+    }
+    if (line0 == 0 || fe->num_lines == 0) return 0;
+    if (line0 > fe->num_lines) line0 = fe->num_lines;
+    const uint8_t *base = (const uint8_t *)idx->lines + fe->line_off;
+    uint32_t n_ckpts = (fe->num_lines + 63u) >> 6;
+    const uint32_t *ckpt_byte = (const uint32_t *)base;
+    const uint32_t *ckpt_str  = ckpt_byte + n_ckpts;
+    const uint8_t  *stream    = (const uint8_t *)(ckpt_str + n_ckpts);
+    uint32_t k = (line0 - 1u) >> 6;
+    if (k >= n_ckpts) k = n_ckpts - 1u;
+    uint32_t cur = ckpt_byte[k];
+    const uint8_t *p = stream + ckpt_str[k];
+    uint32_t rem = line0 - (k << 6);
+    for (uint32_t i = 0; i < rem; i++) {
+        uint8_t b = *p++;
+        if (__builtin_expect(b < 255, 1)) cur += b;
+        else { uint32_t d; memcpy(&d, p, 4); p += 4; cur += d; }
+    }
+    return cur;
+}
+
+static inline const uint32_t *blitz_file_lines(const BlitzIndex *idx, uint32_t fid) {
+    const FileEntry *fe = &idx->files[fid];
+    if (!(idx->hdr->reserved & BLITZ_HDR_LINES_COMP)) {
+        return idx->lines + fe->line_off;
+    }
+    static const uint32_t empty_lines[2] = {0, 0};
+    if (fe->num_lines == 0) return empty_lines;
+    typedef struct { uint32_t *buf; uint32_t cap; uint64_t gen; uint32_t fid; uint32_t age; } LineSlot;
+    static _Thread_local LineSlot lslots[16];
+    static _Thread_local uint32_t ltick = 0;
+    uint64_t gen = idx->hdr->generation;
+    uint32_t best = 0, oldest = UINT32_MAX;
+    for (uint32_t i = 0; i < 16; i++) {
+        if (lslots[i].buf && lslots[i].gen == gen && lslots[i].fid == fid) {
+            lslots[i].age = ++ltick;
+            return lslots[i].buf;
+        }
+        if (lslots[i].age < oldest) { oldest = lslots[i].age; best = i; }
+    }
+    LineSlot *s = &lslots[best];
+    uint32_t need = fe->num_lines + 1u;
+    if (s->cap < need) {
+        uint32_t *nb = (uint32_t *)realloc(s->buf, (size_t)need * sizeof(uint32_t));
+        if (!nb) return empty_lines;
+        s->buf = nb; s->cap = need;
+    }
+    const uint8_t *base = (const uint8_t *)idx->lines + fe->line_off;
+    uint32_t n_ckpts = (fe->num_lines + 63u) >> 6;
+    const uint8_t *p = base + (size_t)n_ckpts * 8u;
+    uint32_t *dst = s->buf;
+    uint32_t cur = 0;
+    dst[0] = 0;
+    for (uint32_t i = 0; i < fe->num_lines; i++) {
+        uint8_t b = *p++;
+        if (__builtin_expect(b < 255, 1)) cur += b;
+        else { uint32_t d; memcpy(&d, p, 4); p += 4; cur += d; }
+        dst[i + 1] = cur;
+    }
+    s->gen = gen;
+    s->fid = fid;
+    s->age = ++ltick;
+    return dst;
+}
+
 /* File gitignore helper (reused by daemon) */
 bool blitz_is_ignored_name(const char *name, bool is_dir);
 

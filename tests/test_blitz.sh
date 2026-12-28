@@ -1188,6 +1188,49 @@ if echo "$SH_W5" | grep -q "^ok:7:[1-9][0-9]*:5$"; then
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: Wave 5+7 ($SH_W5)"
 fi
+# 87. v1.1.0: test -a/-o, case..esac, shell functions ($1/$#/$@)
+SH_V11=$(./bin/blitz-sh -c '
+greet() {
+    case "$1" in
+        foo|bar) echo "M:$1:$#:$@" ;;
+        b*) echo "G:$1" ;;
+        *) echo "D:$1" ;;
+    esac
+}
+if [ 1 -eq 1 -a 2 -lt 5 ] && [ 1 -eq 2 -o "x" = "x" ]; then
+    echo "$(greet bar z)|$(greet blitz)|$(greet other)"
+fi
+')
+if [ "$SH_V11" = "M:bar:2:bar z|G:blitz|D:other" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: test -a/-o, case..esac & shell functions ($SH_V11)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.1.0 shell parity ($SH_V11)"
+fi
+# 88. v1.1.0: zero-fork native git diff & git diff --stat
+mkdir -p "$COLD_DIR/gdiff"
+(cd "$COLD_DIR/gdiff" && git init -q && git config user.email t@t && git config user.name t && \
+ printf "l1\nl2\nl3\n" > a.txt && git add a.txt && git commit -q -m init && \
+ printf "l1\nl2_mod\nl3\nl4\n" > a.txt)
+GD_H=$(cd "$COLD_DIR/gdiff" && "$BLITZ_BIN/blitz-sh" -c "git diff")
+GD_S=$(cd "$COLD_DIR/gdiff" && "$BLITZ_BIN/blitz-sh" -c "git diff --stat")
+if echo "$GD_H" | grep -q "^-l2$" && echo "$GD_H" | grep -q "^+l2_mod$" && echo "$GD_S" | grep -q "2 insertions(+), 1 deletion(-)"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork native git diff hunks & --stat"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: native git diff ($GD_S)"
+fi
+# 89. v1.1.0: persistent disk cache same-second same-size content invalidation
+mkdir -p "$COLD_DIR/cc_inv" "$COLD_DIR/cc_bin"
+printf '#!/bin/sh\ncat a.txt\n' > "$COLD_DIR/cc_bin/ruff"
+chmod +x "$COLD_DIR/cc_bin/ruff"
+printf 'AAAA\n' > "$COLD_DIR/cc_inv/a.txt"
+CC1=$(cd "$COLD_DIR/cc_inv" && PATH="$COLD_DIR/cc_bin:$PATH" XDG_CACHE_HOME="$COLD_DIR/xdg" "$BLITZ_BIN/blitz-sh" -c "ruff check .")
+printf 'BBBB\n' > "$COLD_DIR/cc_inv/a.txt"
+CC2=$(cd "$COLD_DIR/cc_inv" && PATH="$COLD_DIR/cc_bin:$PATH" XDG_CACHE_HOME="$COLD_DIR/xdg" "$BLITZ_BIN/blitz-sh" -c "ruff check .")
+if [ "$CC1" = "AAAA" ] && [ "$CC2" = "BBBB" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Disk cache: same-second same-size content invalidation ($CC1 -> $CC2)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Disk cache invalidation ($CC1 -> $CC2)"
+fi
 rm -rf "$COLD_DIR"
 
 echo ""
