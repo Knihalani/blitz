@@ -1074,24 +1074,13 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
         free(cap.data);
         return 0;
     }
-    if (argc >= 3 && strcmp(argv[1], "log") == 0 && strcmp(argv[2], "--oneline") == 0 && argc <= 5) {
-        char *uargv[5] = { "u", "-l", NULL, NULL, NULL };
-        int uargc = 2;
-        if (argc == 5 && strcmp(argv[3], "-n") == 0) {
-            uargv[uargc++] = "-n";
-            uargv[uargc++] = argv[4];
-        } else if (argc != 3) {
-            return -1;
-        }
-        BlitzMemCapture cap = {0};
-        BlitzMemCapture *prev = g_blitz_capture;
-        g_blitz_capture = &cap;
-        int rc = blitz_dispatch('u', uargc, uargv);
-        g_blitz_capture = prev;
-        if (rc != 0) { free(cap.data); return -1; }
-        if (cap.len > 0 && cap.data) shbuf_push(out, cap.data, cap.len);
-        free(cap.data);
-        return 0;
+    if (argc >= 3 && strcmp(argv[1], "log") == 0) {
+        int lrc = sh_try_native_git_log(argc, argv, out);
+        if (lrc >= 0) return lrc;
+    }
+    if (argc == 3 && strcmp(argv[1], "show") == 0) {
+        int src = sh_try_native_git_show(argc, argv, out);
+        if (src >= 0) return src;
     }
     if ((argc == 3 && strcmp(argv[1], "branch") == 0 && strcmp(argv[2], "--show-current") == 0) ||
         (argc == 4 && strcmp(argv[1], "rev-parse") == 0 && strcmp(argv[2], "--abbrev-ref") == 0 && strcmp(argv[3], "HEAD") == 0) ||
@@ -1396,11 +1385,22 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
 static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
                             bool has_in, const char *in_buf, size_t in_len,
                             bool capture_out, ShBuf *out_buf) {
-    /* Fast path 1: persistent warm python3 / node workers (`python3 -c` / `node -e`, ~350x faster!) */
-    if (!has_in && cmd->nredirs == 0 && cmd->nassigns == 0 && cmd->argc == 3) {
+    /* Fast path 1: persistent warm python3 / node workers (`python3 -c`, `python3 - <<PY`, `node -e`) */
+    if (cmd->nassigns == 0 &&
+        ((!has_in && cmd->nredirs == 0 && cmd->argc == 3) ||
+         (cmd->nredirs == 1 && cmd->argc == 2 &&
+          (strcmp(cmd->argv[0], "python3") == 0 || strcmp(cmd->argv[0], "python") == 0) &&
+          strcmp(cmd->argv[1], "-") == 0 &&
+          (cmd->redirs[0].kind == REDIR_HEREDOC || cmd->redirs[0].kind == REDIR_HEREDOC_EXP) &&
+          cmd->redirs[0].path))) {
         ShBuf w_out = {0};
-        int w_rc = sh_try_warm_python(sh, cmd->argc, cmd->argv, &w_out);
-        if (w_rc < 0) w_rc = sh_try_warm_node(sh, cmd->argc, cmd->argv, &w_out);
+        int w_rc = -1;
+        if (cmd->nredirs == 1) {
+            w_rc = sh_try_py_daemon(cmd->redirs[0].path, strlen(cmd->redirs[0].path), &w_out);
+        } else {
+            w_rc = sh_try_warm_python(sh, cmd->argc, cmd->argv, &w_out);
+            if (w_rc < 0) w_rc = sh_try_warm_node(sh, cmd->argc, cmd->argv, &w_out);
+        }
         if (w_rc >= 0) {
             ShBuf fin = {0};
             if (sh->compact_ext && !capture_out && w_out.len > 0) {

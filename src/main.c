@@ -634,7 +634,7 @@ int main(int argc, char **argv) {
     }
 
     if (argc >= 2 && (strcmp(argv[1], "--version") == 0 || strcmp(argv[1], "-V") == 0)) {
-        printf("blitz 1.2.1\n");
+        printf("blitz 1.3.0\n");
         return 0;
     }
 

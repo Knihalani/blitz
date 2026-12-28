@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.2.1|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.3.0|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1266,6 +1266,37 @@ if [ "$SH_EE" = "AFTER_IF" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: set -e preserves execution after false if condition"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: set -e false if ($SH_EE)"
+fi
+# 93. v1.3.0: Packfile v2 + OFS_DELTA zero-fork git diff/show/log on 100% packed repo
+PKDIR="$COLD_DIR/packed_repo"
+mkdir -p "$PKDIR"
+(cd "$PKDIR" && git init -q && git config user.email a@b.c && git config user.name a && \
+ printf 'alpha\nbeta\ngamma\n' > f.txt && git add f.txt && git commit -qm "init" && \
+ git gc --aggressive --prune=now -q && printf 'alpha\nBETA\ngamma\n' > f.txt)
+PK_SHOW=$(cd "$PKDIR" && "$BLITZ_BIN/blitz-sh" -c "git show HEAD:f.txt")
+PK_LOG=$(cd "$PKDIR" && "$BLITZ_BIN/blitz-sh" -c "git log -n 1 --oneline")
+PK_DIFF=$(cd "$PKDIR" && "$BLITZ_BIN/blitz-sh" -c "git diff")
+if [ "$PK_SHOW" = "$(printf 'alpha\nbeta\ngamma')" ] && echo "$PK_LOG" | grep -q " init$" && echo "$PK_DIFF" | grep -q "+BETA"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Git Packfile v2: zero-fork git show/log/diff on 100% packed repo"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Git Packfile v2 ($PK_SHOW | $PK_LOG)"
+fi
+# 94. v1.3.0: Auto-spawning warm Python daemon across separate blitz-sh -C invocations
+PY_D1=$(./bin/blitz-sh -C "python3 -c 'import json; print(json.dumps({\"v\": 123}))'")
+PY_D2=$(./bin/blitz-sh -C $'python3 - <<\'PY\'\nprint(sum(range(10)))\nPY')
+if [ "$PY_D1" = '{"v": 123}' ] && [ "$PY_D2" = "45" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Warm Python daemon: python3 -c & python3 - <<PY exact parity"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Warm Python daemon ($PY_D1 | $PY_D2)"
+fi
+# 95. v1.3.0: Language-aware symbol slicing `v file:symbol` on unindexed Python & C files
+printf 'def foo():\n    return 1\n\ndef bar(x):\n    return x + 42\n\ndef baz():\n    return 3\n' > "$COLD_DIR/sym.py"
+VS_PY=$(./bin/blitz v "$COLD_DIR/sym.py:bar")
+VS_C=$(./bin/blitz v "src/shell.c:sh_is_signal_line")
+if echo "$VS_PY" | grep -q "return x + 42" && ! echo "$VS_PY" | grep -q "def baz" && echo "$VS_C" | grep -q "AssertionError"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Symbol slicing: v file:symbol on unindexed Python & C files"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Symbol slicing ($VS_PY)"
 fi
 rm -rf "$COLD_DIR"
 

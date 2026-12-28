@@ -2627,6 +2627,136 @@ static int fast_edit_dist(const char *a, size_t al, const char *b, size_t bl) {
     return prev[bl];
 }
 
+/* Resolve `v file:symbol` to exact [start_line, end_line] (1-based) using
+ * language-aware indentation (Python), paren depth (Scheme/Lisp), or brace depth (C/JS/TS/Go/Rust). */
+static bool blitz_resolve_sym_slice(const uint8_t *fbuf, const uint32_t *flines, uint32_t nlines,
+                                    const char *fpath, const char *sym,
+                                    uint32_t *out_s, uint32_t *out_e) {
+    size_t sl = strlen(sym);
+    if (sl == 0 || nlines == 0) return false;
+    size_t fpl = strlen(fpath);
+    bool is_py = (fpl >= 3 && strcmp(fpath + fpl - 3, ".py") == 0);
+    bool is_lisp = (fpl >= 4 && (strcmp(fpath + fpl - 4, ".scm") == 0 || strcmp(fpath + fpl - 4, ".clj") == 0)) ||
+                   (fpl >= 3 && strcmp(fpath + fpl - 3, ".el") == 0);
+
+    uint32_t start = 0;
+    uint32_t base_indent = 0;
+    for (uint32_t li = 0; li < nlines; li++) {
+        uint32_t off = flines[li], end = flines[li + 1];
+        while (end > off && (fbuf[end - 1] == '\n' || fbuf[end - 1] == '\r')) end--;
+        const char *ln = (const char *)(fbuf + off);
+        size_t ll = (size_t)(end - off);
+        size_t ind = 0;
+        while (ind < ll && (ln[ind] == ' ' || ln[ind] == '\t')) ind++;
+        if (ind == ll) continue;
+        const char *tr = ln + ind;
+        size_t trl = ll - ind;
+
+        bool match = false;
+        if (is_py) {
+            const char *nm = NULL;
+            if (trl > 4 && memcmp(tr, "def ", 4) == 0) nm = tr + 4;
+            else if (trl > 10 && memcmp(tr, "async def ", 10) == 0) nm = tr + 10;
+            else if (trl > 6 && memcmp(tr, "class ", 6) == 0) nm = tr + 6;
+            if (nm) {
+                size_t rem = (size_t)((tr + trl) - nm);
+                if (rem >= sl && memcmp(nm, sym, sl) == 0 &&
+                    (rem == sl || nm[sl] == '(' || nm[sl] == ':' || nm[sl] == ' '))
+                    match = true;
+            }
+        } else if (is_lisp) {
+            if (trl > 8 && memcmp(tr, "(define ", 8) == 0) {
+                const char *nm = tr + 8;
+                while (nm < tr + trl && (*nm == ' ' || *nm == '(')) nm++;
+                size_t rem = (size_t)((tr + trl) - nm);
+                if (rem >= sl && memcmp(nm, sym, sl) == 0 &&
+                    (rem == sl || nm[sl] == ' ' || nm[sl] == ')' || nm[sl] == '\t'))
+                    match = true;
+            }
+        } else {
+            /* C/C++/JS/TS/Go/Rust/Java: look for keyword + sym OR sym( on definition line */
+            if (tr[0] != '/' && tr[0] != '*' && tr[0] != '#') {
+                const char *p = tr;
+                while ((p = (const char *)memmem(p, (size_t)((tr + trl) - p), sym, sl)) != NULL) {
+                    bool left_ok = (p == tr) || (!isalnum((unsigned char)p[-1]) && p[-1] != '_' && p[-1] != '.');
+                    char rc = (p + sl < tr + trl) ? p[sl] : '\0';
+                    bool right_ok = (rc == '(' || rc == ' ' || rc == '{' || rc == '<' || rc == ':' || rc == '\0');
+                    if (left_ok && right_ok) {
+                        /* Reject plain function calls ending with ';' without '{' */
+                        bool has_semi = (trl > 0 && tr[trl - 1] == ';');
+                        bool is_kw = (p > tr && (memmem(tr, (size_t)(p - tr), "function ", 9) ||
+                                                 memmem(tr, (size_t)(p - tr), "class ", 6) ||
+                                                 memmem(tr, (size_t)(p - tr), "struct ", 7) ||
+                                                 memmem(tr, (size_t)(p - tr), "fn ", 3) ||
+                                                 memmem(tr, (size_t)(p - tr), "func ", 5)));
+                        if (!has_semi || is_kw) {
+                            /* Check if '{' appears on this line or within next 3 lines */
+                            bool has_brace = (memchr(tr, '{', trl) != NULL);
+                            for (uint32_t k = 1; !has_brace && k <= 3 && li + k < nlines; k++) {
+                                uint32_t ko = flines[li + k], ke = flines[li + k + 1];
+                                if (memchr(fbuf + ko, '{', ke - ko)) has_brace = true;
+                            }
+                            if (has_brace || is_kw) { match = true; break; }
+                        }
+                    }
+                    p += sl;
+                }
+            }
+        }
+        if (match) { start = li + 1; base_indent = (uint32_t)ind; break; }
+    }
+    if (start == 0) return false;
+
+    uint32_t end_l = start;
+    if (is_py) {
+        for (uint32_t li = start; li < nlines; li++) {
+            uint32_t off = flines[li], end = flines[li + 1];
+            while (end > off && (fbuf[end - 1] == '\n' || fbuf[end - 1] == '\r')) end--;
+            const char *ln = (const char *)(fbuf + off);
+            size_t ll = (size_t)(end - off);
+            size_t ind = 0;
+            while (ind < ll && (ln[ind] == ' ' || ln[ind] == '\t')) ind++;
+            if (ind == ll || ln[ind] == '#') continue;
+            if (ind <= base_indent) break;
+            end_l = li + 1;
+        }
+    } else if (is_lisp) {
+        int depth = 0; bool seen = false;
+        for (uint32_t li = start - 1; li < nlines; li++) {
+            uint32_t off = flines[li], end = flines[li + 1];
+            for (uint32_t k = off; k < end; k++) {
+                if (fbuf[k] == ';') break;
+                if (fbuf[k] == '(') { depth++; seen = true; }
+                else if (fbuf[k] == ')') depth--;
+            }
+            end_l = li + 1;
+            if (seen && depth <= 0) break;
+        }
+    } else {
+        int depth = 0; bool seen = false;
+        for (uint32_t li = start - 1; li < nlines; li++) {
+            uint32_t off = flines[li], end = flines[li + 1];
+            bool in_sq = false, in_dq = false;
+            for (uint32_t k = off; k < end; k++) {
+                char ch = (char)fbuf[k];
+                if (ch == '\\' && (in_sq || in_dq) && k + 1 < end) { k++; continue; }
+                if (!in_dq && ch == '\'') in_sq = !in_sq;
+                else if (!in_sq && ch == '"') in_dq = !in_dq;
+                else if (!in_sq && !in_dq) {
+                    if (ch == '/' && k + 1 < end && fbuf[k + 1] == '/') break;
+                    if (ch == '{') { depth++; seen = true; }
+                    else if (ch == '}') depth--;
+                }
+            }
+            end_l = li + 1;
+            if (seen && depth <= 0) break;
+        }
+    }
+    *out_s = start;
+    *out_e = end_l;
+    return true;
+}
+
 static int cmd_v(int argc, char **argv) {
     bool show_nums = false;
     bool skeleton = false;
@@ -2671,9 +2801,11 @@ static int cmd_v(int argc, char **argv) {
         const char *colon = strchr(a, ':');
         LineRange ranges[64];
         int nranges = 0;
+        const char *sym_slice = NULL;
 
+        bool sym_resolved = false;
         if (colon && colon[1] != '\0' && !isdigit((unsigned char)colon[1])) {
-            if (!idx) idx = blitz_get_index(root, true);
+            if (!idx) idx = blitz_get_index(root, false);
         }
         if (colon && colon[1] != '\0' && !isdigit((unsigned char)colon[1]) && idx) {
             /* Direct symbol-addressed view (`v :Symbol` or `v file:Symbol`)! */
@@ -2693,7 +2825,6 @@ static int cmd_v(int argc, char **argv) {
                 if (blitz_sym_hash(idx, m)->name_hash < sh) l = m + 1;
                 else r = m;
             }
-            bool found_sym = false;
             for (uint32_t si = l; si < ns && blitz_sym_hash(idx, si)->name_hash == sh; si++) {
                 const SymEntry *se = blitz_sym_hash(idx, si);
                 if (se->name_len != slen || memcmp(idx->sym_names + se->name_off, sym_name, slen) != 0) continue;
@@ -2704,10 +2835,21 @@ static int cmd_v(int argc, char **argv) {
                 snprintf(fpath, sizeof(fpath), "%.*s", (int)fe->path_len, fp);
                 uint32_t end_l = se->end_line >= se->start_line ? se->end_line : se->start_line;
                 ranges[nranges++] = (LineRange){ se->start_line, end_l };
-                found_sym = true;
+                sym_resolved = true;
                 break;
             }
-            if (!found_sym) continue;
+        }
+        if (sym_resolved) {
+            /* already resolved from symbol index */
+        } else if (colon && colon[1] != '\0' && !isdigit((unsigned char)colon[1])) {
+            /* Fallback: direct language-aware symbol slicing (works on unindexed files & all languages!) */
+            size_t fl = (size_t)(colon - a);
+            if (fl == 0) continue;
+            if (fl >= sizeof(fpath)) fl = sizeof(fpath) - 1;
+            memcpy(fpath, a, fl);
+            fpath[fl] = '\0';
+            sym_slice = colon + 1;
+            ranges[nranges++] = (LineRange){ 1, UINT32_MAX };
         } else if (colon) {
             size_t fl = (size_t)(colon - a);
             if (fl >= sizeof(fpath)) fl = sizeof(fpath) - 1;
@@ -2911,6 +3053,18 @@ static int cmd_v(int argc, char **argv) {
             }
             free(heap_buf); free(heap_lines);
             continue;
+        }
+
+        if (sym_slice && sym_slice[0]) {
+            uint32_t ss = 0, se = 0;
+            if (blitz_resolve_sym_slice(fbuf, flines, nlines, fpath, sym_slice, &ss, &se)) {
+                ranges[0] = (LineRange){ ss, se };
+                nranges = 1;
+            } else {
+                fprintf(stderr, "symbol not found: %s in %s\n", sym_slice, fpath);
+                free(heap_buf); free(heap_lines);
+                continue;
+            }
         }
 
         shown++;

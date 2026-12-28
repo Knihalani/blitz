@@ -461,4 +461,321 @@ static inline int blitz_git_scan_loose_blobs(const char *root, BlitzGitBlobCb cb
     return scanned;
 }
 
+/* =========================================================================
+ * Random-Access Git Object Reader (Loose + Packfile v2 + OFS/REF_DELTA)
+ * Enables O(log N) zero-fork git diff, git show <rev>:<path>, and git log
+ * even on 100% packed repositories (git gc / freshly cloned GitHub repos).
+ * ========================================================================= */
+
+static inline bool blitz_git_hex_to_sha(const char *hex, uint8_t sha[20]) {
+    for (int i = 0; i < 20; i++) {
+        unsigned char a = (unsigned char)hex[i * 2];
+        unsigned char b = (unsigned char)hex[i * 2 + 1];
+        int va = (a >= '0' && a <= '9') ? a - '0' : (a >= 'a' && a <= 'f') ? a - 'a' + 10 : (a >= 'A' && a <= 'F') ? a - 'A' + 10 : -1;
+        int vb = (b >= '0' && b <= '9') ? b - '0' : (b >= 'a' && b <= 'f') ? b - 'a' + 10 : (b >= 'A' && b <= 'F') ? b - 'A' + 10 : -1;
+        if (va < 0 || vb < 0) return false;
+        sha[i] = (uint8_t)((va << 4) | vb);
+    }
+    return true;
+}
+
+static inline void blitz_git_sha_to_hex(const uint8_t sha[20], char hex[41]) {
+    static const char H[] = "0123456789abcdef";
+    for (int i = 0; i < 20; i++) {
+        hex[i * 2]     = H[sha[i] >> 4];
+        hex[i * 2 + 1] = H[sha[i] & 0xF];
+    }
+    hex[40] = '\0';
+}
+
+static inline bool blitz_git_read_object_depth(const char *git_dir, const uint8_t sha[20],
+                                               uint8_t *type_out, uint8_t **data_out,
+                                               size_t *len_out, int depth);
+
+static inline bool blitz_git_read_pack_offset(const char *git_dir,
+                                              const uint8_t *pack, size_t pack_sz,
+                                              size_t off, uint8_t *type_out,
+                                              uint8_t **data_out, size_t *len_out,
+                                              int depth) {
+    if (depth > 32 || off + 2 >= pack_sz) return false;
+    size_t pos = off;
+    uint8_t b = pack[pos++];
+    uint8_t type = (b >> 4) & 7;
+    uint64_t obj_sz = b & 0x0F;
+    int sh = 4;
+    while (b & 0x80) {
+        if (pos >= pack_sz) return false;
+        b = pack[pos++];
+        obj_sz |= (uint64_t)(b & 0x7F) << sh;
+        sh += 7;
+    }
+    if (obj_sz > 8 * 1024 * 1024) return false;
+
+    if (type >= 1 && type <= 4) {
+        uint8_t *buf = (uint8_t *)malloc((size_t)obj_sz + 1);
+        if (!buf) return false;
+        size_t got = blitz_zlib_inflate(pack + pos, pack_sz - pos, buf, (size_t)obj_sz + 1, NULL);
+        if (got != (size_t)obj_sz) { free(buf); return false; }
+        buf[got] = '\0';
+        *type_out = type;
+        *data_out = buf;
+        *len_out = got;
+        return true;
+    }
+
+    uint8_t *base = NULL;
+    size_t base_len = 0;
+    uint8_t base_type = 0;
+
+    if (type == 6) { /* OBJ_OFS_DELTA */
+        if (pos >= pack_sz) return false;
+        uint8_t c = pack[pos++];
+        uint64_t neg = c & 0x7F;
+        while (c & 0x80) {
+            if (pos >= pack_sz) return false;
+            c = pack[pos++];
+            neg = ((neg + 1) << 7) | (c & 0x7F);
+        }
+        if (neg == 0 || neg > off) return false;
+        if (!blitz_git_read_pack_offset(git_dir, pack, pack_sz, off - (size_t)neg,
+                                        &base_type, &base, &base_len, depth + 1))
+            return false;
+    } else if (type == 7) { /* OBJ_REF_DELTA */
+        if (pos + 20 > pack_sz) return false;
+        uint8_t base_sha[20];
+        memcpy(base_sha, pack + pos, 20);
+        pos += 20;
+        if (!blitz_git_read_object_depth(git_dir, base_sha, &base_type, &base, &base_len, depth + 1))
+            return false;
+    } else {
+        return false;
+    }
+
+    uint8_t *delta = (uint8_t *)malloc((size_t)obj_sz + 1);
+    if (!delta) { free(base); return false; }
+    size_t dlen = blitz_zlib_inflate(pack + pos, pack_sz - pos, delta, (size_t)obj_sz + 1, NULL);
+    if (dlen != (size_t)obj_sz) { free(delta); free(base); return false; }
+
+    /* Peek target size from delta header (skip src_sz, read dst_sz) */
+    size_t dp = 0;
+    while (dp < dlen && (delta[dp++] & 0x80)) {}
+    uint64_t dst_sz = 0; int dsh = 0;
+    while (dp < dlen) {
+        uint8_t c = delta[dp++];
+        dst_sz |= (uint64_t)(c & 0x7F) << dsh;
+        dsh += 7;
+        if (!(c & 0x80)) break;
+    }
+    if (dst_sz > 8 * 1024 * 1024) { free(delta); free(base); return false; }
+
+    uint8_t *out = (uint8_t *)malloc((size_t)dst_sz + 1);
+    if (!out) { free(delta); free(base); return false; }
+    size_t olen = blitz_git_apply_delta(base, base_len, delta, dlen, out, (size_t)dst_sz);
+    free(delta);
+    free(base);
+    if (olen != (size_t)dst_sz) { free(out); return false; }
+    out[olen] = '\0';
+    *type_out = base_type;
+    *data_out = out;
+    *len_out = olen;
+    return true;
+}
+
+static inline bool blitz_git_read_object_depth(const char *git_dir, const uint8_t sha[20],
+                                               uint8_t *type_out, uint8_t **data_out,
+                                               size_t *len_out, int depth) {
+    if (depth > 32) return false;
+    char hex[41];
+    blitz_git_sha_to_hex(sha, hex);
+
+    /* 1. Fast path: loose object .git/objects/XX/YYYY... */
+    char lpath[PATH_MAX];
+    snprintf(lpath, sizeof(lpath), "%s/objects/%.2s/%s", git_dir, hex, hex + 2);
+    int fd = open(lpath, O_RDONLY);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && st.st_size >= 6 && st.st_size <= 4 * 1024 * 1024) {
+            uint8_t *zbuf = (uint8_t *)malloc((size_t)st.st_size);
+            if (zbuf) {
+                ssize_t nr = read(fd, zbuf, (size_t)st.st_size);
+                close(fd);
+                if (nr == st.st_size) {
+                    size_t cap = (size_t)st.st_size * 6 + 4096;
+                    if (cap > 8 * 1024 * 1024) cap = 8 * 1024 * 1024;
+                    uint8_t *obuf = (uint8_t *)malloc(cap);
+                    if (obuf) {
+                        size_t olen = blitz_zlib_inflate(zbuf, (size_t)nr, obuf, cap, NULL);
+                        free(zbuf);
+                        uint8_t *nul = olen > 0 ? (uint8_t *)memchr(obuf, 0, olen) : NULL;
+                        if (nul) {
+                            uint8_t t = 0;
+                            if (memcmp(obuf, "commit ", 7) == 0) t = 1;
+                            else if (memcmp(obuf, "tree ", 5) == 0) t = 2;
+                            else if (memcmp(obuf, "blob ", 5) == 0) t = 3;
+                            else if (memcmp(obuf, "tag ", 4) == 0) t = 4;
+                            if (t) {
+                                size_t plen = olen - (size_t)((nul + 1) - obuf);
+                                uint8_t *res = (uint8_t *)malloc(plen + 1);
+                                if (res) {
+                                    if (plen > 0) memcpy(res, nul + 1, plen);
+                                    res[plen] = '\0';
+                                    free(obuf);
+                                    *type_out = t;
+                                    *data_out = res;
+                                    *len_out = plen;
+                                    return true;
+                                }
+                            }
+                        }
+                        free(obuf);
+                    } else free(zbuf);
+                } else free(zbuf);
+                return false;
+            }
+        }
+        close(fd);
+    }
+
+    /* 2. Packfile v2 O(log N) binary search over .git/objects/pack .idx files */
+    char pdir[PATH_MAX];
+    snprintf(pdir, sizeof(pdir), "%s/objects/pack", git_dir);
+    DIR *d = opendir(pdir);
+    if (!d) return false;
+    struct dirent *de;
+    bool found = false;
+    while (!found && (de = readdir(d)) != NULL) {
+        size_t nl = strlen(de->d_name);
+        if (nl < 5 || memcmp(de->d_name + nl - 4, ".idx", 4) != 0) continue;
+        char idxp[PATH_MAX];
+        snprintf(idxp, sizeof(idxp), "%s/%s", pdir, de->d_name);
+        int ifd = open(idxp, O_RDONLY);
+        if (ifd < 0) continue;
+        struct stat ist;
+        if (fstat(ifd, &ist) != 0 || ist.st_size < 1032) { close(ifd); continue; }
+        size_t isz = (size_t)ist.st_size;
+        const uint8_t *im = (const uint8_t *)mmap(NULL, isz, PROT_READ, MAP_PRIVATE, ifd, 0);
+        close(ifd);
+        if (im == MAP_FAILED) continue;
+        if (memcmp(im, "\xfftOc", 4) != 0 || git_be32(im + 4) != 2) { munmap((void *)im, isz); continue; }
+
+        uint32_t nobj = git_be32(im + 8 + 255 * 4);
+        size_t sha_tbl = 8 + 256 * 4;
+        size_t off_tbl = sha_tbl + (size_t)nobj * 20 + (size_t)nobj * 4;
+        size_t off64_tbl = off_tbl + (size_t)nobj * 4;
+        if (nobj == 0 || off_tbl + (size_t)nobj * 4 > isz) { munmap((void *)im, isz); continue; }
+
+        uint32_t lo = (sha[0] == 0) ? 0 : git_be32(im + 8 + (size_t)(sha[0] - 1) * 4);
+        uint32_t hi = git_be32(im + 8 + (size_t)sha[0] * 4);
+        int64_t match_idx = -1;
+        while (lo < hi) {
+            uint32_t mid = lo + ((hi - lo) >> 1);
+            int c = memcmp(im + sha_tbl + (size_t)mid * 20, sha, 20);
+            if (c == 0) { match_idx = (int64_t)mid; break; }
+            if (c < 0) lo = mid + 1; else hi = mid;
+        }
+        uint64_t pack_off = 0;
+        if (match_idx >= 0) {
+            uint32_t v = git_be32(im + off_tbl + (size_t)match_idx * 4);
+            if (v & 0x80000000U) {
+                size_t i64 = (size_t)(v & 0x7FFFFFFFU);
+                if (off64_tbl + (i64 + 1) * 8 <= isz) {
+                    pack_off = ((uint64_t)git_be32(im + off64_tbl + i64 * 8) << 32) |
+                               git_be32(im + off64_tbl + i64 * 8 + 4);
+                } else match_idx = -1;
+            } else {
+                pack_off = v;
+            }
+        }
+        munmap((void *)im, isz);
+        if (match_idx < 0) continue;
+
+        /* Open matching .pack and decode at pack_off */
+        char packp[PATH_MAX];
+        snprintf(packp, sizeof(packp), "%s/%.*s.pack", pdir, (int)(nl - 4), de->d_name);
+        int pfd = open(packp, O_RDONLY);
+        if (pfd < 0) continue;
+        struct stat pst;
+        if (fstat(pfd, &pst) != 0 || pst.st_size < 32) { close(pfd); continue; }
+        size_t psz = (size_t)pst.st_size;
+        const uint8_t *pm = (const uint8_t *)mmap(NULL, psz, PROT_READ, MAP_PRIVATE, pfd, 0);
+        close(pfd);
+        if (pm == MAP_FAILED) continue;
+        if (memcmp(pm, "PACK", 4) == 0 && pack_off < psz) {
+            found = blitz_git_read_pack_offset(git_dir, pm, psz, (size_t)pack_off,
+                                               type_out, data_out, len_out, depth);
+        }
+        munmap((void *)pm, psz);
+    }
+    closedir(d);
+    return found;
+}
+
+static inline bool blitz_git_read_object(const char *git_dir, const uint8_t sha[20],
+                                         uint8_t *type_out, uint8_t **data_out, size_t *len_out) {
+    return blitz_git_read_object_depth(git_dir, sha, type_out, data_out, len_out, 0);
+}
+
+/* Resolve HEAD, branch/tag name, or 40-char hex SHA to 20-byte SHA */
+static inline bool blitz_git_resolve_rev(const char *git_dir, const char *rev, uint8_t sha[20]) {
+    if (!rev || !*rev) return false;
+    if (strlen(rev) == 40 && blitz_git_hex_to_sha(rev, sha)) return true;
+
+    char refname[256] = {0};
+    if (strcmp(rev, "HEAD") == 0) {
+        char hp[PATH_MAX];
+        snprintf(hp, sizeof(hp), "%s/HEAD", git_dir);
+        FILE *f = fopen(hp, "rb");
+        if (!f) return false;
+        char line[256] = {0};
+        if (!fgets(line, sizeof(line), f)) { fclose(f); return false; }
+        fclose(f);
+        size_t ll = strlen(line);
+        while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+        if (strncmp(line, "ref: ", 5) == 0) {
+            snprintf(refname, sizeof(refname), "%s", line + 5);
+        } else if (ll == 40 && blitz_git_hex_to_sha(line, sha)) {
+            return true;
+        } else return false;
+    } else if (strncmp(rev, "refs/", 5) == 0) {
+        snprintf(refname, sizeof(refname), "%s", rev);
+    } else {
+        snprintf(refname, sizeof(refname), "refs/heads/%s", rev);
+    }
+
+    /* Try loose ref */
+    char rp[PATH_MAX];
+    snprintf(rp, sizeof(rp), "%s/%s", git_dir, refname);
+    FILE *rf = fopen(rp, "rb");
+    if (rf) {
+        char line[128] = {0};
+        if (fgets(line, sizeof(line), rf)) {
+            fclose(rf);
+            if (strlen(line) >= 40 && blitz_git_hex_to_sha(line, sha)) return true;
+        } else fclose(rf);
+    }
+
+    /* Try packed-refs */
+    char prp[PATH_MAX];
+    snprintf(prp, sizeof(prp), "%s/packed-refs", git_dir);
+    FILE *pf = fopen(prp, "rb");
+    if (pf) {
+        char line[512];
+        size_t rnl = strlen(refname);
+        while (fgets(line, sizeof(line), pf)) {
+            if (line[0] == '#' || line[0] == '^' || strlen(line) < 42) continue;
+            if (line[40] == ' ') {
+                char *rn = line + 41;
+                size_t l = strlen(rn);
+                while (l > 0 && (rn[l - 1] == '\n' || rn[l - 1] == '\r')) rn[--l] = '\0';
+                if (l == rnl && memcmp(rn, refname, rnl) == 0) {
+                    fclose(pf);
+                    return blitz_git_hex_to_sha(line, sha);
+                }
+            }
+        }
+        fclose(pf);
+    }
+    return false;
+}
+
 #endif /* BLITZ_GIT_NATIVE_H */
