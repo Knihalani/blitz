@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.3.0|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.4.0|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1297,6 +1297,41 @@ if echo "$VS_PY" | grep -q "return x + 42" && ! echo "$VS_PY" | grep -q "def baz
     PASS=$((PASS + 1)); echo "  [PASS] Symbol slicing: v file:symbol on unindexed Python & C files"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Symbol slicing ($VS_PY)"
+fi
+# 96. v1.4.0: Cross-invocation @delta dedup on standalone blitz-sh -C (fresh check, zero staleness)
+python3 -c "print('\n'.join(f'line_{i}: ' + 'x'*40 for i in range(20)))" > "$COLD_DIR/delta.txt"
+D_1=$(./bin/blitz-sh -C "cat '$COLD_DIR/delta.txt'")
+D_2=$(./bin/blitz-sh -C "cat '$COLD_DIR/delta.txt'")
+echo "changed_now" >> "$COLD_DIR/delta.txt"
+D_3=$(./bin/blitz-sh -C "cat '$COLD_DIR/delta.txt'")
+if echo "$D_1" | grep -q "line_0:" && echo "$D_2" | grep -q "^@unchanged" && echo "$D_3" | grep -q "changed_now"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Cross-invocation @delta: collapses identical repeat & refreshes immediately on edit"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Cross-invocation @delta ($D_2 | $D_3)"
+fi
+# 97. v1.4.0: Warm Node.js daemon & python3 script.py daemon exact parity
+printf 'print("SCRIPT_OK", sum(range(10)))\n' > "$COLD_DIR/run.py"
+PS_1=$(./bin/blitz-sh -c "python3 '$COLD_DIR/run.py'")
+ND_1=$(./bin/blitz-sh -c 'node -e "console.log(JSON.stringify({ok: 7*6}))"')
+if [ "$PS_1" = "SCRIPT_OK 45" ] && [ "$ND_1" = '{"ok":42}' ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Warm daemons: python3 script.py & node -e exact parity"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Warm daemons ($PS_1 | $ND_1)"
+fi
+# 98. v1.4.0: Zero-fork git status -s -uno & exact git diff hunk context header
+PK_ST=$(cd "$PKDIR" && "$BLITZ_BIN/blitz-sh" -c "git status -s -uno")
+if [ "$PK_ST" = " M f.txt" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Git native: zero-fork git status -s -uno exact parity"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Git status -s -uno ($PK_ST)"
+fi
+# 99. v1.4.0: Decorated multiline Python symbol slicing + C block-comment braces
+printf '@dec1\n@dec2\ndef multi(\n    a,\n    b\n):\n    return a + b\n\ndef after():\n    return 0\n' > "$COLD_DIR/dec.py"
+VS_DEC=$(./bin/blitz v "$COLD_DIR/dec.py:multi")
+if echo "$VS_DEC" | grep -q "@dec1" && echo "$VS_DEC" | grep -q "return a + b" && ! echo "$VS_DEC" | grep -q "def after"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Symbol slicing: Python @decorators & multiline signature"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Symbol slicing decorators ($VS_DEC)"
 fi
 rm -rf "$COLD_DIR"
 

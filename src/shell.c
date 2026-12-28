@@ -1074,6 +1074,10 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
         free(cap.data);
         return 0;
     }
+    if (argc >= 3 && strcmp(argv[1], "status") == 0) {
+        int strc = sh_try_native_git_status_short(argc, argv, out);
+        if (strc >= 0) return strc;
+    }
     if (argc >= 3 && strcmp(argv[1], "log") == 0) {
         int lrc = sh_try_native_git_log(argc, argv, out);
         if (lrc >= 0) return lrc;
@@ -1387,7 +1391,8 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
                             bool capture_out, ShBuf *out_buf) {
     /* Fast path 1: persistent warm python3 / node workers (`python3 -c`, `python3 - <<PY`, `node -e`) */
     if (cmd->nassigns == 0 &&
-        ((!has_in && cmd->nredirs == 0 && cmd->argc == 3) ||
+        ((!has_in && cmd->nredirs == 0 && (cmd->argc == 3 ||
+          (cmd->argc == 2 && (strcmp(cmd->argv[0], "python3") == 0 || strcmp(cmd->argv[0], "python") == 0)))) ||
          (cmd->nredirs == 1 && cmd->argc == 2 &&
           (strcmp(cmd->argv[0], "python3") == 0 || strcmp(cmd->argv[0], "python") == 0) &&
           strcmp(cmd->argv[1], "-") == 0 &&
@@ -1397,6 +1402,8 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
         int w_rc = -1;
         if (cmd->nredirs == 1) {
             w_rc = sh_try_py_daemon(cmd->redirs[0].path, strlen(cmd->redirs[0].path), &w_out);
+        } else if (cmd->argc == 2) {
+            w_rc = sh_try_py_script_daemon(cmd->argv[1], &w_out);
         } else {
             w_rc = sh_try_warm_python(sh, cmd->argc, cmd->argv, &w_out);
             if (w_rc < 0) w_rc = sh_try_warm_node(sh, cmd->argc, cmd->argv, &w_out);
@@ -1534,7 +1541,7 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
             }
             long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
             if (!has_j && ncpu > 1) {
-                char jflag[16];
+                char jflag[32];
                 snprintf(jflag, sizeof(jflag), "-j%ld", ncpu);
                 char **margv = (char **)malloc(((size_t)cmd->argc + 2) * sizeof(char *));
                 if (margv) {
@@ -2486,17 +2493,31 @@ static int sh_maybe_pipe_after(BlitzShell *sh, const char **pp, const char *cap_
 int blitz_shell_eval(BlitzShell *sh, const char *script) {
     if (!script) return 0;
     if (sh->eval_depth == 0 && sh->compact_ext && !g_blitz_capture) {
-        /* Top-level script-wide -C compression: bounds entire compound script output once */
+        /* Top-level script-wide -C compression + cross-invocation @delta dedup */
+        const char *er = getenv("BLITZ_RAW");
+        bool raw_mode = (er && er[0] == '1');
         sh->compact_ext = false;
         char *cap = NULL;
         size_t clen = 0;
         int rc = blitz_shell_eval_capture(sh, script, &cap, &clen);
         sh->compact_ext = true;
         if (cap && clen > 0) {
-            ShBuf comp = {0};
-            sh_compress_output(cap, clen, &comp);
-            if (comp.len > 0) write_all(1, comp.data, comp.len);
-            shbuf_free(&comp);
+            if (raw_mode) {
+                write_all(1, cap, clen);
+            } else {
+                ShBuf comp = {0};
+                sh_compress_output(cap, clen, &comp);
+                if (comp.len > 0) {
+                    ShBuf stub = {0};
+                    if (sh_cross_delta_try_collapse(script, comp.data, comp.len, rc, &stub)) {
+                        write_all(1, stub.data, stub.len);
+                    } else {
+                        write_all(1, comp.data, comp.len);
+                    }
+                    shbuf_free(&stub);
+                }
+                shbuf_free(&comp);
+            }
         }
         free(cap);
         return rc;

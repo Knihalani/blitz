@@ -16,9 +16,10 @@ def bench_cmd(shell_argv, cmd, cwd, iters=10):
     return ms, len(out) // 4, out
 
 def main():
-    # Warm detached Python daemon once
+    # Warm detached Python & Node daemons once
     subprocess.run([BLITZ_SH, "-C", "python3 -c 'print(1)'"], stdout=subprocess.DEVNULL)
-    time.sleep(0.15)
+    subprocess.run([BLITZ_SH, "-C", 'node -e "console.log(1)"'], stdout=subprocess.DEVNULL)
+    time.sleep(0.25)
 
     tmp = tempfile.mkdtemp(prefix="blitz_rw_")
     try:
@@ -28,6 +29,8 @@ def main():
         subprocess.run(["git", "config", "user.name", "a"], cwd=tmp, check=True)
         with open(os.path.join(tmp, "app.py"), "w") as f:
             f.writelines(f"def fn_{i}(x):\n    return x + {i}\n\n" for i in range(1, 40))
+        with open(os.path.join(tmp, "solve.py"), "w") as f:
+            f.write("import json\nprint(json.dumps({'ans': sum(range(100))}))\n")
         subprocess.run(["git", "add", "app.py"], cwd=tmp, check=True)
         subprocess.run(["git", "commit", "-qm", "initial"], cwd=tmp, check=True)
         subprocess.run(["git", "gc", "--aggressive", "--prune=now", "-q"], cwd=tmp, check=True)
@@ -45,9 +48,12 @@ def main():
         cases = [
             ("Packed git show HEAD:package.json (Eden)", EDEN, "git show HEAD:package.json", 15),
             ("Packed git diff (git gc repo)", tmp, "git diff", 15),
+            ("Packed git status -s -uno (git gc repo)", tmp, "git status -s -uno", 15),
             ("Packed git log -n 10 --oneline (Eden)", EDEN, "git log -n 10 --oneline", 15),
             ("Separate-proc python3 -c JSON/regex", tmp, """python3 -c 'import json, re; print(json.dumps({"n": len(re.findall(r"[a-z]+", "blitz runtime"))}))'""", 15),
+            ("Separate-proc python3 solve.py", tmp, "python3 solve.py", 15),
             ("Separate-proc python3 - <<PY heredoc", tmp, "python3 - <<'PY'\nimport json\nprint(json.dumps({'sum': sum(range(100))}))\nPY", 15),
+            ("Separate-proc node -e JSON", tmp, 'node -e "console.log(JSON.stringify({ok: 42}))"', 15),
             ("Eden 8-stage find|grep|cut|sed|awk|wc", EDEN, """find packages -name "*.ts" | grep gate | cut -d/ -f1,2 | sed 's/packages/pkg/' | awk '{print $1}' | sort -u | wc -l""", 10),
             ("Compound configure+gcc+pytest -rA log", tmp, f"cat {log_path}", 10),
         ]
@@ -63,7 +69,7 @@ def main():
             tot_b_tok += b_tok; tot_z_tok += z_tok
             print(f"{label:42s} | {b_ms:8.2f} | {z_ms:8.2f} | {b_ms/max(0.001,z_ms):6.1f}x | {b_tok:8d} | {z_tok:9d}")
         print("-" * 98)
-        print(f"{'TOTAL (7 real-world separate-proc tasks)':42s} | {tot_b_ms:8.2f} | {tot_z_ms:8.2f} | {tot_b_ms/max(0.001,tot_z_ms):6.1f}x | {tot_b_tok:8d} | {tot_z_tok:9d}")
+        print(f"{'TOTAL (10 real-world separate-proc tasks)':42s} | {tot_b_ms:8.2f} | {tot_z_ms:8.2f} | {tot_b_ms/max(0.001,tot_z_ms):6.1f}x | {tot_b_tok:8d} | {tot_z_tok:9d}")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

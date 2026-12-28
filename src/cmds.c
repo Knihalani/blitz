@@ -2709,7 +2709,23 @@ static bool blitz_resolve_sym_slice(const uint8_t *fbuf, const uint32_t *flines,
 
     uint32_t end_l = start;
     if (is_py) {
-        for (uint32_t li = start; li < nlines; li++) {
+        /* Include immediately preceding @decorator lines at the same indent */
+        while (start > 1) {
+            uint32_t po = flines[start - 2], pe = flines[start - 1];
+            while (pe > po && (fbuf[pe - 1] == '\n' || fbuf[pe - 1] == '\r')) pe--;
+            const char *pln = (const char *)(fbuf + po);
+            size_t pll = (size_t)(pe - po), pind = 0;
+            while (pind < pll && (pln[pind] == ' ' || pln[pind] == '\t')) pind++;
+            if (pind == base_indent && pind < pll && pln[pind] == '@') start--;
+            else break;
+        }
+        bool sig_done = false;
+        {
+            uint32_t so = flines[end_l - 1], se = flines[end_l];
+            while (se > so && (fbuf[se - 1] == '\n' || fbuf[se - 1] == '\r' || fbuf[se - 1] == ' ')) se--;
+            if (se > so && fbuf[se - 1] == ':') sig_done = true;
+        }
+        for (uint32_t li = end_l; li < nlines; li++) {
             uint32_t off = flines[li], end = flines[li + 1];
             while (end > off && (fbuf[end - 1] == '\n' || fbuf[end - 1] == '\r')) end--;
             const char *ln = (const char *)(fbuf + off);
@@ -2717,33 +2733,50 @@ static bool blitz_resolve_sym_slice(const uint8_t *fbuf, const uint32_t *flines,
             size_t ind = 0;
             while (ind < ll && (ln[ind] == ' ' || ln[ind] == '\t')) ind++;
             if (ind == ll || ln[ind] == '#') continue;
+            if (!sig_done) {
+                end_l = li + 1;
+                size_t te = ll;
+                while (te > 0 && ln[te - 1] == ' ') te--;
+                if (te > 0 && ln[te - 1] == ':') sig_done = true;
+                continue;
+            }
             if (ind <= base_indent) break;
             end_l = li + 1;
         }
     } else if (is_lisp) {
-        int depth = 0; bool seen = false;
+        int depth = 0; bool seen = false, in_dq = false;
         for (uint32_t li = start - 1; li < nlines; li++) {
             uint32_t off = flines[li], end = flines[li + 1];
             for (uint32_t k = off; k < end; k++) {
-                if (fbuf[k] == ';') break;
-                if (fbuf[k] == '(') { depth++; seen = true; }
-                else if (fbuf[k] == ')') depth--;
+                char ch = (char)fbuf[k];
+                if (ch == '\\' && in_dq && k + 1 < end) { k++; continue; }
+                if (ch == '"') { in_dq = !in_dq; continue; }
+                if (in_dq) continue;
+                if (ch == ';') break;
+                if (ch == '(') { depth++; seen = true; }
+                else if (ch == ')') depth--;
             }
             end_l = li + 1;
             if (seen && depth <= 0) break;
         }
     } else {
-        int depth = 0; bool seen = false;
+        int depth = 0; bool seen = false, in_blk = false;
         for (uint32_t li = start - 1; li < nlines; li++) {
             uint32_t off = flines[li], end = flines[li + 1];
-            bool in_sq = false, in_dq = false;
+            bool in_sq = false, in_dq = false, in_bt = false;
             for (uint32_t k = off; k < end; k++) {
                 char ch = (char)fbuf[k];
-                if (ch == '\\' && (in_sq || in_dq) && k + 1 < end) { k++; continue; }
-                if (!in_dq && ch == '\'') in_sq = !in_sq;
-                else if (!in_sq && ch == '"') in_dq = !in_dq;
-                else if (!in_sq && !in_dq) {
+                if (in_blk) {
+                    if (ch == '*' && k + 1 < end && fbuf[k + 1] == '/') { in_blk = false; k++; }
+                    continue;
+                }
+                if (ch == '\\' && (in_sq || in_dq || in_bt) && k + 1 < end) { k++; continue; }
+                if (!in_dq && !in_bt && ch == '\'') in_sq = !in_sq;
+                else if (!in_sq && !in_bt && ch == '"') in_dq = !in_dq;
+                else if (!in_sq && !in_dq && ch == '`') in_bt = !in_bt;
+                else if (!in_sq && !in_dq && !in_bt) {
                     if (ch == '/' && k + 1 < end && fbuf[k + 1] == '/') break;
+                    if (ch == '/' && k + 1 < end && fbuf[k + 1] == '*') { in_blk = true; k++; continue; }
                     if (ch == '{') { depth++; seen = true; }
                     else if (ch == '}') depth--;
                 }

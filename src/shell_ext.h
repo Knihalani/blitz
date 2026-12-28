@@ -3,7 +3,12 @@
 
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <time.h>
 #include "git_native.h"
+
+static inline void shbuf_puts(ShBuf *b, const char *s) {
+    if (s) shbuf_push(b, s, strlen(s));
+}
 
 /* Included by src/shell.c after ShBuf, ShCmd, sh_read_file, write_all, blitz_shell_eval */
 
@@ -155,6 +160,66 @@ static void sh_cat_with_delta(BlitzShell *sh, const char *path,
         slot->len = 0;
     }
     slot->hash = h;
+}
+
+/* Cross-invocation @delta dedup for standalone `blitz-sh -C`.
+ * Runs the command fresh every time (zero staleness), then checks whether
+ * (cwd, script) produced the exact same >=384B output within the last 180s.
+ * Disable with BLITZ_DELTA=0 or BLITZ_RAW=1. */
+static bool sh_cross_delta_try_collapse(const char *script, const char *data, size_t len, int rc, ShBuf *stub_out) {
+    if (rc != 0 || len < 384 || !script || !data) return false;
+    const char *ed = getenv("BLITZ_DELTA");
+    if (ed && ed[0] == '0') return false;
+    const char *er = getenv("BLITZ_RAW");
+    if (er && er[0] == '1') return false;
+
+    char cwd[1024];
+    if (!getcwd(cwd, sizeof(cwd))) return false;
+    uint64_t k = blitz_hash64(cwd, strlen(cwd)) ^ (blitz_hash64(script, strlen(script)) * 0x9e3779b97f4a7c15ULL);
+    uint64_t h = blitz_hash64(data, len);
+    uint32_t nlines = 0;
+    for (size_t i = 0; i < len; i++) if (data[i] == '\n') nlines++;
+    if (len > 0 && data[len - 1] != '\n') nlines++;
+
+    char ddir[96], fpath[144];
+    snprintf(ddir, sizeof(ddir), "/tmp/blitz-delta-%u", (unsigned)getuid());
+    mkdir(ddir, 0700);
+    snprintf(fpath, sizeof(fpath), "%s/%016llx.h", ddir, (unsigned long long)k);
+
+    typedef struct { uint64_t hash; uint64_t ts; uint32_t lines; uint32_t bytes; } ShCrossDeltaRec;
+    uint64_t now = (uint64_t)time(NULL);
+    bool unchanged = false;
+    uint64_t dt = 0;
+
+    int fd = open(fpath, O_RDONLY);
+    if (fd >= 0) {
+        ShCrossDeltaRec prev;
+        if (read(fd, &prev, sizeof(prev)) == (ssize_t)sizeof(prev)) {
+            if (prev.hash == h && prev.bytes == (uint32_t)len && now >= prev.ts && (now - prev.ts) <= 180) {
+                unchanged = true;
+                dt = now - prev.ts;
+            }
+        }
+        close(fd);
+    }
+
+    ShCrossDeltaRec cur = { h, now, nlines, (uint32_t)len };
+    int wfd = open(fpath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (wfd >= 0) {
+        ssize_t wr = write(wfd, &cur, sizeof(cur));
+        (void)wr;
+        close(wfd);
+    }
+
+    if (unchanged) {
+        char msg[160];
+        int mn = snprintf(msg, sizeof(msg),
+            "@unchanged (%u lines, %u bytes identical to %llus ago; BLITZ_RAW=1 for full)\n",
+            nlines, (unsigned)len, (unsigned long long)dt);
+        if (mn > 0) shbuf_push(stub_out, msg, (size_t)mn);
+        return true;
+    }
+    return false;
 }
 
 /* =========================================================================
@@ -1333,7 +1398,7 @@ static int sh_try_py_daemon(const char *code, size_t code_len, ShBuf *out) {
         strstr(code, "sys.stdin") || strstr(code, "input(") || strstr(code, "sys.argv"))
         return -1;
 
-    char spath[128];
+    char spath[64];
     snprintf(spath, sizeof(spath), "/tmp/blitz-py-%u.sock", (unsigned)getuid());
 
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -1341,7 +1406,7 @@ static int sh_try_py_daemon(const char *code, size_t code_len, ShBuf *out) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", spath);
+    memcpy(addr.sun_path, spath, strlen(spath) + 1);
 
     if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         close(s);
@@ -1401,6 +1466,144 @@ static int sh_try_py_daemon(const char *code, size_t code_len, ShBuf *out) {
                 /* Use normal python3 so stdlib site-packages (pandas/yaml/etc) are available */
                 args[1] = "-c"; args[2] = (char *)DAEMON_PY; args[3] = spath; args[4] = NULL;
                 execvp("python3", args);
+                _exit(127);
+            }
+            _exit(0);
+        } else if (p > 0) {
+            int st = 0;
+            waitpid(p, &st, 0);
+        }
+        return -1;
+    }
+
+    char cwd[1024];
+    if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, ".");
+    uint32_t hdr[2] = { (uint32_t)strlen(cwd), (uint32_t)code_len };
+    if (!sh_write_exact(s, hdr, 8) ||
+        !sh_write_exact(s, cwd, hdr[0]) ||
+        !sh_write_exact(s, code, hdr[1])) {
+        close(s);
+        return -1;
+    }
+    uint8_t rhdr[8];
+    if (!sh_read_exact(s, rhdr, 8)) { close(s); return -1; }
+    int32_t rc = 0; uint32_t olen = 0;
+    memcpy(&rc, rhdr, 4);
+    memcpy(&olen, rhdr + 4, 4);
+    if (olen > 16U * 1024U * 1024U) { close(s); return -1; }
+    if (olen > 0) {
+        char *rb = (char *)malloc(olen);
+        if (!rb || !sh_read_exact(s, rb, olen)) { free(rb); close(s); return -1; }
+        shbuf_push(out, rb, olen);
+        free(rb);
+    }
+    close(s);
+    return (int)rc;
+}
+
+/* Accelerate `python3 <script.py>` via the cross-process warm Python daemon */
+static int sh_try_py_script_daemon(const char *path, ShBuf *out) {
+    if (!path) return -1;
+    size_t plen = strlen(path);
+    if (plen < 4 || strcmp(path + plen - 3, ".py") != 0) return -1;
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > 128 * 1024)
+        return -1;
+    ShBuf src = {0};
+    if (!sh_read_file(path, &src)) { shbuf_free(&src); return -1; }
+    if (memchr(src.data, 0, src.len) != NULL ||
+        strstr(src.data, "os._exit") || strstr(src.data, "os.fork") ||
+        strstr(src.data, "sys.stdin") || strstr(src.data, "input(") ||
+        strstr(src.data, "sys.argv") || strstr(src.data, "multiprocessing") ||
+        strstr(src.data, "threading")) {
+        shbuf_free(&src);
+        return -1;
+    }
+    char abs_p[PATH_MAX];
+    const char *use_p = realpath(path, abs_p) ? abs_p : path;
+    /* Wrap with __file__ and sys.path cleanup */
+    ShBuf wrapped = {0};
+    shbuf_puts(&wrapped, "import os as _bo, sys as _bs\n__file__ = ");
+    shbuf_putc(&wrapped, '\'');
+    for (const char *c = use_p; *c; c++) {
+        if (*c == '\'' || *c == '\\') shbuf_putc(&wrapped, '\\');
+        shbuf_putc(&wrapped, *c);
+    }
+    shbuf_puts(&wrapped, "'\n_bd = _bo.path.dirname(__file__)\n_bp = _bd not in _bs.path\nif _bp: _bs.path.insert(0, _bd)\ntry:\n");
+    /* Run via compile() so indentation of script is untouched */
+    shbuf_puts(&wrapped, "    exec(compile(open(__file__,'r',encoding='utf-8').read(), __file__, 'exec'), {'__name__':'__main__','__file__':__file__})\n");
+    shbuf_puts(&wrapped, "finally:\n    if _bp and _bd in _bs.path: _bs.path.remove(_bd)\n");
+    shbuf_free(&src);
+    int rc = sh_try_py_daemon(wrapped.data, wrapped.len, out);
+    shbuf_free(&wrapped);
+    return rc;
+}
+
+/* Auto-spawning cross-process warm Node.js daemon (/tmp/blitz-node-<uid>.sock). */
+static int sh_try_node_daemon(const char *code, size_t code_len, ShBuf *out) {
+    const char *dis = getenv("BLITZ_NODE_DAEMON");
+    if (dis && dis[0] == '0') return -1;
+    if (code_len == 0 || code_len > 256 * 1024) return -1;
+    if (strstr(code, "process.exit") || strstr(code, "process.stdin") ||
+        strstr(code, "setTimeout") || strstr(code, "setInterval") ||
+        strstr(code, "child_process") || strstr(code, "async ") ||
+        strstr(code, "await ")) return -1;
+
+    char spath[64];
+    snprintf(spath, sizeof(spath), "/tmp/blitz-node-%u.sock", (unsigned)getuid());
+
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) return -1;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, spath, strlen(spath) + 1);
+
+    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(s);
+        pid_t p = fork();
+        if (p == 0) {
+            if (fork() == 0) {
+                setsid();
+                int dn = open("/dev/null", O_RDWR);
+                if (dn >= 0) { dup2(dn, 0); dup2(dn, 1); dup2(dn, 2); if (dn > 2) close(dn); }
+                for (int fd = 3; fd < 64; fd++) close(fd);
+                static const char *DAEMON_JS =
+                    "const fs=require('fs'),net=require('net'),vm=require('vm'),util=require('util');\n"
+                    "const sp=process.argv[1];\n"
+                    "try{fs.unlinkSync(sp);}catch(e){}\n"
+                    "let timer=null;\n"
+                    "const srv=net.createServer((c)=>{\n"
+                    " if(timer) clearTimeout(timer);\n"
+                    " let buf=Buffer.alloc(0);\n"
+                    " c.on('data',(ch)=>{\n"
+                    "  buf=Buffer.concat([buf,ch]);\n"
+                    "  if(buf.length<8) return;\n"
+                    "  const cl=buf.readUInt32LE(0), kl=buf.readUInt32LE(4);\n"
+                    "  if(buf.length<8+cl+kl) return;\n"
+                    "  const cwd=buf.subarray(8,8+cl).toString('utf8');\n"
+                    "  const code=buf.subarray(8+cl,8+cl+kl).toString('utf8');\n"
+                    "  let out='', rc=0;\n"
+                    "  const origW=process.stdout.write.bind(process.stdout);\n"
+                    "  const origE=process.stderr.write.bind(process.stderr);\n"
+                    "  const cap=(s)=>{out+=typeof s==='string'?s:s.toString('utf8');return true;};\n"
+                    "  const con={log:(...a)=>{out+=util.format(...a)+'\\n';},error:(...a)=>{out+=util.format(...a)+'\\n';},warn:(...a)=>{out+=util.format(...a)+'\\n';}};\n"
+                    "  try{\n"
+                    "   process.chdir(cwd);\n"
+                    "   process.stdout.write=cap; process.stderr.write=cap;\n"
+                    "   vm.runInNewContext(code,{require,process,console:con,Buffer,URL,URLSearchParams,TextEncoder,TextDecoder});\n"
+                    "  }catch(e){ rc=1; out+=(e&&e.stack?e.stack:String(e))+'\\n'; }\n"
+                    "  finally{ process.stdout.write=origW; process.stderr.write=origE; }\n"
+                    "  const rb=Buffer.from(out,'utf8');\n"
+                    "  const rh=Buffer.alloc(8); rh.writeInt32LE(rc,0); rh.writeUInt32LE(rb.length,4);\n"
+                    "  c.end(Buffer.concat([rh,rb]));\n"
+                    "  timer=setTimeout(()=>{srv.close();try{fs.unlinkSync(sp);}catch(e){}process.exit(0);},60000);\n"
+                    " });\n"
+                    "});\n"
+                    "srv.listen(sp,()=>{try{fs.chmodSync(sp,0o600);}catch(e){}});\n"
+                    "timer=setTimeout(()=>{srv.close();try{fs.unlinkSync(sp);}catch(e){}process.exit(0);},60000);\n";
+                char *args[] = { "node", "-e", (char *)DAEMON_JS, spath, NULL };
+                execvp("node", args);
                 _exit(127);
             }
             _exit(0);
@@ -1685,6 +1888,10 @@ static int sh_try_warm_node(BlitzShell *sh, int argc, char **argv, ShBuf *out) {
     if (strstr(code, "process.exit") || strstr(code, "process.stdin") ||
         strstr(code, "setTimeout") || strstr(code, "setInterval") ||
         strstr(code, "child_process") || strstr(code, "async ")) return -1;
+    if (sh->node_pid <= 0) {
+        int drc = sh_try_node_daemon(code, strlen(code), out);
+        if (drc >= 0) return drc;
+    }
     if (!sh_node_worker_start(sh)) return -1;
     char cwd[1024];
     if (!getcwd(cwd, sizeof(cwd))) strcpy(cwd, ".");
@@ -2412,8 +2619,28 @@ static int sh_try_native_git_diff(int argc, char **argv, ShBuf *out) {
             size_t h_ac = ctx_pre + ma + ctx_suf;
             size_t h_b0 = pre - ctx_pre + 1;
             size_t h_bc = ctx_pre + mb + ctx_suf;
-            int ln = snprintf(hdr, sizeof(hdr), "@@ -%zu,%zu +%zu,%zu @@\n", h_a0, h_ac, h_b0, h_bc);
+            /* Match Git's default xdiff hunk-context header: nearest non-indented identifier line above hunk */
+            const char *ctx_p = NULL;
+            size_t ctx_n = 0;
+            for (size_t k = pre - ctx_pre; k-- > 0; ) {
+                if (la[k].n > 0) {
+                    unsigned char c0 = (unsigned char)la[k].p[0];
+                    if (isalpha(c0) || c0 == '_' || c0 == '$') {
+                        ctx_p = la[k].p;
+                        ctx_n = la[k].n > 80 ? 80 : la[k].n;
+                        while (ctx_n > 0 && (ctx_p[ctx_n - 1] == '\r' || ctx_p[ctx_n - 1] == ' ' || ctx_p[ctx_n - 1] == '\t'))
+                            ctx_n--;
+                        break;
+                    }
+                }
+            }
+            int ln = snprintf(hdr, sizeof(hdr), "@@ -%zu,%zu +%zu,%zu @@", h_a0, h_ac, h_b0, h_bc);
             if (ln > 0) shbuf_push(&tmp_out, hdr, (size_t)ln);
+            if (ctx_p && ctx_n > 0) {
+                shbuf_putc(&tmp_out, ' ');
+                shbuf_push(&tmp_out, ctx_p, ctx_n);
+            }
+            shbuf_putc(&tmp_out, '\n');
             for (size_t k = pre - ctx_pre; k < pre; k++) {
                 shbuf_putc(&tmp_out, ' '); shbuf_push(&tmp_out, la[k].p, la[k].n); shbuf_putc(&tmp_out, '\n');
             }
@@ -2455,6 +2682,75 @@ static int sh_try_native_git_diff(int argc, char **argv, ShBuf *out) {
     }
     if (tmp_out.len > 0) shbuf_push(out, tmp_out.data, tmp_out.len);
     shbuf_free(&tmp_out);
+    shbuf_free(&idx);
+    return 0;
+}
+
+/* Zero-fork `git status -s -uno` / `--short -uno` / `--porcelain -uno` (tracked modifications & deletions). */
+static int sh_try_native_git_status_short(int argc, char **argv, ShBuf *out) {
+    bool is_short = false, no_untracked = false;
+    for (int i = 2; i < argc; i++) {
+        if (strcmp(argv[i], "-s") == 0 || strcmp(argv[i], "--short") == 0 ||
+            strcmp(argv[i], "--porcelain") == 0) is_short = true;
+        else if (strcmp(argv[i], "-uno") == 0 || strcmp(argv[i], "--untracked-files=no") == 0)
+            no_untracked = true;
+        else return -1;
+    }
+    if (!is_short || !no_untracked) return -1;
+    struct stat idx_st;
+    uint32_t idx_mtime = (stat(".git/index", &idx_st) == 0) ? (uint32_t)BLITZ_ST_MTIME_SEC(idx_st) : 0;
+    ShBuf idx = {0};
+    if (!sh_read_file(".git/index", &idx) || idx.len < 12) { shbuf_free(&idx); return -1; }
+    const uint8_t *b = (const uint8_t *)idx.data;
+    if (memcmp(b, "DIRC", 4) != 0) { shbuf_free(&idx); return -1; }
+    uint32_t ver = git_be32(b + 4);
+    if (ver != 2 && ver != 3) { shbuf_free(&idx); return -1; }
+    uint32_t nent = git_be32(b + 8);
+    size_t off = 12;
+
+    ShBuf tmp = {0};
+    for (uint32_t e = 0; e < nent && off + 62 <= idx.len; e++) {
+        uint32_t mtime_s = git_be32(b + off + 8);
+        uint32_t fsize   = git_be32(b + off + 36);
+        const uint8_t *sha = b + off + 40;
+        uint16_t flags   = (uint16_t)((b[off + 60] << 8) | b[off + 61]);
+        size_t name_off  = off + 62;
+        if (ver == 3 && (flags & 0x4000)) name_off += 2;
+        if (name_off >= idx.len) break;
+        const char *name = (const char *)(b + name_off);
+        size_t nlen = strnlen(name, idx.len - name_off);
+        size_t entry_len = (name_off - off) + nlen + 1;
+        entry_len = (entry_len + 7) & ~(size_t)7;
+        off += entry_len;
+        if ((flags >> 12) & 3) { shbuf_free(&tmp); shbuf_free(&idx); return -1; }
+
+        struct stat st;
+        if (lstat(name, &st) != 0) {
+            shbuf_puts(&tmp, " D ");
+            shbuf_push(&tmp, name, nlen);
+            shbuf_putc(&tmp, '\n');
+            continue;
+        }
+        if (!S_ISREG(st.st_mode)) continue;
+        if ((uint32_t)st.st_size == fsize && (uint32_t)BLITZ_ST_MTIME_SEC(st) == mtime_s &&
+            mtime_s < idx_mtime) continue;
+        /* Verify content against index blob */
+        ShBuf cur = {0};
+        if (!sh_read_file(name, &cur)) { shbuf_free(&tmp); shbuf_free(&idx); return -1; }
+        char *old_data = NULL; size_t old_len = 0;
+        if (!sh_git_read_loose_blob(sha, &old_data, &old_len)) {
+            shbuf_free(&cur); shbuf_free(&tmp); shbuf_free(&idx); return -1;
+        }
+        bool changed = (old_len != cur.len) || (old_len > 0 && memcmp(old_data, cur.data, old_len) != 0);
+        free(old_data); shbuf_free(&cur);
+        if (changed) {
+            shbuf_puts(&tmp, " M ");
+            shbuf_push(&tmp, name, nlen);
+            shbuf_putc(&tmp, '\n');
+        }
+    }
+    if (tmp.len > 0) shbuf_push(out, tmp.data, tmp.len);
+    shbuf_free(&tmp);
     shbuf_free(&idx);
     return 0;
 }
