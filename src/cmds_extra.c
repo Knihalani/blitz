@@ -1549,39 +1549,124 @@ int cmd_j(int argc, char **argv) {
             out_flush(&ob);
             return 0;
         } else {
-            /* JSONL summary: row count + top-level keys from first record */
+            /* Full-scan JSONL summary: row count + every top-level key's presence, type & numeric range */
+            typedef struct {
+                char name[64];
+                uint64_t count;
+                uint64_t n_null;
+                bool has_int, has_float, has_str, has_bool, has_obj, has_arr;
+                double vmin, vmax;
+            } JKeyStat;
+            JKeyStat ks_arr[64];
+            int nk = 0;
             uint64_t rows = 0;
-            char first_line[4096] = {0};
             while (fgets(line, sizeof(line), f)) {
                 size_t ll = strlen(line);
                 while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
                 if (ll == 0) continue;
-                if (rows == 0) {
-                    size_t cp = ll < sizeof(first_line) - 1 ? ll : sizeof(first_line) - 1;
-                    memcpy(first_line, line, cp); first_line[cp] = '\0';
-                }
                 rows++;
+                const char *p = line;
+                int depth = 0;
+                while (*p) {
+                    if (*p == '{' || *p == '[') { depth++; p++; continue; }
+                    if (*p == '}' || *p == ']') { depth--; p++; continue; }
+                    if (*p == '"') {
+                        const char *ks = ++p;
+                        while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+                        const char *ke = p;
+                        if (*p == '"') p++;
+                        if (depth == 1) {
+                            const char *q = p;
+                            while (*q == ' ' || *q == '\t') q++;
+                            if (*q == ':') {
+                                q++;
+                                while (*q == ' ' || *q == '\t') q++;
+                                size_t kl = (size_t)(ke - ks);
+                                if (kl > 63) kl = 63;
+                                int idx = -1;
+                                for (int k = 0; k < nk; k++) {
+                                    if (strlen(ks_arr[k].name) == kl && memcmp(ks_arr[k].name, ks, kl) == 0) {
+                                        idx = k; break;
+                                    }
+                                }
+                                if (idx < 0 && nk < 64) {
+                                    idx = nk++;
+                                    memset(&ks_arr[idx], 0, sizeof(JKeyStat));
+                                    memcpy(ks_arr[idx].name, ks, kl);
+                                    ks_arr[idx].name[kl] = '\0';
+                                    ks_arr[idx].vmin = 1e300;
+                                    ks_arr[idx].vmax = -1e300;
+                                }
+                                if (idx >= 0) {
+                                    JKeyStat *st = &ks_arr[idx];
+                                    st->count++;
+                                    if (*q == '"') {
+                                        st->has_str = true;
+                                        q++;
+                                        while (*q && *q != '"') { if (*q == '\\' && q[1]) q++; q++; }
+                                        if (*q == '"') q++;
+                                    } else if (*q == '{') {
+                                        st->has_obj = true;
+                                    } else if (*q == '[') {
+                                        st->has_arr = true;
+                                    } else if (strncmp(q, "null", 4) == 0) {
+                                        st->n_null++; q += 4;
+                                    } else if (strncmp(q, "true", 4) == 0) {
+                                        st->has_bool = true; q += 4;
+                                    } else if (strncmp(q, "false", 5) == 0) {
+                                        st->has_bool = true; q += 5;
+                                    } else if (*q == '-' || (*q >= '0' && *q <= '9')) {
+                                        char *ep = NULL;
+                                        double dv = strtod(q, &ep);
+                                        if (ep && ep > q) {
+                                            bool is_f = false;
+                                            for (const char *r = q; r < ep; r++)
+                                                if (*r == '.' || *r == 'e' || *r == 'E') is_f = true;
+                                            if (is_f) st->has_float = true;
+                                            else st->has_int = true;
+                                            if (dv < st->vmin) st->vmin = dv;
+                                            if (dv > st->vmax) st->vmax = dv;
+                                            q = ep;
+                                        }
+                                    }
+                                    p = q;
+                                    continue;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    p++;
+                }
             }
             fclose(f);
-            out_str(&ob, files[0]); out_str(&ob, ": "); out_u64(&ob, rows); out_str(&ob, " jsonl rows\nkeys:");
-            const char *p = first_line; int depth = 0, nk = 0;
-            while (*p && nk < 32) {
-                if (*p == '{') depth++;
-                else if (*p == '}') depth--;
-                else if (*p == '"' && depth == 1) {
-                    const char *ks = ++p;
-                    while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
-                    const char *ke = p;
-                    if (*p == '"') p++;
-                    while (*p == ' ' || *p == '\t') p++;
-                    if (*p == ':') {
-                        out_char(&ob, ' ');
-                        out_bytes(&ob, ks, (size_t)(ke - ks));
-                        nk++;
-                    }
-                    continue;
+            out_str(&ob, files[0]); out_str(&ob, ": "); out_u64(&ob, rows);
+            out_str(&ob, " jsonl rows, "); out_u64(&ob, (uint64_t)nk); out_str(&ob, " keys\n");
+            for (int k = 0; k < nk; k++) {
+                JKeyStat *st = &ks_arr[k];
+                if (k > 0) out_str(&ob, "  ");
+                out_str(&ob, st->name); out_char(&ob, ':');
+                int types = (st->has_int || st->has_float) + st->has_str + st->has_bool + st->has_obj + st->has_arr;
+                if (types == 0) out_str(&ob, "null");
+                else if (types > 1) out_str(&ob, "mixed");
+                else if (st->has_str) out_str(&ob, "str");
+                else if (st->has_bool) out_str(&ob, "bool");
+                else if (st->has_obj) out_str(&ob, "obj");
+                else if (st->has_arr) out_str(&ob, "arr");
+                else if (st->has_float) {
+                    char rb[64];
+                    snprintf(rb, sizeof(rb), "float[%.2f..%.2f]", st->vmin, st->vmax);
+                    out_str(&ob, rb);
+                } else {
+                    char rb[64];
+                    snprintf(rb, sizeof(rb), "int[%lld..%lld]", (long long)st->vmin, (long long)st->vmax);
+                    out_str(&ob, rb);
                 }
-                p++;
+                if (st->count < rows) {
+                    out_char(&ob, '('); out_u64(&ob, st->count); out_char(&ob, '/'); out_u64(&ob, rows); out_char(&ob, ')');
+                } else if (st->n_null > 0) {
+                    out_char(&ob, '('); out_u64(&ob, st->n_null); out_str(&ob, " null)");
+                }
             }
             out_char(&ob, '\n');
             out_flush(&ob);

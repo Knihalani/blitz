@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.5.0|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.6.0|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1375,6 +1375,58 @@ if echo "$JS_OUT" | grep -q "3 rows, 3 cols" && echo "$JS_OUT" | grep -q "id:int
     PASS=$((PASS + 1)); echo "  [PASS] Compute-local j --summary: compact CSV schema + min/max + null count"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] j --summary ($JS_OUT)"
+fi
+# 105. v1.6.0: Insertion-aware line-level @delta (inserting 1 line at top does NOT drift!)
+python3 -c "print('\n'.join(f'line_{i:02d}: ' + 'x'*32 for i in range(30)))" > "$COLD_DIR/ins.txt"
+./bin/blitz-sh -C "cat '$COLD_DIR/ins.txt'" >/dev/null
+python3 -c "p='$COLD_DIR/ins.txt'; s=open(p).read(); open(p,'w').write('INSERTED_TOP_LINE\n'+s)"
+INS_D=$(./bin/blitz-sh -C "cat '$COLD_DIR/ins.txt'")
+if echo "$INS_D" | grep -q "^@delta " && echo "$INS_D" | grep -q "L1+ INSERTED_TOP_LINE" && ! echo "$INS_D" | grep -q "line_05:"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Insertion-aware @delta: 1-line top insert emits only L1+ (0 drift)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Insertion-aware @delta ($INS_D)"
+fi
+# 106. v1.6.0: ccache header-edit invalidation + implicit -o
+mkdir -p "$COLD_DIR/cc2"
+printf '#define MAGIC_VAL 11\n' > "$COLD_DIR/cc2/cfg.h"
+printf '#include "cfg.h"\nint main(void){return MAGIC_VAL;}\n' > "$COLD_DIR/cc2/t.c"
+(cd "$COLD_DIR/cc2" && "$BLITZ_BIN/blitz-sh" -c "gcc -O2 -c t.c && gcc t.o -o run1")
+RC1=$("$COLD_DIR/cc2/run1"; echo $?)
+printf '#define MAGIC_VAL 22\n' > "$COLD_DIR/cc2/cfg.h"
+(cd "$COLD_DIR/cc2" && "$BLITZ_BIN/blitz-sh" -c "gcc -O2 -c t.c && gcc t.o -o run2")
+RC2=$("$COLD_DIR/cc2/run2"; echo $?)
+if [ "$RC1" = "11" ] && [ "$RC2" = "22" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] ccache: implicit -o & same-second header-edit invalidation (11 -> 22)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] ccache invalidation ($RC1 -> $RC2)"
+fi
+# 107. v1.6.0: Full-scan JSONL `j --summary` (sparse keys, types, numeric ranges)
+printf '{"id":1,"ms":12.5,"ok":true}\n{"id":2,"ms":45.0,"ok":false,"err":"timeout"}\n{"id":3,"ms":20.0,"ok":true}\n' > "$COLD_DIR/ev.jsonl"
+JL_OUT=$(./bin/blitz j --summary "$COLD_DIR/ev.jsonl")
+if echo "$JL_OUT" | grep -q "3 jsonl rows, 4 keys" && echo "$JL_OUT" | grep -q "id:int\[1\.\.3\]" && echo "$JL_OUT" | grep -q "err:str(1/3)"; then
+    PASS=$((PASS + 1)); echo "  [PASS] j --summary JSONL: full-scan types, ranges & sparse-key counts"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] j --summary JSONL ($JL_OUT)"
+fi
+# 108. v1.6.0: -C timestamped log-level aggregation
+python3 -c "
+for i in range(120):
+    if i in (20, 75): print(f'2026-12-28T10:00:{i%60:02d}Z ERROR db timeout shard 4')
+    elif i == 50: print(f'2026-12-28T10:00:{i%60:02d}Z WARN retry queue 80%')
+    else: print(f'2026-12-28T10:00:{i%60:02d}Z INFO handled request id={i} ok=true')
+" > "$COLD_DIR/app.log"
+LG_OUT=$(./bin/blitz-sh -C "cat '$COLD_DIR/app.log'")
+if echo "$LG_OUT" | grep -q "log summary: 120 lines | ERROR=2 WARN=1 INFO=117" && echo "$LG_OUT" | grep -q "\[x2\] .*ERROR db timeout shard 4"; then
+    PASS=$((PASS + 1)); echo "  [PASS] -C log aggregator: exact level counts + deduplicated ERROR/WARN"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] -C log aggregator ($LG_OUT)"
+fi
+# 109. v1.6.0: Zero-fork jq accelerator & POSIX ${VAR##*/}/${VAR%.*}/${VAR:=def}
+JQ_OUT=$(./bin/blitz-sh -c 'P="/a/b/file.tar.gz"; echo "${P##*/}|${P%.*}|${P%%.*}|${UNSET_V:=ok}|$UNSET_V"; printf "{\"a\":{\"b\":\"hi\"},\"c\":3}" | jq -r .a.b; printf "[10,20,30]" | jq length')
+if [ "$JQ_OUT" = "$(printf 'file.tar.gz|/a/b/file.tar|/a/b/file|ok|ok\nhi\n3')" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: zero-fork jq (.a.b / length) & \${VAR##*/} \${VAR%.*} \${VAR:=def}"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell jq / param expansion ($JQ_OUT)"
 fi
 rm -rf "$COLD_DIR"
 

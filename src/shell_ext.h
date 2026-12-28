@@ -211,46 +211,107 @@ static bool sh_cross_delta_try_collapse(const char *script, const char *data, si
     if (try_line_delta) {
         ShBuf prev_buf = {0};
         if (sh_read_file(ppath, &prev_buf) && prev_buf.len >= 512 && prev_buf.len <= 32768) {
-            ShBuf diff = {0};
-            size_t op = 0, np = 0, same = 0, total = 0, lno = 0;
-            while (op < prev_buf.len || np < len) {
-                lno++;
-                const char *onl = op < prev_buf.len ? (const char *)memchr(prev_buf.data + op, '\n', prev_buf.len - op) : NULL;
-                const char *nnl = np < len ? (const char *)memchr(data + np, '\n', len - np) : NULL;
-                size_t olen = op < prev_buf.len ? (onl ? (size_t)(onl - (prev_buf.data + op)) : prev_buf.len - op) : 0;
-                size_t nlen = np < len ? (nnl ? (size_t)(nnl - (data + np)) : len - np) : 0;
-                bool has_o = (op < prev_buf.len), has_n = (np < len);
-                total++;
-                if (has_o && has_n && olen == nlen && (olen == 0 || memcmp(prev_buf.data + op, data + np, olen) == 0)) {
-                    same++;
-                } else {
-                    char lb[32];
-                    if (has_o) {
-                        int lbn = snprintf(lb, sizeof(lb), "L%zu- ", lno);
-                        if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
-                        shbuf_push(&diff, prev_buf.data + op, olen);
-                        shbuf_putc(&diff, '\n');
+            typedef struct { const char *p; size_t l; uint64_t h; } DeltaLine;
+            size_t oc = 0, nc = 0, ocap = 64, ncap = 64;
+            DeltaLine *ol = (DeltaLine *)malloc(ocap * sizeof(DeltaLine));
+            DeltaLine *nl = (DeltaLine *)malloc(ncap * sizeof(DeltaLine));
+            if (ol && nl) {
+                for (size_t pos = 0; pos < prev_buf.len; ) {
+                    const char *e = (const char *)memchr(prev_buf.data + pos, '\n', prev_buf.len - pos);
+                    size_t ll = e ? (size_t)(e - (prev_buf.data + pos)) : (prev_buf.len - pos);
+                    if (oc == ocap) { ocap *= 2; ol = (DeltaLine *)realloc(ol, ocap * sizeof(DeltaLine)); }
+                    ol[oc++] = (DeltaLine){ prev_buf.data + pos, ll, blitz_hash64(prev_buf.data + pos, ll) };
+                    pos = e ? (size_t)(e - prev_buf.data) + 1 : prev_buf.len;
+                }
+                for (size_t pos = 0; pos < len; ) {
+                    const char *e = (const char *)memchr(data + pos, '\n', len - pos);
+                    size_t ll = e ? (size_t)(e - (data + pos)) : (len - pos);
+                    if (nc == ncap) { ncap *= 2; nl = (DeltaLine *)realloc(nl, ncap * sizeof(DeltaLine)); }
+                    nl[nc++] = (DeltaLine){ data + pos, ll, blitz_hash64(data + pos, ll) };
+                    pos = e ? (size_t)(e - data) + 1 : len;
+                }
+                /* O(N) common prefix & suffix trim + 32-line lookahead alignment (handles insertions/deletions) */
+                size_t pref = 0;
+                while (pref < oc && pref < nc && ol[pref].h == nl[pref].h && ol[pref].l == nl[pref].l &&
+                       (ol[pref].l == 0 || memcmp(ol[pref].p, nl[pref].p, ol[pref].l) == 0)) pref++;
+                size_t suff = 0;
+                while (suff < (oc - pref) && suff < (nc - pref) &&
+                       ol[oc - 1 - suff].h == nl[nc - 1 - suff].h &&
+                       ol[oc - 1 - suff].l == nl[nc - 1 - suff].l &&
+                       (ol[oc - 1 - suff].l == 0 || memcmp(ol[oc - 1 - suff].p, nl[nc - 1 - suff].p, ol[oc - 1 - suff].l) == 0)) suff++;
+
+                ShBuf diff = {0};
+                size_t same = pref + suff;
+                size_t oi = pref, oe = oc - suff;
+                size_t ni = pref, ne = nc - suff;
+                while (oi < oe || ni < ne) {
+                    if (oi < oe && ni < ne && ol[oi].h == nl[ni].h && ol[oi].l == nl[ni].l &&
+                        (ol[oi].l == 0 || memcmp(ol[oi].p, nl[ni].p, ol[oi].l) == 0)) {
+                        same++; oi++; ni++;
+                        continue;
                     }
-                    if (has_n) {
-                        int lbn = snprintf(lb, sizeof(lb), "L%zu+ ", lno);
-                        if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
-                        shbuf_push(&diff, data + np, nlen);
-                        shbuf_putc(&diff, '\n');
+                    /* Lookahead up to 32 lines to resync after insertions or deletions */
+                    size_t ins_k = 0, del_k = 0;
+                    if (oi < oe && ni < ne) {
+                        for (size_t k = 1; k <= 32; k++) {
+                            if (ni + k < ne && ol[oi].h == nl[ni + k].h && ol[oi].l == nl[ni + k].l &&
+                                (ol[oi].l == 0 || memcmp(ol[oi].p, nl[ni + k].p, ol[oi].l) == 0)) {
+                                ins_k = k; break;
+                            }
+                            if (oi + k < oe && ol[oi + k].h == nl[ni].h && ol[oi + k].l == nl[ni].l &&
+                                (ol[oi + k].l == 0 || memcmp(ol[oi + k].p, nl[ni].p, ol[oi + k].l) == 0)) {
+                                del_k = k; break;
+                            }
+                        }
+                    }
+                    char lb[32];
+                    if (ins_k > 0) {
+                        for (size_t k = 0; k < ins_k; k++) {
+                            int lbn = snprintf(lb, sizeof(lb), "L%zu+ ", ni + 1);
+                            if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
+                            shbuf_push(&diff, nl[ni].p, nl[ni].l);
+                            shbuf_putc(&diff, '\n');
+                            ni++;
+                        }
+                    } else if (del_k > 0) {
+                        for (size_t k = 0; k < del_k; k++) {
+                            int lbn = snprintf(lb, sizeof(lb), "L%zu- ", oi + 1);
+                            if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
+                            shbuf_push(&diff, ol[oi].p, ol[oi].l);
+                            shbuf_putc(&diff, '\n');
+                            oi++;
+                        }
+                    } else {
+                        if (oi < oe) {
+                            int lbn = snprintf(lb, sizeof(lb), "L%zu- ", oi + 1);
+                            if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
+                            shbuf_push(&diff, ol[oi].p, ol[oi].l);
+                            shbuf_putc(&diff, '\n');
+                            oi++;
+                        }
+                        if (ni < ne) {
+                            int lbn = snprintf(lb, sizeof(lb), "L%zu+ ", ni + 1);
+                            if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
+                            shbuf_push(&diff, nl[ni].p, nl[ni].l);
+                            shbuf_putc(&diff, '\n');
+                            ni++;
+                        }
                     }
                 }
-                if (has_o) op = onl ? (size_t)(onl - prev_buf.data) + 1 : prev_buf.len;
-                if (has_n) np = nnl ? (size_t)(nnl - data) + 1 : len;
+                size_t total = oc > nc ? oc : nc;
+                if (total > 0 && same * 100 >= total * 65 && diff.len > 0 && diff.len + 128 < len / 2) {
+                    char msg[192];
+                    int mn = snprintf(msg, sizeof(msg),
+                        "@delta (changed lines vs %llus ago; %zu/%zu lines unchanged; BLITZ_RAW=1 for full)\n",
+                        (unsigned long long)dt, same, total);
+                    if (mn > 0) shbuf_push(stub_out, msg, (size_t)mn);
+                    shbuf_push(stub_out, diff.data, diff.len);
+                    emitted_delta = true;
+                }
+                shbuf_free(&diff);
             }
-            if (total > 0 && same * 100 >= total * 65 && diff.len > 0 && diff.len + 128 < len / 2) {
-                char msg[192];
-                int mn = snprintf(msg, sizeof(msg),
-                    "@delta (changed lines vs %llus ago; %zu/%zu lines unchanged; BLITZ_RAW=1 for full)\n",
-                    (unsigned long long)dt, same, total);
-                if (mn > 0) shbuf_push(stub_out, msg, (size_t)mn);
-                shbuf_push(stub_out, diff.data, diff.len);
-                emitted_delta = true;
-            }
-            shbuf_free(&diff);
+            free(ol);
+            free(nl);
         }
         shbuf_free(&prev_buf);
     }
@@ -2901,7 +2962,8 @@ static int sh_try_native_git_status_short(int argc, char **argv, ShBuf *out) {
 /* Content-addressed C/C++ object compiler cache (`gcc/cc/clang/g++ -c ... -o out.o`).
  * Keyed on compiler + flags + full source file content + local tree fingerprint.
  * Disable with BLITZ_CCACHE=0. */
-/* Fingerprint only .h/.hpp header files so .o outputs never invalidate ccache */
+/* Fingerprint only .h/.hpp header files (including content hash for <=64KB headers
+ * so same-second/same-size header edits always invalidate, while .o outputs never do) */
 static uint64_t sh_header_fingerprint(const char *dir, int depth) {
     if (depth < 0) return 0;
     DIR *d = opendir(dir);
@@ -2923,6 +2985,12 @@ static uint64_t sh_header_fingerprint(const char *dir, int depth) {
                 (nl >= 4 && strcmp(ent->d_name + nl - 4, ".hpp") == 0)) {
                 h ^= blitz_hash64(ent->d_name, nl);
                 h ^= ((uint64_t)BLITZ_ST_MTIME_SEC(st) << 20) ^ (uint64_t)st.st_size;
+                if (st.st_size > 0 && st.st_size <= 65536) {
+                    ShBuf hb = {0};
+                    if (sh_read_file(sub, &hb) && hb.len > 0)
+                        h ^= blitz_hash64(hb.data, hb.len) * 0x517cc1b727220a95ULL;
+                    shbuf_free(&hb);
+                }
                 h *= 0x100000001b3ULL;
             }
         }
@@ -2931,10 +2999,10 @@ static uint64_t sh_header_fingerprint(const char *dir, int depth) {
     return h;
 }
 
-static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], const char **out_obj_path) {
+static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], char obj_path_out[PATH_MAX]) {
     const char *dis = getenv("BLITZ_CCACHE");
     if (dis && dis[0] == '0') return false;
-    if (argc < 4) return false;
+    if (argc < 3) return false;
     const char *cc = argv[0];
     if (strcmp(cc, "gcc") != 0 && strcmp(cc, "cc") != 0 &&
         strcmp(cc, "clang") != 0 && strcmp(cc, "g++") != 0 && strcmp(cc, "c++") != 0)
@@ -2942,10 +3010,21 @@ static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], const
     bool has_c = false;
     const char *src_path = NULL;
     const char *obj_path = NULL;
+    const char *inc_dirs[16];
+    int n_inc = 0;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "-c") == 0) { has_c = true; continue; }
         if (strcmp(a, "-o") == 0 && i + 1 < argc) { obj_path = argv[++i]; continue; }
+        if (strcmp(a, "-I") == 0 && i + 1 < argc) {
+            if (n_inc < 16) inc_dirs[n_inc++] = argv[++i];
+            else i++;
+            continue;
+        }
+        if (strncmp(a, "-I", 2) == 0 && a[2] != '\0') {
+            if (n_inc < 16) inc_dirs[n_inc++] = a + 2;
+            continue;
+        }
         if (strcmp(a, "-E") == 0 || strcmp(a, "-S") == 0 ||
             strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0 ||
             strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0) return false;
@@ -2959,7 +3038,18 @@ static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], const
             else return false;
         }
     }
-    if (!has_c || !src_path || !obj_path) return false;
+    if (!has_c || !src_path) return false;
+    if (obj_path) {
+        snprintf(obj_path_out, PATH_MAX, "%s", obj_path);
+    } else {
+        /* Implicit output: basename(src) with extension replaced by .o */
+        const char *base = strrchr(src_path, '/');
+        base = base ? base + 1 : src_path;
+        const char *dot = strrchr(base, '.');
+        size_t stem = dot ? (size_t)(dot - base) : strlen(base);
+        if (stem == 0 || stem + 3 >= PATH_MAX) return false;
+        snprintf(obj_path_out, PATH_MAX, "%.*s.o", (int)stem, base);
+    }
     ShBuf src = {0};
     if (!sh_read_file(src_path, &src) || src.len == 0 || src.len > 4 * 1024 * 1024) {
         shbuf_free(&src);
@@ -2973,8 +3063,10 @@ static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], const
     }
     uint64_t h = blitz_hash64(kb.data, kb.len);
     h ^= blitz_hash64(src.data, src.len) * 0x9e3779b97f4a7c15ULL;
-    /* Include local .h/.hpp header fingerprint so any header edit invalidates */
     h ^= sh_header_fingerprint(".", 2) * 0xbf58476d1ce4e5b9ULL;
+    for (int i = 0; i < n_inc; i++) {
+        h ^= sh_header_fingerprint(inc_dirs[i], 2) * (0x94d049bb133111ebULL + (uint64_t)i);
+    }
     shbuf_free(&kb);
     shbuf_free(&src);
 
@@ -2982,22 +3074,275 @@ static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], const
     snprintf(cdir, sizeof(cdir), "/tmp/blitz-ccache-%u", (unsigned)getuid());
     mkdir(cdir, 0700);
     snprintf(cache_path, 160, "%s/%016llx.o", cdir, (unsigned long long)h);
-    *out_obj_path = obj_path;
     return true;
 }
 
+/* Atomic binary-safe object copy via temp file + rename (safe under parallel make -j) */
 static bool sh_ccache_copy(const char *src, const char *dst) {
     ShBuf b = {0};
     if (!sh_read_file(src, &b) || b.len == 0 || b.len > 16 * 1024 * 1024) {
         shbuf_free(&b);
         return false;
     }
-    int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    char tmp_dst[PATH_MAX];
+    int tn = snprintf(tmp_dst, sizeof(tmp_dst), "%s.btmp.%d", dst, (int)getpid());
+    if (tn <= 0 || (size_t)tn >= sizeof(tmp_dst)) { shbuf_free(&b); return false; }
+    int fd = open(tmp_dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd < 0) { shbuf_free(&b); return false; }
     bool ok = sh_write_exact(fd, b.data, b.len);
     close(fd);
     shbuf_free(&b);
-    return ok;
+    if (!ok) { unlink(tmp_dst); return false; }
+    if (rename(tmp_dst, dst) != 0) { unlink(tmp_dst); return false; }
+    return true;
+}
+
+/* Zero-fork in-process `jq` accelerator for the most common agent JSON queries:
+ *   jq [-r] '.key' / '.a.b.c' [file]
+ *   jq 'length' [file]
+ *   jq 'keys' [file]
+ *   jq [-r] '.[]' [file]
+ * Returns -1 to fall back seamlessly to the real `jq` binary for complex filters. */
+static const char *sh_jq_skip_ws(const char *p, const char *end) {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
+    return p;
+}
+
+static const char *sh_jq_skip_val(const char *p, const char *end) {
+    p = sh_jq_skip_ws(p, end);
+    if (p >= end) return end;
+    if (*p == '"') {
+        p++;
+        while (p < end && *p != '"') { if (*p == '\\' && p + 1 < end) p++; p++; }
+        return p < end ? p + 1 : end;
+    }
+    if (*p == '{' || *p == '[') {
+        int depth = 1;
+        p++;
+        while (p < end && depth > 0) {
+            if (*p == '"') {
+                p++;
+                while (p < end && *p != '"') { if (*p == '\\' && p + 1 < end) p++; p++; }
+                if (p < end) p++;
+                continue;
+            }
+            if (*p == '{' || *p == '[') depth++;
+            else if (*p == '}' || *p == ']') depth--;
+            p++;
+        }
+        return p;
+    }
+    while (p < end && *p != ',' && *p != '}' && *p != ']' &&
+           *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    return p;
+}
+
+static void sh_jq_emit_val(const char *vs, const char *ve, bool raw, ShBuf *out) {
+    while (ve > vs && (ve[-1] == ' ' || ve[-1] == '\t' || ve[-1] == '\n' || ve[-1] == '\r')) ve--;
+    if (raw && ve >= vs + 2 && vs[0] == '"' && ve[-1] == '"') {
+        for (const char *p = vs + 1; p < ve - 1; p++) {
+            if (*p == '\\' && p + 1 < ve - 1) {
+                p++;
+                if (*p == 'n') shbuf_putc(out, '\n');
+                else if (*p == 't') shbuf_putc(out, '\t');
+                else if (*p == 'r') shbuf_putc(out, '\r');
+                else shbuf_putc(out, *p);
+            } else shbuf_putc(out, *p);
+        }
+        shbuf_putc(out, '\n');
+    } else {
+        shbuf_push(out, vs, (size_t)(ve - vs));
+        shbuf_putc(out, '\n');
+    }
+}
+
+static int sh_jq_cmp_str(const void *a, const void *b) {
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static int accel_jq_v16(int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+    bool raw = false;
+    const char *expr = NULL;
+    const char *file = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-r") == 0 || strcmp(a, "--raw-output") == 0) { raw = true; continue; }
+        if (a[0] == '-') return -1;
+        if (!expr) expr = a;
+        else if (!file) file = a;
+        else return -1;
+    }
+    if (!expr) return -1;
+    ShBuf fbuf = {0};
+    const char *src = in;
+    size_t slen = in_len;
+    if (file) {
+        if (!sh_read_file(file, &fbuf)) return 2;
+        src = fbuf.data ? fbuf.data : "";
+        slen = fbuf.len;
+    } else if (!has_in) return -1;
+
+    const char *end = src + slen;
+    const char *p = sh_jq_skip_ws(src, end);
+    if (p >= end) { shbuf_free(&fbuf); return -1; }
+
+    /* Mode 1: `length` */
+    if (strcmp(expr, "length") == 0) {
+        uint64_t cnt = 0;
+        if (*p == '{' || *p == '[') {
+            char close_ch = (*p == '{') ? '}' : ']';
+            p = sh_jq_skip_ws(p + 1, end);
+            while (p < end && *p != close_ch) {
+                if (close_ch == '}') {
+                    if (*p != '"') { shbuf_free(&fbuf); return -1; }
+                    p = sh_jq_skip_val(p, end);
+                    p = sh_jq_skip_ws(p, end);
+                    if (p >= end || *p != ':') { shbuf_free(&fbuf); return -1; }
+                    p++;
+                }
+                p = sh_jq_skip_val(p, end);
+                cnt++;
+                p = sh_jq_skip_ws(p, end);
+                if (p < end && *p == ',') p = sh_jq_skip_ws(p + 1, end);
+            }
+            if (p >= end || *p != close_ch) { shbuf_free(&fbuf); return -1; }
+            p = sh_jq_skip_ws(p + 1, end);
+            if (p < end) { shbuf_free(&fbuf); return -1; } /* multiple JSON docs -> fallback */
+            char nb[32];
+            int nl = snprintf(nb, sizeof(nb), "%llu\n", (unsigned long long)cnt);
+            if (nl > 0) shbuf_push(out, nb, (size_t)nl);
+            shbuf_free(&fbuf);
+            return 0;
+        }
+        shbuf_free(&fbuf);
+        return -1;
+    }
+
+    /* Mode 2: `keys` on top-level object */
+    if (strcmp(expr, "keys") == 0 && *p == '{') {
+        char *keys[128];
+        int nk = 0;
+        p = sh_jq_skip_ws(p + 1, end);
+        while (p < end && *p != '}') {
+            if (*p != '"' || nk >= 128) { for (int i = 0; i < nk; i++) free(keys[i]); shbuf_free(&fbuf); return -1; }
+            const char *ks = p;
+            const char *ke = sh_jq_skip_val(p, end);
+            keys[nk++] = strndup(ks, (size_t)(ke - ks));
+            p = sh_jq_skip_ws(ke, end);
+            if (p >= end || *p != ':') { for (int i = 0; i < nk; i++) free(keys[i]); shbuf_free(&fbuf); return -1; }
+            p = sh_jq_skip_val(p + 1, end);
+            p = sh_jq_skip_ws(p, end);
+            if (p < end && *p == ',') p = sh_jq_skip_ws(p + 1, end);
+        }
+        if (p >= end || *p != '}' || sh_jq_skip_ws(p + 1, end) < end) {
+            for (int i = 0; i < nk; i++) free(keys[i]);
+            shbuf_free(&fbuf);
+            return -1;
+        }
+        qsort(keys, (size_t)nk, sizeof(char *), sh_jq_cmp_str);
+        if (nk == 0) {
+            shbuf_puts(out, "[]\n");
+        } else {
+            shbuf_puts(out, "[\n");
+            for (int i = 0; i < nk; i++) {
+                shbuf_puts(out, "  ");
+                shbuf_puts(out, keys[i]);
+                shbuf_puts(out, (i + 1 < nk) ? ",\n" : "\n");
+                free(keys[i]);
+            }
+            shbuf_puts(out, "]\n");
+        }
+        shbuf_free(&fbuf);
+        return 0;
+    }
+
+    /* Mode 3: `.[]` on flat JSON array */
+    if (strcmp(expr, ".[]") == 0 && *p == '[') {
+        p = sh_jq_skip_ws(p + 1, end);
+        ShBuf tmp = {0};
+        while (p < end && *p != ']') {
+            const char *vs = p;
+            const char *ve = sh_jq_skip_val(p, end);
+            if (*vs == '{' || *vs == '[') { shbuf_free(&tmp); shbuf_free(&fbuf); return -1; }
+            sh_jq_emit_val(vs, ve, raw, &tmp);
+            p = sh_jq_skip_ws(ve, end);
+            if (p < end && *p == ',') p = sh_jq_skip_ws(p + 1, end);
+        }
+        if (p >= end || *p != ']' || sh_jq_skip_ws(p + 1, end) < end) {
+            shbuf_free(&tmp); shbuf_free(&fbuf); return -1;
+        }
+        shbuf_push(out, tmp.data, tmp.len);
+        shbuf_free(&tmp);
+        shbuf_free(&fbuf);
+        return 0;
+    }
+
+    /* Mode 4: `.key` or `.a.b.c` dotted object path */
+    if (expr[0] == '.' && expr[1] != '\0' && *p == '{') {
+        for (const char *c = expr + 1; *c; c++) {
+            if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') ||
+                  (*c >= '0' && *c <= '9') || *c == '_' || *c == '.' || *c == '-')) {
+                shbuf_free(&fbuf);
+                return -1;
+            }
+        }
+        /* Ensure single JSON doc */
+        const char *doc_end = sh_jq_skip_val(p, end);
+        if (sh_jq_skip_ws(doc_end, end) < end) { shbuf_free(&fbuf); return -1; }
+
+        const char *cur = p, *cur_end = doc_end;
+        const char *ep = expr + 1;
+        while (*ep) {
+            const char *dot = strchr(ep, '.');
+            size_t seg_len = dot ? (size_t)(dot - ep) : strlen(ep);
+            if (seg_len == 0) { shbuf_free(&fbuf); return -1; }
+            cur = sh_jq_skip_ws(cur, cur_end);
+            if (cur >= cur_end || *cur != '{') {
+                shbuf_puts(out, "null\n");
+                shbuf_free(&fbuf);
+                return 0;
+            }
+            const char *q = sh_jq_skip_ws(cur + 1, cur_end);
+            bool found = false;
+            while (q < cur_end && *q != '}') {
+                if (*q != '"') { shbuf_free(&fbuf); return -1; }
+                const char *ks = q + 1;
+                const char *ke = sh_jq_skip_val(q, cur_end);
+                size_t kl = (ke >= ks + 1) ? (size_t)(ke - 1 - ks) : 0;
+                q = sh_jq_skip_ws(ke, cur_end);
+                if (q >= cur_end || *q != ':') { shbuf_free(&fbuf); return -1; }
+                const char *vs = sh_jq_skip_ws(q + 1, cur_end);
+                const char *ve = sh_jq_skip_val(vs, cur_end);
+                if (kl == seg_len && memcmp(ks, ep, seg_len) == 0) {
+                    cur = vs;
+                    cur_end = ve;
+                    found = true;
+                    break;
+                }
+                q = sh_jq_skip_ws(ve, cur_end);
+                if (q < cur_end && *q == ',') q = sh_jq_skip_ws(q + 1, cur_end);
+            }
+            if (!found) {
+                shbuf_puts(out, "null\n");
+                shbuf_free(&fbuf);
+                return 0;
+            }
+            ep = dot ? dot + 1 : ep + seg_len;
+        }
+        /* For nested object/array leaf, fall back to real jq for pretty-printing */
+        if (cur < cur_end && (*cur == '{' || *cur == '[')) {
+            shbuf_free(&fbuf);
+            return -1;
+        }
+        sh_jq_emit_val(cur, cur_end, raw, out);
+        shbuf_free(&fbuf);
+        return 0;
+    }
+
+    shbuf_free(&fbuf);
+    return -1;
 }
 
 #endif /* BLITZ_SHELL_EXT_H */

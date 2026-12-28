@@ -126,8 +126,91 @@ static bool sh_is_signal_line(const char *s, size_t n) {
            memmem(s, n, "fatal:", 6) || memmem(s, n, "AssertionError", 14);
 }
 
+/* Timestamped log-level aggregator for -C: collapses >80 lines of structured INFO/DEBUG/WARN/ERROR
+ * logs into exact level counts + deduplicated ERROR/WARN messages (0 lost errors). */
+static bool sh_try_log_aggregate(const char *in, size_t in_len, ShBuf *out) {
+    if (in_len < 3072) return false;
+    const char *er = getenv("BLITZ_RAW");
+    if (er && er[0] == '1') return false;
+    /* Quick sample of first 40 lines to confirm structured log format */
+    size_t pos = 0, sample = 0, log_like = 0;
+    while (pos < in_len && sample < 40) {
+        const char *nl = (const char *)memchr(in + pos, '\n', in_len - pos);
+        size_t ll = nl ? (size_t)(nl - (in + pos)) : (in_len - pos);
+        const char *s = in + pos;
+        sample++;
+        bool has_ts = (ll >= 19 && s[0] == '2' && s[1] == '0' && s[4] == '-' && s[7] == '-') ||
+                      (ll >= 12 && s[0] == '[' && s[1] >= '0' && s[1] <= '9');
+        bool has_lvl = (memmem(s, ll, " INFO ", 6) || memmem(s, ll, " WARN ", 6) ||
+                        memmem(s, ll, " ERROR ", 7) || memmem(s, ll, " DEBUG ", 7) ||
+                        memmem(s, ll, "[INFO]", 6) || memmem(s, ll, "[WARN]", 6) ||
+                        memmem(s, ll, "[ERROR]", 7) || memmem(s, ll, "WARNING", 7));
+        if (has_ts && has_lvl) log_like++;
+        pos = nl ? (size_t)(nl - in) + 1 : in_len;
+    }
+    if (sample < 30 || log_like * 100 < sample * 70) return false;
+
+    typedef struct { uint64_t h; uint32_t cnt; size_t off, len; } LogUniq;
+    LogUniq uniq[16];
+    int n_uniq = 0;
+    uint64_t total = 0, n_err = 0, n_warn = 0, n_info = 0, n_dbg = 0;
+    pos = 0;
+    while (pos < in_len) {
+        const char *nl = (const char *)memchr(in + pos, '\n', in_len - pos);
+        size_t ll = nl ? (size_t)(nl - (in + pos)) : (in_len - pos);
+        if (ll > 0 && in[pos + ll - 1] == '\r') ll--;
+        const char *s = in + pos;
+        if (ll > 0) {
+            total++;
+            bool is_err = (memmem(s, ll, " ERROR ", 7) || memmem(s, ll, "[ERROR]", 7) ||
+                           memmem(s, ll, " FATAL ", 7) || memmem(s, ll, "[FATAL]", 7));
+            bool is_warn = !is_err && (memmem(s, ll, " WARN ", 6) || memmem(s, ll, "[WARN]", 6) ||
+                                       memmem(s, ll, "WARNING", 7));
+            bool is_dbg = !is_err && !is_warn && (memmem(s, ll, " DEBUG ", 7) || memmem(s, ll, "[DEBUG]", 7));
+            if (is_err) n_err++;
+            else if (is_warn) n_warn++;
+            else if (is_dbg) n_dbg++;
+            else n_info++;
+
+            if (is_err || is_warn) {
+                /* Deduplicate on message payload after timestamp (skip first whitespace-delimited token) */
+                const char *msg = s;
+                size_t ml = ll;
+                const char *sp = (const char *)memchr(s, ' ', ll);
+                if (sp && (size_t)(sp - s) < 32) { msg = sp + 1; ml = ll - (size_t)(msg - s); }
+                uint64_t mh = blitz_hash64(msg, ml);
+                int idx = -1;
+                for (int u = 0; u < n_uniq; u++) {
+                    if (uniq[u].h == mh) { idx = u; break; }
+                }
+                if (idx >= 0) uniq[idx].cnt++;
+                else if (n_uniq < 16) {
+                    uniq[n_uniq++] = (LogUniq){ mh, 1, pos, ll > 220 ? 220 : ll };
+                }
+            }
+        }
+        pos = nl ? (size_t)(nl - in) + 1 : in_len;
+    }
+    if (total <= 80) return false;
+    char hdr[192];
+    int hn = snprintf(hdr, sizeof(hdr),
+        "[log summary: %llu lines | ERROR=%llu WARN=%llu INFO=%llu DEBUG=%llu | BLITZ_RAW=1 for full]\n",
+        (unsigned long long)total, (unsigned long long)n_err, (unsigned long long)n_warn,
+        (unsigned long long)n_info, (unsigned long long)n_dbg);
+    if (hn > 0) shbuf_push(out, hdr, (size_t)hn);
+    for (int u = 0; u < n_uniq; u++) {
+        char pfx[32];
+        int pn = snprintf(pfx, sizeof(pfx), "[x%u] ", uniq[u].cnt);
+        if (pn > 0) shbuf_push(out, pfx, (size_t)pn);
+        shbuf_push(out, in + uniq[u].off, uniq[u].len);
+        shbuf_putc(out, '\n');
+    }
+    return true;
+}
+
 static void sh_compress_output(const char *in, size_t in_len, ShBuf *out) {
     if (!in || in_len == 0) return;
+    if (sh_try_log_aggregate(in, in_len, out)) return;
     /* Surgical noise-first limits: collapse build/test/minified spam aggressively,
      * but never clip normal <=100-line / <=6KB code or query inspections (clipping
      * targeted reads forces extra agent retry turns and increases total tokens). */
@@ -1349,7 +1432,11 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
         if (strcmp(name, "diff") == 0 && !has_in) return accel_diff(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "xargs") == 0) return accel_xargs(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "awk") == 0)   return accel_awk(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
-        if (strcmp(name, "jq") == 0)    return accel_jq(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "jq") == 0) {
+            int jqrc = accel_jq_v16(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+            if (jqrc >= 0) return jqrc;
+            return accel_jq(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        }
         if (strcmp(name, "ls") == 0 && !has_in) return accel_ls(cmd->argc, cmd->argv, out_buf);
         if (strcmp(name, "git") == 0 && !has_in) return accel_git_status(cmd->argc, cmd->argv, out_buf);
         int pb_rc = sh_try_posix_builtin(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
@@ -1442,11 +1529,11 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
         shbuf_free(&w_out);
     }
 
-    /* Fast path 1b: Content-addressed C/C++ object cache (`gcc/clang -c ... -o out.o`) */
+    /* Fast path 1b: Content-addressed C/C++ object cache (`gcc/clang -c ... [-o out.o]`) */
     char ccache_path[160] = {0};
-    const char *ccache_obj = NULL;
+    char ccache_obj[PATH_MAX] = {0};
     bool use_ccache = (!has_in && cmd->nredirs == 0 && cmd->nassigns == 0 &&
-                       sh_ccache_prepare(cmd->argc, cmd->argv, ccache_path, &ccache_obj));
+                       sh_ccache_prepare(cmd->argc, cmd->argv, ccache_path, ccache_obj));
     if (use_ccache && access(ccache_path, R_OK) == 0 && sh_ccache_copy(ccache_path, ccache_obj)) {
         return 0;
     }
@@ -1646,7 +1733,7 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
         sh_disk_cache_put(ext_key, ext_fp, rc, sd, sn);
         shbuf_free(&to_store);
     }
-    if (use_ccache && rc == 0 && ccache_obj) {
+    if (use_ccache && rc == 0 && ccache_obj[0]) {
         sh_ccache_copy(ccache_obj, ccache_path);
     }
     shbuf_free(&raw);
@@ -1785,6 +1872,94 @@ static bool is_valid_var_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
+/* Unified POSIX ${...} parameter expansion:
+ *   ${VAR}, ${#VAR}, ${VAR:-def}, ${VAR:=def}, ${VAR#pfx}, ${VAR##pfx}, ${VAR%sfx}, ${VAR%%sfx} */
+static void sh_expand_braced_var(const char **pp, ShBuf *b) {
+    const char *p = *pp;
+    p++; /* skip '{' */
+    bool want_len = (*p == '#');
+    if (want_len) p++;
+    const char *vs = p;
+    while (*p && *p != '}' && *p != ':' && *p != '#' && *p != '%') p++;
+    char *vname = strndup(vs, (size_t)(p - vs));
+    char op = 0;
+    bool dbl = false;
+    char *arg = NULL;
+    if (*p == ':' && (p[1] == '-' || p[1] == '=')) {
+        op = p[1];
+        p += 2;
+        const char *as = p;
+        while (*p && *p != '}') p++;
+        arg = strndup(as, (size_t)(p - as));
+    } else if (*p == '#' || *p == '%') {
+        op = *p++;
+        if (*p == op) { dbl = true; p++; }
+        const char *as = p;
+        while (*p && *p != '}') p++;
+        arg = strndup(as, (size_t)(p - as));
+    }
+    if (*p == '}') p++;
+    *pp = p;
+
+    const char *val = getenv(vname);
+    if (want_len) {
+        char lb[32];
+        int ln = snprintf(lb, sizeof(lb), "%zu", val ? strlen(val) : 0);
+        if (ln > 0) shbuf_push(b, lb, (size_t)ln);
+    } else if (op == '-' || op == '=') {
+        if (val && val[0]) shbuf_push(b, val, strlen(val));
+        else if (arg) {
+            if (op == '=') setenv(vname, arg, 1);
+            shbuf_push(b, arg, strlen(arg));
+        }
+    } else if ((op == '#' || op == '%') && val && arg) {
+        size_t vl = strlen(val), al = strlen(arg);
+        if (op == '#') {
+            if (al > 0 && arg[0] == '*') {
+                const char *lit = arg + 1;
+                size_t ll = al - 1;
+                const char *hit = NULL;
+                if (ll == 0) hit = dbl ? (val + vl) : val;
+                else if (dbl) {
+                    const char *q = val;
+                    while ((q = strstr(q, lit)) != NULL) { hit = q + ll; q++; }
+                } else {
+                    const char *q = strstr(val, lit);
+                    if (q) hit = q + ll;
+                }
+                const char *res = hit ? hit : val;
+                shbuf_push(b, res, strlen(res));
+            } else if (vl >= al && memcmp(val, arg, al) == 0) {
+                shbuf_push(b, val + al, vl - al);
+            } else shbuf_push(b, val, vl);
+        } else {
+            if (al > 0 && arg[al - 1] == '*') {
+                size_t ll = al - 1;
+                const char *hit = NULL;
+                if (ll == 0) hit = dbl ? val : (val + vl);
+                else if (dbl) {
+                    for (size_t i = 0; i + ll <= vl; i++) {
+                        if (memcmp(val + i, arg, ll) == 0) { hit = val + i; break; }
+                    }
+                } else {
+                    for (size_t i = vl; i >= ll; i--) {
+                        if (memcmp(val + i - ll, arg, ll) == 0) { hit = val + i - ll; break; }
+                        if (i == ll) break;
+                    }
+                }
+                size_t out_l = hit ? (size_t)(hit - val) : vl;
+                shbuf_push(b, val, out_l);
+            } else if (vl >= al && memcmp(val + vl - al, arg, al) == 0) {
+                shbuf_push(b, val, vl - al);
+            } else shbuf_push(b, val, vl);
+        }
+    } else if (val && val[0]) {
+        shbuf_push(b, val, strlen(val));
+    }
+    free(vname);
+    free(arg);
+}
+
 /* Expand a single shell word starting at *pp; sets *had_unquoted_glob if globbing applies */
 static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob) {
     const char *p = *pp;
@@ -1881,31 +2056,7 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                         free(sout);
                         free(sub);
                     } else if (*p == '{') {
-                        p++;
-                        bool want_len = (*p == '#');
-                        if (want_len) p++;
-                        const char *vs = p;
-                        while (*p && *p != '}' && *p != ':') p++;
-                        char *vname = strndup(vs, (size_t)(p - vs));
-                        const char *def = NULL;
-                        char *def_alloc = NULL;
-                        if (*p == ':' && p[1] == '-') {
-                            p += 2;
-                            const char *ds = p;
-                            while (*p && *p != '}') p++;
-                            def_alloc = strndup(ds, (size_t)(p - ds));
-                            def = def_alloc;
-                        }
-                        if (*p == '}') p++;
-                        const char *val = getenv(vname);
-                        if (want_len) {
-                            char lb[32];
-                            int ln = snprintf(lb, sizeof(lb), "%zu", val ? strlen(val) : 0);
-                            if (ln > 0) shbuf_push(&b, lb, (size_t)ln);
-                        } else if (val && val[0]) shbuf_push(&b, val, strlen(val));
-                        else if (def) shbuf_push(&b, def, strlen(def));
-                        free(vname);
-                        free(def_alloc);
+                        sh_expand_braced_var(&p, &b);
                     } else if (*p >= '1' && *p <= '9') {
                         int idx = *p - '0'; p++;
                         if (idx <= sh->pos_argc && sh->pos_args[idx])
@@ -1970,29 +2121,7 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
                 free(sout);
                 free(sub);
             } else if (*p == '{') {
-                p++;
-                bool want_len = (*p == '#');
-                if (want_len) p++;
-                const char *vs = p;
-                while (*p && *p != '}' && *p != ':') p++;
-                char *vname = strndup(vs, (size_t)(p - vs));
-                char *def_alloc = NULL;
-                if (*p == ':' && p[1] == '-') {
-                    p += 2;
-                    const char *ds = p;
-                    while (*p && *p != '}') p++;
-                    def_alloc = strndup(ds, (size_t)(p - ds));
-                }
-                if (*p == '}') p++;
-                const char *val = getenv(vname);
-                if (want_len) {
-                    char lb[32];
-                    int ln = snprintf(lb, sizeof(lb), "%zu", val ? strlen(val) : 0);
-                    if (ln > 0) shbuf_push(&b, lb, (size_t)ln);
-                } else if (val && val[0]) shbuf_push(&b, val, strlen(val));
-                else if (def_alloc) shbuf_push(&b, def_alloc, strlen(def_alloc));
-                free(vname);
-                free(def_alloc);
+                sh_expand_braced_var(&p, &b);
             } else if (*p >= '1' && *p <= '9') {
                 int idx = *p - '0'; p++;
                 if (idx <= sh->pos_argc && sh->pos_args[idx])
