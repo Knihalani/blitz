@@ -626,7 +626,7 @@ static int accel_find(int argc, char **argv, ShBuf *out) {
 }
 
 /* Accelerate `cat [files...]` (with automatic @delta deduplication when sh->delta_mode) */
-static int accel_cat(BlitzShell *sh, int argc, char **argv, bool has_in, const char *in, size_t in_len, ShBuf *out) {
+static int accel_cat(BlitzShell *sh, int argc, char **argv, bool has_in, const char *in, size_t in_len, bool is_piped_out, ShBuf *out) {
     for (int i = 1; i < argc; i++) {
         if (argv[i][0] == '-' && argv[i][1] != '\0') return -1;
     }
@@ -643,6 +643,11 @@ static int accel_cat(BlitzShell *sh, int argc, char **argv, bool has_in, const c
             if (!sh_read_file(argv[i], &fb)) {
                 fprintf(stderr, "cat: %s: %s\n", argv[i], strerror(errno));
                 return 1;
+            }
+            if (sh->in_compact_script && !is_piped_out && argc == 2 &&
+                sh_try_source_outline(argv[i], fb.data, fb.len, out)) {
+                shbuf_free(&fb);
+                continue;
             }
             if (sh->delta_mode) {
                 sh_cat_with_delta(sh, argv[i], fb.data ? fb.data : "", fb.len, out);
@@ -1208,7 +1213,7 @@ static int accel_git_status(int argc, char **argv, ShBuf *out) {
  * ========================================================================= */
 static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
                              bool has_in, const char *in_buf, size_t in_len,
-                             ShBuf *out_buf) {
+                             bool is_pipe_out, ShBuf *out_buf) {
     if (cmd->argc == 0) return 0;
     const char *name = cmd->argv[0];
 
@@ -1332,7 +1337,7 @@ static int run_inprocess_cmd(BlitzShell *sh, ShCmd *cmd,
             return accel_grep_files(cmd->argc, cmd->argv, out_buf);
         }
         if (strcmp(name, "find") == 0 && !has_in) return accel_find(cmd->argc, cmd->argv, out_buf);
-        if (strcmp(name, "cat") == 0)  return accel_cat(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
+        if (strcmp(name, "cat") == 0)  return accel_cat(sh, cmd->argc, cmd->argv, has_in, in_buf, in_len, is_pipe_out || cmd->nredirs > 0, out_buf);
         if (strcmp(name, "head") == 0) return accel_head_tail(false, cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "tail") == 0) return accel_head_tail(true,  cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
         if (strcmp(name, "wc") == 0)   return accel_wc(cmd->argc, cmd->argv, has_in, in_buf, in_len, out_buf);
@@ -1435,6 +1440,15 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
             return w_rc;
         }
         shbuf_free(&w_out);
+    }
+
+    /* Fast path 1b: Content-addressed C/C++ object cache (`gcc/clang -c ... -o out.o`) */
+    char ccache_path[160] = {0};
+    const char *ccache_obj = NULL;
+    bool use_ccache = (!has_in && cmd->nredirs == 0 && cmd->nassigns == 0 &&
+                       sh_ccache_prepare(cmd->argc, cmd->argv, ccache_path, &ccache_obj));
+    if (use_ccache && access(ccache_path, R_OK) == 0 && sh_ccache_copy(ccache_path, ccache_obj)) {
+        return 0;
     }
 
     /* Fast path 2: RAM + persistent on-disk content-addressed cache for pytest/tsc/mypy/ruff/eslint */
@@ -1632,6 +1646,9 @@ static int run_external_cmd(BlitzShell *sh, ShCmd *cmd,
         sh_disk_cache_put(ext_key, ext_fp, rc, sd, sn);
         shbuf_free(&to_store);
     }
+    if (use_ccache && rc == 0 && ccache_obj) {
+        sh_ccache_copy(ccache_obj, ccache_path);
+    }
     shbuf_free(&raw);
     return rc;
 }
@@ -1688,7 +1705,7 @@ static int exec_stage(BlitzShell *sh, ShCmd *cmd,
     }
 
     ShBuf local_out = {0};
-    int rc = run_inprocess_cmd(sh, cmd, has_in, in_buf, in_len, &local_out);
+    int rc = run_inprocess_cmd(sh, cmd, has_in, in_buf, in_len, is_pipe_out, &local_out);
 
     /* Restore inline env assignments */
     if (cmd->nassigns > 0 && saved_env) {
@@ -1918,6 +1935,8 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
             }
             if (*p == '"') p++;
         } else if (c == '\\' && p[1]) {
+            if (p[1] == '\n') { p += 2; continue; }
+            if (p[1] == '\r' && p[2] == '\n') { p += 3; continue; }
             p++;
             shbuf_putc(&b, *p++);
         } else if (c == '$') {
@@ -2010,7 +2029,12 @@ static char *parse_word(BlitzShell *sh, const char **pp, bool *had_unquoted_glob
 }
 
 static void skip_hspaces(const char **pp) {
-    while (**pp == ' ' || **pp == '\t' || **pp == '\r') (*pp)++;
+    for (;;) {
+        if (**pp == ' ' || **pp == '\t' || **pp == '\r') (*pp)++;
+        else if (**pp == '\\' && (*pp)[1] == '\n') (*pp) += 2;
+        else if (**pp == '\\' && (*pp)[1] == '\r' && (*pp)[2] == '\n') (*pp) += 3;
+        else break;
+    }
 }
 
 /* Parse & execute one pipeline (`[!] cmd1 | cmd2 | ...`) */
@@ -2318,7 +2342,7 @@ static int eval_pipeline_in(BlitzShell *sh, const char **pp, bool init_has_in, c
                 }
                 if (!can_memo) break;
             }
-            if (sh->delta_mode && strcmp(stages[i].argv[0], "cat") == 0) { can_memo = false; break; }
+            if ((sh->delta_mode || sh->in_compact_script) && strcmp(stages[i].argv[0], "cat") == 0) { can_memo = false; break; }
             shbuf_putc(&kbuf, '|');
             for (int a = 0; a < stages[i].argc; a++) {
                 shbuf_push(&kbuf, stages[i].argv[a], strlen(stages[i].argv[a]));
@@ -2497,9 +2521,11 @@ int blitz_shell_eval(BlitzShell *sh, const char *script) {
         const char *er = getenv("BLITZ_RAW");
         bool raw_mode = (er && er[0] == '1');
         sh->compact_ext = false;
+        sh->in_compact_script = !raw_mode;
         char *cap = NULL;
         size_t clen = 0;
         int rc = blitz_shell_eval_capture(sh, script, &cap, &clen);
+        sh->in_compact_script = false;
         sh->compact_ext = true;
         if (cap && clen > 0) {
             if (raw_mode) {

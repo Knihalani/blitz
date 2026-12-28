@@ -43,6 +43,7 @@ typedef struct {
     bool     should_exit;
     int      exit_code;
     bool     compact_ext;  /* collapse noisy external command output */
+    bool     in_compact_script; /* true inside top-level -C capture (enables skeleton-first reads) */
     bool     accel_unix;   /* transparently accelerate Unix commands in-memory */
     bool     memo_enabled; /* generation-keyed read-only pipeline memoization */
     bool     delta_mode;   /* automatic @delta deduplication on repeated cat reads */

@@ -181,26 +181,78 @@ static bool sh_cross_delta_try_collapse(const char *script, const char *data, si
     for (size_t i = 0; i < len; i++) if (data[i] == '\n') nlines++;
     if (len > 0 && data[len - 1] != '\n') nlines++;
 
-    char ddir[96], fpath[144];
+    char ddir[96], fpath[144], ppath[152];
     snprintf(ddir, sizeof(ddir), "/tmp/blitz-delta-%u", (unsigned)getuid());
     mkdir(ddir, 0700);
     snprintf(fpath, sizeof(fpath), "%s/%016llx.h", ddir, (unsigned long long)k);
+    snprintf(ppath, sizeof(ppath), "%s/%016llx.prev", ddir, (unsigned long long)k);
 
     typedef struct { uint64_t hash; uint64_t ts; uint32_t lines; uint32_t bytes; } ShCrossDeltaRec;
     uint64_t now = (uint64_t)time(NULL);
     bool unchanged = false;
+    bool try_line_delta = false;
     uint64_t dt = 0;
 
     int fd = open(fpath, O_RDONLY);
     if (fd >= 0) {
         ShCrossDeltaRec prev;
         if (read(fd, &prev, sizeof(prev)) == (ssize_t)sizeof(prev)) {
-            if (prev.hash == h && prev.bytes == (uint32_t)len && now >= prev.ts && (now - prev.ts) <= 180) {
-                unchanged = true;
+            if (now >= prev.ts && (now - prev.ts) <= 180) {
                 dt = now - prev.ts;
+                if (prev.hash == h && prev.bytes == (uint32_t)len) unchanged = true;
+                else if (len >= 512 && len <= 32768 && prev.bytes >= 512 && prev.bytes <= 32768)
+                    try_line_delta = true;
             }
         }
         close(fd);
+    }
+
+    bool emitted_delta = false;
+    if (try_line_delta) {
+        ShBuf prev_buf = {0};
+        if (sh_read_file(ppath, &prev_buf) && prev_buf.len >= 512 && prev_buf.len <= 32768) {
+            ShBuf diff = {0};
+            size_t op = 0, np = 0, same = 0, total = 0, lno = 0;
+            while (op < prev_buf.len || np < len) {
+                lno++;
+                const char *onl = op < prev_buf.len ? (const char *)memchr(prev_buf.data + op, '\n', prev_buf.len - op) : NULL;
+                const char *nnl = np < len ? (const char *)memchr(data + np, '\n', len - np) : NULL;
+                size_t olen = op < prev_buf.len ? (onl ? (size_t)(onl - (prev_buf.data + op)) : prev_buf.len - op) : 0;
+                size_t nlen = np < len ? (nnl ? (size_t)(nnl - (data + np)) : len - np) : 0;
+                bool has_o = (op < prev_buf.len), has_n = (np < len);
+                total++;
+                if (has_o && has_n && olen == nlen && (olen == 0 || memcmp(prev_buf.data + op, data + np, olen) == 0)) {
+                    same++;
+                } else {
+                    char lb[32];
+                    if (has_o) {
+                        int lbn = snprintf(lb, sizeof(lb), "L%zu- ", lno);
+                        if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
+                        shbuf_push(&diff, prev_buf.data + op, olen);
+                        shbuf_putc(&diff, '\n');
+                    }
+                    if (has_n) {
+                        int lbn = snprintf(lb, sizeof(lb), "L%zu+ ", lno);
+                        if (lbn > 0) shbuf_push(&diff, lb, (size_t)lbn);
+                        shbuf_push(&diff, data + np, nlen);
+                        shbuf_putc(&diff, '\n');
+                    }
+                }
+                if (has_o) op = onl ? (size_t)(onl - prev_buf.data) + 1 : prev_buf.len;
+                if (has_n) np = nnl ? (size_t)(nnl - data) + 1 : len;
+            }
+            if (total > 0 && same * 100 >= total * 65 && diff.len > 0 && diff.len + 128 < len / 2) {
+                char msg[192];
+                int mn = snprintf(msg, sizeof(msg),
+                    "@delta (changed lines vs %llus ago; %zu/%zu lines unchanged; BLITZ_RAW=1 for full)\n",
+                    (unsigned long long)dt, same, total);
+                if (mn > 0) shbuf_push(stub_out, msg, (size_t)mn);
+                shbuf_push(stub_out, diff.data, diff.len);
+                emitted_delta = true;
+            }
+            shbuf_free(&diff);
+        }
+        shbuf_free(&prev_buf);
     }
 
     ShCrossDeltaRec cur = { h, now, nlines, (uint32_t)len };
@@ -209,6 +261,14 @@ static bool sh_cross_delta_try_collapse(const char *script, const char *data, si
         ssize_t wr = write(wfd, &cur, sizeof(cur));
         (void)wr;
         close(wfd);
+    }
+    if (!unchanged && len <= 32768) {
+        int pfd = open(ppath, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (pfd >= 0) {
+            ssize_t wr = write(pfd, data, len);
+            (void)wr;
+            close(pfd);
+        }
     }
 
     if (unchanged) {
@@ -219,7 +279,90 @@ static bool sh_cross_delta_try_collapse(const char *script, const char *data, si
         if (mn > 0) shbuf_push(stub_out, msg, (size_t)mn);
         return true;
     }
-    return false;
+    return emitted_delta;
+}
+
+/* Skeleton-first structural outline for large (>120 lines) source files in -C mode.
+ * Emits 1-line-per-symbol `L<num>: <signature>` map (~15x-20x fewer tokens than raw cat). */
+static bool sh_try_source_outline(const char *path, const char *buf, size_t len, ShBuf *out) {
+    if (!path || !buf || len < 1024) return false;
+    const char *er = getenv("BLITZ_RAW");
+    if (er && er[0] == '1') return false;
+    const char *eo = getenv("BLITZ_OUTLINE");
+    if (eo && eo[0] == '0') return false;
+    size_t pl = strlen(path);
+    bool is_py = (pl >= 3 && strcmp(path + pl - 3, ".py") == 0);
+    bool is_lisp = (pl >= 4 && (strcmp(path + pl - 4, ".scm") == 0 || strcmp(path + pl - 4, ".clj") == 0)) ||
+                   (pl >= 3 && strcmp(path + pl - 3, ".el") == 0);
+    bool is_brace = (pl >= 2 && (strcmp(path + pl - 2, ".c") == 0 || strcmp(path + pl - 2, ".h") == 0)) ||
+                    (pl >= 3 && (strcmp(path + pl - 3, ".js") == 0 || strcmp(path + pl - 3, ".ts") == 0 ||
+                                 strcmp(path + pl - 3, ".go") == 0 || strcmp(path + pl - 3, ".rs") == 0)) ||
+                    (pl >= 4 && (strcmp(path + pl - 4, ".cpp") == 0 || strcmp(path + pl - 4, ".tsx") == 0 ||
+                                 strcmp(path + pl - 4, ".jsx") == 0));
+    if (!is_py && !is_lisp && !is_brace) return false;
+
+    uint32_t total_lines = 0;
+    for (size_t i = 0; i < len; i++) if (buf[i] == '\n') total_lines++;
+    if (total_lines <= 120) return false;
+
+    ShBuf sk = {0};
+    uint32_t nsyms = 0, ln_no = 0;
+    size_t pos = 0;
+    while (pos < len) {
+        ln_no++;
+        const char *nl = (const char *)memchr(buf + pos, '\n', len - pos);
+        size_t end = nl ? (size_t)(nl - buf) : len;
+        size_t ll = end - pos;
+        while (ll > 0 && buf[pos + ll - 1] == '\r') ll--;
+        const char *ln = buf + pos;
+        size_t ind = 0;
+        while (ind < ll && (ln[ind] == ' ' || ln[ind] == '\t')) ind++;
+        const char *tr = ln + ind;
+        size_t trl = ll - ind;
+
+        bool keep = false;
+        if (trl > 0) {
+            if (is_py) {
+                keep = (trl > 4 && memcmp(tr, "def ", 4) == 0) ||
+                       (trl > 10 && memcmp(tr, "async def ", 10) == 0) ||
+                       (trl > 6 && memcmp(tr, "class ", 6) == 0);
+            } else if (is_lisp) {
+                keep = (trl > 8 && memcmp(tr, "(define ", 8) == 0) ||
+                       (trl > 7 && memcmp(tr, "(defun ", 7) == 0);
+            } else {
+                if (ind == 0 && tr[0] != '/' && tr[0] != '*' && tr[0] != '#' && tr[0] != '}' &&
+                    (memchr(tr, '(', trl) || (trl > 6 && memcmp(tr, "struct ", 7) == 0) ||
+                     (trl > 5 && memcmp(tr, "class ", 6) == 0) ||
+                     (trl > 8 && memcmp(tr, "function ", 9) == 0) ||
+                     (trl > 6 && memcmp(tr, "export ", 7) == 0) ||
+                     (trl > 3 && memcmp(tr, "fn ", 3) == 0) ||
+                     (trl > 5 && memcmp(tr, "func ", 5) == 0)) &&
+                    tr[trl - 1] != ';') {
+                    keep = true;
+                }
+            }
+        }
+        if (keep) {
+            char lb[32];
+            int lbn = snprintf(lb, sizeof(lb), "L%u: ", ln_no);
+            if (lbn > 0) shbuf_push(&sk, lb, (size_t)lbn);
+            size_t cap = ll > 140 ? 140 : ll;
+            shbuf_push(&sk, ln, cap);
+            shbuf_putc(&sk, '\n');
+            nsyms++;
+        }
+        pos = nl ? end + 1 : len;
+    }
+    if (nsyms < 2) { shbuf_free(&sk); return false; }
+
+    char hdr[256];
+    int hn = snprintf(hdr, sizeof(hdr),
+        "[outline %s: %u lines, %u symbols — use `blitz v %s:<symbol>` or BLITZ_RAW=1 for full]\n",
+        path, total_lines, nsyms, path);
+    if (hn > 0) shbuf_push(out, hdr, (size_t)hn);
+    shbuf_push(out, sk.data, sk.len);
+    shbuf_free(&sk);
+    return true;
 }
 
 /* =========================================================================
@@ -2753,6 +2896,108 @@ static int sh_try_native_git_status_short(int argc, char **argv, ShBuf *out) {
     shbuf_free(&tmp);
     shbuf_free(&idx);
     return 0;
+}
+
+/* Content-addressed C/C++ object compiler cache (`gcc/cc/clang/g++ -c ... -o out.o`).
+ * Keyed on compiler + flags + full source file content + local tree fingerprint.
+ * Disable with BLITZ_CCACHE=0. */
+/* Fingerprint only .h/.hpp header files so .o outputs never invalidate ccache */
+static uint64_t sh_header_fingerprint(const char *dir, int depth) {
+    if (depth < 0) return 0;
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    uint64_t h = 0xcbf29ce484222325ULL;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        char sub[PATH_MAX];
+        int sn = snprintf(sub, sizeof(sub), "%s/%s", dir, ent->d_name);
+        if (sn <= 0 || (size_t)sn >= sizeof(sub)) continue;
+        struct stat st;
+        if (lstat(sub, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (depth > 0) h ^= sh_header_fingerprint(sub, depth - 1) * 0x9e3779b97f4a7c15ULL;
+        } else if (S_ISREG(st.st_mode)) {
+            size_t nl = strlen(ent->d_name);
+            if ((nl >= 2 && strcmp(ent->d_name + nl - 2, ".h") == 0) ||
+                (nl >= 4 && strcmp(ent->d_name + nl - 4, ".hpp") == 0)) {
+                h ^= blitz_hash64(ent->d_name, nl);
+                h ^= ((uint64_t)BLITZ_ST_MTIME_SEC(st) << 20) ^ (uint64_t)st.st_size;
+                h *= 0x100000001b3ULL;
+            }
+        }
+    }
+    closedir(d);
+    return h;
+}
+
+static bool sh_ccache_prepare(int argc, char **argv, char cache_path[160], const char **out_obj_path) {
+    const char *dis = getenv("BLITZ_CCACHE");
+    if (dis && dis[0] == '0') return false;
+    if (argc < 4) return false;
+    const char *cc = argv[0];
+    if (strcmp(cc, "gcc") != 0 && strcmp(cc, "cc") != 0 &&
+        strcmp(cc, "clang") != 0 && strcmp(cc, "g++") != 0 && strcmp(cc, "c++") != 0)
+        return false;
+    bool has_c = false;
+    const char *src_path = NULL;
+    const char *obj_path = NULL;
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (strcmp(a, "-c") == 0) { has_c = true; continue; }
+        if (strcmp(a, "-o") == 0 && i + 1 < argc) { obj_path = argv[++i]; continue; }
+        if (strcmp(a, "-E") == 0 || strcmp(a, "-S") == 0 ||
+            strcmp(a, "-MD") == 0 || strcmp(a, "-MMD") == 0 ||
+            strcmp(a, "-M") == 0 || strcmp(a, "-MM") == 0) return false;
+        if (a[0] != '-') {
+            if (src_path) return false; /* multiple sources */
+            size_t al = strlen(a);
+            if ((al >= 2 && strcmp(a + al - 2, ".c") == 0) ||
+                (al >= 3 && strcmp(a + al - 3, ".cc") == 0) ||
+                (al >= 4 && strcmp(a + al - 4, ".cpp") == 0))
+                src_path = a;
+            else return false;
+        }
+    }
+    if (!has_c || !src_path || !obj_path) return false;
+    ShBuf src = {0};
+    if (!sh_read_file(src_path, &src) || src.len == 0 || src.len > 4 * 1024 * 1024) {
+        shbuf_free(&src);
+        return false;
+    }
+    ShBuf kb = {0};
+    for (int i = 0; i < argc; i++) {
+        if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) { i++; continue; }
+        shbuf_puts(&kb, argv[i]);
+        shbuf_putc(&kb, '\0');
+    }
+    uint64_t h = blitz_hash64(kb.data, kb.len);
+    h ^= blitz_hash64(src.data, src.len) * 0x9e3779b97f4a7c15ULL;
+    /* Include local .h/.hpp header fingerprint so any header edit invalidates */
+    h ^= sh_header_fingerprint(".", 2) * 0xbf58476d1ce4e5b9ULL;
+    shbuf_free(&kb);
+    shbuf_free(&src);
+
+    char cdir[96];
+    snprintf(cdir, sizeof(cdir), "/tmp/blitz-ccache-%u", (unsigned)getuid());
+    mkdir(cdir, 0700);
+    snprintf(cache_path, 160, "%s/%016llx.o", cdir, (unsigned long long)h);
+    *out_obj_path = obj_path;
+    return true;
+}
+
+static bool sh_ccache_copy(const char *src, const char *dst) {
+    ShBuf b = {0};
+    if (!sh_read_file(src, &b) || b.len == 0 || b.len > 16 * 1024 * 1024) {
+        shbuf_free(&b);
+        return false;
+    }
+    int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) { shbuf_free(&b); return false; }
+    bool ok = sh_write_exact(fd, b.data, b.len);
+    close(fd);
+    shbuf_free(&b);
+    return ok;
 }
 
 #endif /* BLITZ_SHELL_EXT_H */

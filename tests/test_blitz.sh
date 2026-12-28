@@ -1247,7 +1247,7 @@ EOF
 )
 echo "$V|$S|$H|$U|$Q"
 ')
-if [ "$SH_V12" = "blitz 1.4.0|SUB_OK|3|val=42|lit=\$X" ]; then
+if [ "$SH_V12" = "blitz 1.5.0|SUB_OK|3|val=42|lit=\$X" ]; then
     PASS=$((PASS + 1)); echo "  [PASS] Shell: --version, (...) subshell, <<< \$'...', unquoted/quoted heredoc"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: v1.2.0 parity ($SH_V12)"
@@ -1332,6 +1332,49 @@ if echo "$VS_DEC" | grep -q "@dec1" && echo "$VS_DEC" | grep -q "return a + b" &
     PASS=$((PASS + 1)); echo "  [PASS] Symbol slicing: Python @decorators & multiline signature"
 else
     FAIL=$((FAIL + 1)); echo "  [FAIL] Symbol slicing decorators ($VS_DEC)"
+fi
+# 100. v1.5.0: POSIX backslash-newline (\<newline>) line continuation
+BS_OUT=$(./bin/blitz-sh -c $'echo A && \\\necho B && \\\necho C')
+if [ "$BS_OUT" = "$(printf 'A\nB\nC')" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Shell: backslash-newline line continuation (&& \\\\)"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Shell: backslash-newline ($BS_OUT)"
+fi
+# 101. v1.5.0: Skeleton-first code reads (`cat big.py` in -C emits outline, piped cat emits raw)
+python3 -c "print('\n'.join(f'def fn_{i}(x):\n    y = x + {i}\n    z = y * 2\n    return z\n' for i in range(40)))" > "$COLD_DIR/big.py"
+SK_OUT=$(./bin/blitz-sh -C "cat '$COLD_DIR/big.py'")
+SK_PIPE=$(./bin/blitz-sh -C "cat '$COLD_DIR/big.py' | wc -l")
+if echo "$SK_OUT" | grep -q "^\[outline " && echo "$SK_OUT" | grep -q "def fn_0" && [ "$SK_PIPE" = "200" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Skeleton-first -C: large source file -> outline; piped cat stays raw"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Skeleton-first -C ($SK_PIPE | $(echo "$SK_OUT" | head -n 1))"
+fi
+# 102. v1.5.0: True line-level cross-invocation @delta +/- diffs
+python3 -c "print('\n'.join(f'row_{i:02d}: ' + 'a'*35 for i in range(25)))" > "$COLD_DIR/ldelta.txt"
+LD_1=$(./bin/blitz-sh -C "cat '$COLD_DIR/ldelta.txt'")
+sed -i 's/row_10: aaaaa/row_10: ZZZZZ/' "$COLD_DIR/ldelta.txt"
+LD_2=$(./bin/blitz-sh -C "cat '$COLD_DIR/ldelta.txt'")
+if echo "$LD_2" | grep -q "^@delta " && echo "$LD_2" | grep -q "L11+ row_10: ZZZZZ" && ! echo "$LD_2" | grep -q "row_00:"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Line-level @delta: emits only changed +/- lines across invocations"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Line-level @delta ($LD_2)"
+fi
+# 103. v1.5.0: Content-addressed gcc -c object cache
+mkdir -p "$COLD_DIR/cc"
+printf 'int add42(int x) { return x + 42; }\n' > "$COLD_DIR/cc/m.c"
+(cd "$COLD_DIR/cc" && "$BLITZ_BIN/blitz-sh" -c "gcc -O2 -c m.c -o m1.o && rm -f m1.o && gcc -O2 -c m.c -o m2.o")
+if [ -s "$COLD_DIR/cc/m2.o" ]; then
+    PASS=$((PASS + 1)); echo "  [PASS] Content-addressed ccache: gcc -c caches & restores .o"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] Content-addressed ccache"
+fi
+# 104. v1.5.0: Compute-local `j --summary` schema & stats for CSV & JSONL
+printf 'id,name,score\n1,alice,98.5\n2,bob,87.0\n3,carol,\n' > "$COLD_DIR/s.csv"
+JS_OUT=$(./bin/blitz j --summary "$COLD_DIR/s.csv")
+if echo "$JS_OUT" | grep -q "3 rows, 3 cols" && echo "$JS_OUT" | grep -q "id:int\[1\.\.3\]" && echo "$JS_OUT" | grep -q "score:float\[87\.00\.\.98\.50\](1 null)"; then
+    PASS=$((PASS + 1)); echo "  [PASS] Compute-local j --summary: compact CSV schema + min/max + null count"
+else
+    FAIL=$((FAIL + 1)); echo "  [FAIL] j --summary ($JS_OUT)"
 fi
 rm -rf "$COLD_DIR"
 

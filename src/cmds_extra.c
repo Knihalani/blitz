@@ -1433,11 +1433,13 @@ int cmd_j(int argc, char **argv) {
     const char *where_arg = NULL;
     const char *join_key = NULL;
     const char *date_col = NULL, *date_from = NULL, *date_to = NULL;
+    bool want_summary = false;
     const char *files[256];
     int nfiles = 0;
     const char *qpath = NULL;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
+        if (strcmp(a, "--summary") == 0) { want_summary = true; continue; }
         if (strcmp(a, "--join") == 0 && i + 1 < argc) { join_key = argv[++i]; continue; }
         if (strcmp(a, "--date") == 0 && i + 1 < argc) { date_col = argv[++i]; continue; }
         if (strcmp(a, "--table") == 0 && i + 1 < argc) { i++; continue; }
@@ -1467,6 +1469,124 @@ int cmd_j(int argc, char **argv) {
     }
     if (join_key && nfiles >= 2) {
         return cmd_j_join(join_key, files[0], files[1], max_rows);
+    }
+    /* Compute-local schema & stats summary (`j --summary <file.csv|file.tsv|file.jsonl>`) */
+    if (want_summary) {
+        FILE *f = fopen(files[0], "r");
+        if (!f) return 1;
+        size_t fl = strlen(files[0]);
+        bool is_tsv = (fl >= 4 && strcasecmp(files[0] + fl - 4, ".tsv") == 0);
+        bool is_csv = is_tsv || (fl >= 4 && strcasecmp(files[0] + fl - 4, ".csv") == 0);
+        char del = is_tsv ? '\t' : ',';
+        char line[16384];
+        OutBuf ob; out_init(&ob, 1);
+        if (is_csv) {
+            if (!fgets(line, sizeof(line), f)) { fclose(f); return 1; }
+            size_t hl_raw = strlen(line);
+            while (hl_raw > 0 && (line[hl_raw - 1] == '\n' || line[hl_raw - 1] == '\r')) line[--hl_raw] = '\0';
+            const char *hc[64]; size_t hlen[64];
+            int nc = sidx_csv_split_row(line, hl_raw, del, hc, hlen, 64);
+            char names[64][64];
+            for (int c = 0; c < nc; c++) {
+                size_t l = hlen[c] < 63 ? hlen[c] : 63;
+                memcpy(names[c], hc[c], l); names[c][l] = '\0';
+            }
+            bool all_int[64], all_num[64];
+            double cmin[64], cmax[64];
+            uint64_t cnull[64], cnonnull[64];
+            for (int c = 0; c < nc; c++) {
+                all_int[c] = true; all_num[c] = true;
+                cmin[c] = 1e300; cmax[c] = -1e300;
+                cnull[c] = 0; cnonnull[c] = 0;
+            }
+            uint64_t rows = 0;
+            while (fgets(line, sizeof(line), f)) {
+                size_t ll = strlen(line);
+                while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+                if (ll == 0) continue;
+                rows++;
+                const char *cols[64]; size_t cl[64];
+                int k = sidx_csv_split_row(line, ll, del, cols, cl, 64);
+                for (int c = 0; c < nc; c++) {
+                    if (c >= k || cl[c] == 0) { cnull[c]++; continue; }
+                    cnonnull[c]++;
+                    if (all_num[c]) {
+                        char tmp[64];
+                        size_t l = cl[c] < 63 ? cl[c] : 63;
+                        memcpy(tmp, cols[c], l); tmp[l] = '\0';
+                        char *ep = NULL;
+                        double v = strtod(tmp, &ep);
+                        if (!ep || *ep != '\0') { all_num[c] = false; all_int[c] = false; }
+                        else {
+                            if (memchr(tmp, '.', l) || memchr(tmp, 'e', l) || memchr(tmp, 'E', l)) all_int[c] = false;
+                            if (v < cmin[c]) cmin[c] = v;
+                            if (v > cmax[c]) cmax[c] = v;
+                        }
+                    }
+                }
+            }
+            fclose(f);
+            out_str(&ob, files[0]); out_str(&ob, ": "); out_u64(&ob, rows);
+            out_str(&ob, " rows, "); out_u64(&ob, (uint64_t)nc); out_str(&ob, " cols\n");
+            for (int c = 0; c < nc; c++) {
+                if (c > 0) out_str(&ob, "  ");
+                out_str(&ob, names[c]); out_char(&ob, ':');
+                if (cnonnull[c] == 0) out_str(&ob, "null");
+                else if (all_int[c]) {
+                    char rb[64];
+                    snprintf(rb, sizeof(rb), "int[%lld..%lld]", (long long)cmin[c], (long long)cmax[c]);
+                    out_str(&ob, rb);
+                } else if (all_num[c]) {
+                    char rb[64];
+                    snprintf(rb, sizeof(rb), "float[%.2f..%.2f]", cmin[c], cmax[c]);
+                    out_str(&ob, rb);
+                } else out_str(&ob, "str");
+                if (cnull[c] > 0) {
+                    out_str(&ob, "("); out_u64(&ob, cnull[c]); out_str(&ob, " null)");
+                }
+            }
+            out_char(&ob, '\n');
+            out_flush(&ob);
+            return 0;
+        } else {
+            /* JSONL summary: row count + top-level keys from first record */
+            uint64_t rows = 0;
+            char first_line[4096] = {0};
+            while (fgets(line, sizeof(line), f)) {
+                size_t ll = strlen(line);
+                while (ll > 0 && (line[ll - 1] == '\n' || line[ll - 1] == '\r')) line[--ll] = '\0';
+                if (ll == 0) continue;
+                if (rows == 0) {
+                    size_t cp = ll < sizeof(first_line) - 1 ? ll : sizeof(first_line) - 1;
+                    memcpy(first_line, line, cp); first_line[cp] = '\0';
+                }
+                rows++;
+            }
+            fclose(f);
+            out_str(&ob, files[0]); out_str(&ob, ": "); out_u64(&ob, rows); out_str(&ob, " jsonl rows\nkeys:");
+            const char *p = first_line; int depth = 0, nk = 0;
+            while (*p && nk < 32) {
+                if (*p == '{') depth++;
+                else if (*p == '}') depth--;
+                else if (*p == '"' && depth == 1) {
+                    const char *ks = ++p;
+                    while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+                    const char *ke = p;
+                    if (*p == '"') p++;
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (*p == ':') {
+                        out_char(&ob, ' ');
+                        out_bytes(&ob, ks, (size_t)(ke - ks));
+                        nk++;
+                    }
+                    continue;
+                }
+                p++;
+            }
+            out_char(&ob, '\n');
+            out_flush(&ob);
+            return 0;
+        }
     }
     /* Native ISO-8601 date-range filter (`j --date ts --from 2025-08-01 --to 2025-08-15 FILE`) */
     if (date_col && (date_from || date_to)) {

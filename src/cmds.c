@@ -2814,10 +2814,11 @@ static int cmd_v(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--for") == 0 && i + 1 < argc) { for_query = argv[++i]; continue; }
+        if (strcmp(a, "--outline") == 0 || strcmp(a, "--skeleton") == 0) { skeleton = true; continue; }
         if (a[0] == '-' && a[1] != '\0') {
             for (int j = 1; a[j]; j++) {
                 if (a[j] == 'n') show_nums = true;
-                else if (a[j] == 's') skeleton = true;
+                else if (a[j] == 's' || a[j] == 'o') skeleton = true;
                 else if (a[j] == 'd') dedent = true;
                 else if (a[j] == 'c') compact_code = true;
                 else if (a[j] == 'r') raw_mode = true;
